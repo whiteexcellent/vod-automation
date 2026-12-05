@@ -1,5 +1,9 @@
 # VOD görüntü kalitesi
 
+## Mevcut geliştirme sınırı
+
+6 Aralık 2026 kararıyla gerçek VOD indirme/yükleme ve model denemeleri ertelendi. Kalite doğrulamasında yalnızca küçük, yerel üretilen örnekler ve sahte servis yanıtları kullanılabilir. Daha sonraki 360p/480p kısa örnek planı `DEVELOPMENT.md` içindedir; henüz uygulanmış bir gerçek örnek indirme modu değildir. Tam yayınlar için en yüksek uygun kaynak seçimi ve `preserve` politikası değişmedi. Önceki Jantoo metadata gözlemi aşağıda tarihli olarak korunur; bu turda yeniden sorgulanmadı.
+
 ## Seçilen yaklaşım
 
 Uzun VOD için varsayılan hedef, Kick'in sunduğu en yüksek kaliteli görüntü akışını korumaktır. Adaptör çözünürlük, FPS ve bildirilen bit hızı sırasıyla uygun biçimi seçer. İndirme sırasında yeniden kodlama, küçültme veya 60 FPS'ten 30 FPS'e dönüşüm yapılmaz. Uyumlu H.264 görüntü FFmpeg `-c:v copy` ile MP4 kapsayıcısına taşınır.

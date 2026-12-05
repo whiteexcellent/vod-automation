@@ -12,8 +12,9 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from vod import kick_vod
-from vod.errors import Blocked, Retry, WaitingForSpace
+from vod import kick_vod, runtime
+from vod.db import DB
+from vod.errors import Blocked, Paused, Retry, SourceNotReady, WaitingForSpace
 
 VID = "01a1bc5a-50f0-7c46-bf5a-c23a3b1cacc1"
 VID2 = "01a1b1dc-5f60-733f-bd64-aad6a9a73787"
@@ -41,9 +42,10 @@ def metadata():
 
 
 class Factory:
-    def __init__(self, raw=None, failure=None, action=None):
+    def __init__(self, raw=None, failure=None, action=None, on_metadata=None):
         self.raw = metadata() if raw is None else raw
         self.failure, self.action = failure, action
+        self.on_metadata = on_metadata
         self.options = []
         self.downloads = 0
         self.extractions = []
@@ -58,6 +60,8 @@ class Factory:
                 owner.extractions.append((url, download, process, listing))
                 if owner.failure:
                     raise owner.failure
+                if owner.on_metadata:
+                    owner.on_metadata()
                 return copy.deepcopy(owner.raw)
             def process_ie_result(self, raw, download):
                 owner.downloads += 1
@@ -119,7 +123,7 @@ class KickVODTests(unittest.TestCase):
         variants = [
             {"id": VID2}, {"uploader_id": "other"}, {"uploader_id": None},
             {"availability": "private"}, {"availability": "subscriber_only"}, {"availability": None},
-            {"is_live": True}, {"live_status": "post_live"}, {"_type": "playlist", "entries": []},
+            {"is_live": "false"}, {"_type": "playlist", "entries": []},
         ]
         for changes in variants:
             raw = metadata()
@@ -129,6 +133,26 @@ class KickVODTests(unittest.TestCase):
         with patch.object(kick_vod, "_client") as factory, self.assertRaises(Blocked):
             kick_vod.info(self.cfg, URL.replace("/jantoo/", "/other/"))
         factory.assert_not_called()
+
+    def test_live_or_finalizing_archive_defers_without_downloading_media(self):
+        for changes in ({"is_live": True}, {"live_status": "post_live"}, {"live_status": "is_upcoming"}):
+            raw = metadata()
+            raw.update(changes)
+            fake = Factory(raw)
+            with self.subTest(changes=changes), patch.object(kick_vod, "_client", fake), \
+                    self.assertRaises(SourceNotReady) as caught:
+                kick_vod.info(self.cfg, URL)
+            self.assertEqual(caught.exception.retry_after, 300)
+            self.assertEqual(fake.downloads, 0)
+        raw = dict(metadata(), uploader_id="another", is_live=True)
+        with patch.object(kick_vod, "_client", Factory(raw)), self.assertRaises(Blocked):
+            kick_vod.info(self.cfg, URL)
+
+    def test_wrapped_source_not_ready_keeps_retry_semantics(self):
+        expected = SourceNotReady()
+        outer = RuntimeError("metadata wrapper")
+        outer.__cause__ = expected
+        self.assertIs(kick_vod._error(outer), expected)
 
     def test_drm_audio_only_and_unsafe_media_urls_are_rejected(self):
         for change in ({"has_drm": True}, {"vcodec": "none"}, {"acodec": "none"},
@@ -201,6 +225,35 @@ class KickVODTests(unittest.TestCase):
         with patch.object(kick_vod, "_client", Factory(action=resume)), patch.object(kick_vod, "probe", return_value=self.actual):
             path, _ = kick_vod.download(self.cfg, self.job, self.folder)
         self.assertEqual(path.read_bytes(), b"complete-source")
+
+    def test_pause_during_metadata_prevents_first_media_request_and_can_resume(self):
+        db = DB(self.folder / "runtime")
+        folder = self.folder / "job"
+        fake = Factory(on_metadata=lambda: runtime.save(self.cfg, db, {"paused": True}))
+        def checkpoint(update):
+            runtime.require_active(self.cfg, db)
+        with patch.object(kick_vod, "_client", fake), patch.object(kick_vod, "probe") as probe:
+            with self.assertRaises(Paused):
+                kick_vod.download(self.cfg, self.job, folder, progress=checkpoint)
+        self.assertEqual(len(fake.extractions), 1)
+        self.assertEqual(fake.downloads, 0)
+        probe.assert_not_called()
+        self.assertEqual(list(folder.glob("*.mp4")), [])
+        self.assertEqual(list(folder.glob("*.part")), [])
+        runtime.save(self.cfg, db, {"paused": False})
+        resumed = Factory()
+        with patch.object(kick_vod, "_client", resumed), patch.object(kick_vod, "probe", return_value=self.actual):
+            source, _ = kick_vod.download(self.cfg, self.job, folder, progress=checkpoint)
+        self.assertEqual(resumed.downloads, 1)
+        self.assertEqual(source.read_bytes(), b"media-fixture")
+
+    def test_changed_config_pause_is_rechecked_after_metadata_without_callback(self):
+        fake = Factory(on_metadata=lambda: self.cfg.update(automation_paused=True))
+        with patch.object(kick_vod, "_client", fake), patch.object(kick_vod, "probe") as probe:
+            with self.assertRaises(Paused):
+                kick_vod.download(self.cfg, self.job, self.folder)
+        self.assertEqual(fake.downloads, 0)
+        probe.assert_not_called()
 
     def test_numeric_disk_full_errors_keep_partial_download_for_automatic_wait(self):
         errors = [OSError(errno.ENOSPC, "SECRET source write failed")]

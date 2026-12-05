@@ -12,8 +12,9 @@ from urllib.parse import urlsplit
 
 import requests
 
-from .errors import Blocked, Retry
+from .errors import Blocked, Paused, Retry
 from .locking import WorkerLock
+from .runtime import require_active
 from .transfers import SHA, digest
 
 log = logging.getLogger(__name__)
@@ -94,8 +95,8 @@ class Spool:
 
 
 class AgentClient:
-    def __init__(self, cfg, http=None):
-        self.cfg = cfg
+    def __init__(self, cfg, http=None, *, db=None):
+        self.cfg, self.db = cfg, db
         self.base = cfg["server_url"].rstrip("/")
         u = urlsplit(self.base)
         if (not u.hostname or u.username or u.password or u.query or u.fragment
@@ -108,19 +109,34 @@ class AgentClient:
             raise Blocked("Geçersiz ajan parça boyutu")
         self.http = http or requests.Session()
 
+    @staticmethod
+    def _retry_delay(response, default=30):
+        try:
+            value = response.headers.get("Retry-After", str(default))
+            if isinstance(value, bool):
+                raise ValueError
+            return min(86400, max(1, int(value)))
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            return default
+
     def request(self, method, path, **kwargs):
+        require_active(self.cfg, self.db)
         headers = {"Authorization": "Bearer " + self.cfg["agent_token"], **kwargs.pop("headers", {})}
         try:
             r = self.http.request(method, self.base + path, headers=headers,
                                   timeout=(10, 180), allow_redirects=False, **kwargs)
         except requests.RequestException:
             raise Retry("Aktarım bağlantısı kesildi") from None
-        if r.status_code in (408, 409, 429, 500, 502, 503, 504, 507):
+        if r.status_code == 503:
             try:
-                delay = min(86400, max(1, int(r.headers.get("Retry-After", "30"))))
-            except (TypeError, ValueError, AttributeError):
-                delay = 30
-            raise Retry(f"Aktarım sunucusu HTTP {r.status_code}", retry_after=delay)
+                payload = r.json()
+            except (ValueError, TypeError):
+                payload = None
+            if isinstance(payload, dict) and payload.get("code") == "automation_paused":
+                raise Paused("Aktarım sunucusu duraklatıldı; kayıt ve aktarım bilgileri korunuyor",
+                             retry_after=self._retry_delay(r, 300))
+        if r.status_code in (408, 409, 429, 500, 502, 503, 504, 507):
+            raise Retry(f"Aktarım sunucusu HTTP {r.status_code}", retry_after=self._retry_delay(r))
         if not 200 <= r.status_code < 300:
             raise Blocked(f"Aktarım sunucusu HTTP {r.status_code}; anahtar ve ayarları kontrol edin")
         try:
@@ -293,7 +309,11 @@ class OBSMonitor:
         self.req = self.events = None
 
 
-def deliver_once(cfg, spool, client):
+def deliver_once(cfg, spool, client, *, db=None):
+    try:
+        require_active(cfg, db)
+    except Paused:
+        return False
     rows = spool.list(ready=True)
     if not rows:
         return False
@@ -303,6 +323,11 @@ def deliver_once(cfg, spool, client):
         return False
     try:
         client.send(r, spool)
+    except Paused as exc:
+        delay = getattr(exc, "retry_after", None)
+        if type(delay) is int and delay > 0:
+            spool.update(r["id"], next_at=time.time() + min(delay, 86400), error=str(exc))
+        return False
     except Retry as exc:
         attempts = r["attempts"] + 1
         spool.update(r["id"], state="retry" if attempts < cfg["max_attempts"] else "blocked",
@@ -313,18 +338,26 @@ def deliver_once(cfg, spool, client):
     return True
 
 
-def run_agent(cfg, stop, once=False):
+def run_agent(cfg, stop, once=False, *, db=None):
     spool = Spool(cfg["data_dir"])
-    client = AgentClient(cfg)
+    client = AgentClient(cfg, db=db)
     monitor = OBSMonitor(cfg, spool)
     with WorkerLock(cfg["data_dir"], "agent.lock"):
         try:
             while not stop.is_set():
                 try:
+                    require_active(cfg, db)
+                except Paused:
+                    monitor.close()
+                    if once:
+                        return
+                    stop.wait(5)
+                    continue
+                try:
                     monitor.scan()
                 except Exception as exc:
                     log.warning("OBS bağlantısı: %s", type(exc).__name__)
-                deliver_once(cfg, spool, client)
+                deliver_once(cfg, spool, client, db=db)
                 if once:
                     return
                 stop.wait(5)

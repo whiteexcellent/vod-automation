@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .errors import Blocked, Retry, WaitingForSpace
+from .runtime import require_active
 
 INPUT_OPTIONS = ("-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,avi,flv,mpegts")
 MAX_VIDEO_BYTES = 256_000_000_000
@@ -249,11 +250,12 @@ def validate_vod_url(url, allowed_hosts):
         raise Blocked("VOD URL must use an explicitly allowlisted public HTTPS host") from None
 
 
-def source_file(job, cfg, folder):
+def source_file(job, cfg, folder, *, db=None):
     if job["kind"] in ("file", "agent"):
         return local_file(job["source"])
     if job["kind"] != "vod":
         raise Blocked("Unsupported source kind")
+    require_active(cfg, db)
     try:
         import requests
     except ImportError:
@@ -276,6 +278,7 @@ def source_file(job, cfg, folder):
     if final.exists() or marker.exists():
         raise Blocked("Uncommitted downloaded source exists; inspect it before retrying")
     url = validate_vod_url(job["source"], cfg.get("vod_allowed_hosts", []))
+    require_active(cfg, db)
     # A failed direct-file download restarts; resumable upload is handled separately.
     with requests.get(url, stream=True, timeout=(20, 90), allow_redirects=False,
                       headers={"Accept-Encoding": "identity"}) as response:
@@ -299,6 +302,7 @@ def source_file(job, cfg, folder):
         written = 0
         with partial.open("wb") as handle:
             for chunk in response.iter_content(1024 * 1024):
+                require_active(cfg, db)
                 written += len(chunk)
                 if written > cap:
                     raise Blocked("VOD exceeds configured download size limit")
@@ -308,6 +312,7 @@ def source_file(job, cfg, folder):
             os.fsync(handle.fileno())
         if size and written != size:
             raise Retry("Incomplete VOD download")
+    require_active(cfg, db)
     probe(partial)
     partial.replace(final)
     atomic_json(marker, {"url_hash": url_hash, "size": final.stat().st_size, "sha256": sha256(final)})

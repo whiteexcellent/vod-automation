@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULTS = {
     "channel_slug": "", "kick_channel_url": "", "broadcaster_id": 0,
-    "dry_run": True, "privacy": "private", "data_dir": "data",
+    "dry_run": True, "automation_paused": False, "privacy": "private", "data_dir": "data",
     "recordings_dir": "", "kick_client_id": "", "kick_client_secret": "",
     "youtube_client_secrets": "client_secret.json", "youtube_token": "token.json",
     "youtube_channel_id": "", "youtube_channel_handle": "", "youtube_made_for_kids": None,
@@ -58,7 +58,7 @@ def validate(cfg):
         raise ValueError("video_crf must be an integer between 0 and 23")
     if cfg["privacy"] not in ("private", "unlisted", "public") or cfg["shorts_privacy"] not in ("private", "unlisted", "public"):
         raise ValueError("privacy must be private, unlisted or public")
-    for name in ("dry_run", "ai_enabled", "shorts_enabled", "upload_shorts", "shorts_require_review", "obs_enabled", "ai_allow_model_download", "recording_allow_unmatched", "kick_vod_watch_enabled", "kick_vod_import_existing"):
+    for name in ("dry_run", "automation_paused", "ai_enabled", "shorts_enabled", "upload_shorts", "shorts_require_review", "obs_enabled", "ai_allow_model_download", "recording_allow_unmatched", "kick_vod_watch_enabled", "kick_vod_import_existing"):
         if type(cfg[name]) is not bool:
             raise ValueError(f"{name} must be a JSON boolean")
     if cfg["youtube_made_for_kids"] is not None and type(cfg["youtube_made_for_kids"]) is not bool:

@@ -1,17 +1,19 @@
-# VOD Automation Studio — 0.3.0 geliştirme sürümü
+# VOD Automation Studio — 0.5.0 geliştirme sürümü
 
-Kick kanal bağlantısından erişilebilen herkese açık FiveM RP VOD'larını bulup sıraya alan, en yüksek uygun kaynak biçiminde indiren, YouTube ve Shorts için hazırlayan hibrit sistem. Moderatörün bilgisayarında OBS kaydı bulunması gerekmez; yayıncı tarafındaki OBS ajanı ek kaynak olarak kullanılabilir.
+Kick kanal bağlantısından erişilebilen herkese açık FiveM RP VOD'larını bulup sıraya alan, tamamlanan kaydı en yüksek uygun kaynak biçiminde indiren ve seçilen başlık/kapakla YouTube'a **Gizli (`private`)** yükleyen hibrit sistem. Bu kurulumun kaynağı `https://kick.com/jantoo`, hedefi `https://www.youtube.com/@imjanto`dur. Moderatörün bilgisayarında OBS kaydı bulunması gerekmez; yayıncı tarafındaki OBS ajanı ek kaynak olarak kullanılabilir. Shorts hazırlama ve yükleme ayrıca açılabilen işlevlerdir.
 
-**Durum:** V1–V6 akışını kapsayan geliştirme sürümüdür. Güncel doğrulama sonuçları `docs/QA.md` dosyasındadır. Jantoo'nun herkese açık kanal listesi ve örnek VOD metadatası hesap bağlantısı olmadan doğrulandı; gerçek bir uzun VOD'un YouTube'a uçtan uca aktarımı henüz tamamlanmadı. YouTube hesabı ve isteğe bağlı gerçek OBS oturumu bağlı değildir. Otomasyon varsayılan olarak test modunda başlar.
+**Durum:** V1–V6 akışını kapsayan geliştirme sürümüdür. Değişiklikler Windows reposuna birleştirildi; tam çevrimdışı kontrol 332 başarılı Python testi, 54 panel mantık kontrolü ve 59 Chrome senaryosuyla geçti. Windows izinlerine bağlı 3 sembolik bağlantı testi atlandı; bunlar Linux kontrolünde geçti. Güncel kanıt ve sınırlar [docs/QA.md](docs/QA.md) içindedir. Gerçek uzun VOD'un YouTube'a uçtan uca aktarımı, YouTube hesap bağlantısı ve isteğe bağlı gerçek OBS oturumu henüz doğrulanmadı.
+
+**6 Aralık 2026 çalışma kararı:** Kısıtlı internet ve disk nedeniyle gerçek kanal taraması, VOD indirme, yükleme ve model indirme denemeleri ertelendi. Yerel kurulumda servis durduruldu ve duraklatma kaydedildi; son doğrulamada 19 alan bekleyen iş korunuyordu. Pazartesi veya başka bir tarihte otomatik devam kuralı yoktur. `config.jantoo.example.json` duraklatılmış başlar. Daha sonraki kısa/düşük çözünürlüklü denemelerin planı [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) içindedir; üretim kalitesi ayarları korunur.
 
 ## Bu sürümde neler var?
 
 | Alan | Uygulanan işlev |
 | --- | --- |
-| V1 — kaynak ve yükleme | Kick kanal bağlantısından mevcut arşiv ve yeni VOD keşfi, tek VOD ekleme, isteğe bağlı resmî Kick olayları/OBS ajanı, YouTube resumable upload |
-| V2 — süreklilik | SQLite kuyruk, kalıcı keşif listesi, işlem kilidi, yeniden başlatma kurtarması, disk alanı açılınca otomatik devam, tekrar deneme, SHA-256 doğrulaması, kaynak kimliğiyle yinelenme kontrolü |
-| V3 — panel | Kanal bağlantısı ve takip ayarları, bulunan VOD kataloğu, Türkçe kuyruk/durum ekranı, arama ve filtre, video/Shorts önizlemesi, inceleme, yeniden deneme, yüklemeye gönderme |
-| V4 — içerik hazırlama | Kaynak kalitesi/FPS koruması, kalite raporu, Kick başlığından metadata, Türkçe kapak, uzun VOD'u parçalara ayırma, bölüm zamanları |
+| V1 — kaynak ve yükleme | Kick kanal bağlantısından mevcut arşiv ve yeni VOD keşfi, kaynak tamamlanmasını bekleme, tek VOD ekleme, isteğe bağlı resmî Kick olayları/OBS ajanı, YouTube resumable upload ve açık `private` görünürlüğü |
+| V2 — süreklilik | Kalıcı genel duraklatma, SQLite kuyruk, keşif listesi, işlem kilidi, yeniden başlatma kurtarması, işlemler açıkken disk beklemeden devam, sunucu bekleme sürelerine uyum, SHA-256 doğrulaması ve yinelenme kontrolü |
+| V3 — panel | Duraklat/devam ettir, kanal bağlantısı ve takip ayarları, başlık şablonu ve özel kapak tercihleri, bulunan VOD kataloğu, Türkçe kuyruk/durum ekranı, arama ve filtre, video/Shorts önizlemesi, iş bazında inceleme, yeniden deneme, yüklemeye gönderme |
+| V4 — içerik hazırlama | Kaynak kalitesi/FPS koruması, kalite raporu, başlık şablonundan metadata, Türkçe üretilen kapak veya seçilen JPEG/PNG, uzun VOD'u parçalara ayırma, bölüm zamanları |
 | V5 — aday seçimi | Yerel Whisper ile Türkçe konuşma çözümü, kelime zamanları ve açıklanabilir aday puanlama |
 | V6 — Shorts | Oyun karesini koruyan bulanık arka planlı dikey video, gömülü Türkçe altyazı, klip seçimi, isteğe bağlı otomatik yükleme |
 
@@ -19,19 +21,21 @@ V5, konuşma metnine dayalı bir ilk seçicidir. RP olay örgüsünü güvenilir
 
 ## Mimari
 
-Ana giriş, panelde kaydedilen Kick kanal bağlantısıdır; bu kurulumun hedefi `https://kick.com/jantoo`dur. Takip açıkken sunucu varsayılan olarak beş dakikada bir arşivi kontrol eder. `kick_vod_import_existing=true` varsayılanıyla ilk başarılı taramada erişilebilen mevcut VOD'lar da keşif listesine alınır. Liste veritabanına kaydedilir ve her taramada en çok 10 aday iş kuyruğuna aktarılır; kalan adaylar yeniden başlatmada korunur. Sonraki taramalar yeni görülen VOD'ları ekler. Aynı video kimliği ikinci bir iş veya yükleme açmaz.
+Ana giriş, panelde kaydedilen Kick kanal bağlantısıdır; bu kurulumun hedefi `https://kick.com/jantoo`dur. İşlemler ve takip açıkken sunucu varsayılan olarak beş dakikada bir arşivi kontrol eder. `kick_vod_import_existing=true` varsayılanıyla ilk başarılı taramada erişilebilen mevcut VOD'lar da keşif listesine alınır. Liste veritabanına kaydedilir ve her taramada en çok 10 aday iş kuyruğuna aktarılır; kalan adaylar yeniden başlatmada korunur. Sonraki taramalar yeni görülen VOD'ları ekler. Aynı video kimliği ikinci bir iş veya yükleme açmaz.
+
+Yayının bitmesi, Kick VOD'unun aynı anda indirilmeye hazır olduğu anlamına gelmez. Kaynak hâlâ canlı veya tamamlanmamış görünüyorsa iş `waiting_source` aşamasında bekler ve sonra yeniden değerlendirilir. İsteğe bağlı doğrulanmış yayın bitiş webhook'u arşiv taraması ister; VOD dosyası yerine geçmez ve doğrudan bir indirme bağlantısı sağlamaz. Aktarım, erişilebilir tamamlanmış kaynak bulunduğunda başlar.
 
 Alım, güncel yt-dlp Kick adaptörüyle normal herkese açık HTTPS erişimi üzerinden yapılır. En yüksek uygun çözünürlük/FPS seçilir; erişim gerektiren veya artık bulunmayan VOD açıklayıcı hatayla durur. İndirme ve hazırlanacak kopya için disk alanı önceden hesaplanır. Alan yetmediğinde iş `waiting_space` durumunda bekler; yeterli alan bulunduğunda yeniden sıraya alınır. Disk bekleme ağ hatası deneme hakkını tüketmez. Kısmi aktarım ve hazırlanmış çıktılar devam denemesinde doğrulanarak kullanılır. Platform değişiklikleri adaptör güncellemesi gerektirebilir.
 
 Yayıncı isterse **OBS ajanı** da kullanılabilir. Kayıt bittiğinde dosyayı kalıcı yerel kuyruğuna alır, sunucudaki bitmiş Kick yayınıyla eşleştirir ve parçalı aktarımı başlatır. Sunucu boyut/SHA-256 doğrulamasından sonra dosyayı işleme kuyruğuna ekler. Bu yol için yayıncı bilgisayarında kurulum gerekir; moderatör tarafındaki VOD akışının koşulu değildir.
 
-İşleyici VOD, kapak, konuşma çözümü ve Shorts dosyalarını hazırlar. Test modu açıksa burada durur. Yükleme açıksa YouTube'a gönderir, ardından bağımsız durum kontrolü videonun işlenmesini takip eder. Uzun medya işlemi Kick sorgularını durdurmaz.
+İşleyici VOD, kapak ve etkinleştirilmişse konuşma çözümü/Shorts dosyalarını hazırlar. `dry_run=true` ise YouTube yüklemesi yapılmaz. Genel duraklatma kaldırılmış, hesap doğrulanmış ve yükleme açılmışsa video YouTube'a açıkça `private` olarak gönderilir; ardından bağımsız durum kontrolü işlenmesini takip eder. Shorts yüklemesi açılırsa aynı gizlilik kuralı uygulanır. Otomatik herkese açık yayın veya zamanlı görünürlük değişimi yapılmaz. Uzun medya işlemi Kick sorgularını durdurmaz.
 
 Panelin kanal alanı `https://kick.com/KANAL` biçimindeki ana kanal bağlantısını kabul eder. İsteğe bağlı tek VOD alanı ise `https://kick.com/KANAL/videos/VIDEO-KIMLIGI` biçimindeki tamamlanmış kaydı alır. Bu alanlar ayrı amaç taşır; rastgele m3u8 bağlantısı kabul edilmez. Kaynak kanal ayrıca metadata üzerinden doğrulanır. Yedek olarak yetkili doğrudan dosya bağlantısı ve yerel kayıt alımı da korunur.
 
 ## Windows'ta kurulum
 
-Gerekenler: Python 3.12+, PATH üzerinde `ffmpeg` ve `ffprobe`, uzun kayıtlar için yeterli disk. Kayıt, işlenmiş VOD ve Shorts aynı anda tutulacağı için kaynak dosya boyutunun birkaç katı boş yer ayırın. Sistem orijinal kaydı otomatik silmez.
+Gerekenler: Python 3.12+, PATH üzerinde `ffmpeg` ve `ffprobe`, uzun kayıtlar için yeterli disk. Kayıt, işlenmiş VOD ve Shorts aynı anda tutulacağı için kaynak dosya boyutunun birkaç katı boş yer ayırın. Sistem orijinal kaydı otomatik silmez. Aşağıdaki kurulum ve deneme adımları kullanıcı hazır olduğunda uygulanır; mevcut geliştirme çalışması gerçek aktarımı veya yeni paket/model indirmesini başlatmaz.
 
 1. Projeyi `C:\Users\zulak\Downloads\vod-automation` klasöründe kullanın. Güncellemede mevcut `data`, yapılandırma, OAuth dosyaları ve `.git` korunmalıdır.
 2. `SETUP.bat` sanal ortamı ve temel/OBS bağımlılıklarını kurar. Yapılandırma yoksa oluşturur; mevcut ayar dosyasının üzerine yazmaz.
@@ -48,22 +52,24 @@ python -m venv .venv
 .venv\Scripts\python.exe -m vod.app serve
 ```
 
-Tek dosyayla hesap bağlantısız deneme:
+Hazır bir yerel dosyayla ileride yapılabilecek hesap bağlantısız deneme; moderatörün normal Kick akışı için gerekli değildir:
 
 ```bat
 .venv\Scripts\python.exe -m vod.app enqueue "D:\OBS\tamamlanmis-kayit.mkv" --title "FiveM RP"
 .venv\Scripts\python.exe -m vod.app once
 ```
 
-`once`, aynı veri klasöründe çalışan `serve` varken ikinci bir işleyici açamaz. Sunucu zaten çalışıyorsa yalnızca `enqueue` yeterlidir.
+`once`, aynı veri klasöründe çalışan `serve` varken ikinci bir işleyici açamaz. Sunucu zaten çalışıyorsa yalnızca `enqueue` yeterlidir. Genel duraklatma açıkken iş kuyruğa alınabilir, fakat işlenmez. Mevcut gerçek kuyruğu deneme amacıyla devam ettirmeyin.
 
 ## OBS olmadan moderatör akışı
+
+Bu akış kullanıcı gerçek çalışmaya hazır olduğunda etkinleştirilir. Şimdilik `automation_paused=true` ve `dry_run=true` korunur; kanal/başlık/kapak tercihleri yerel panelde hazırlanabilir.
 
 1. `START_PANEL.bat` ile sunucuyu çalıştırın ve panel anahtarıyla giriş yapın.
 2. Kanal alanına `https://kick.com/jantoo` yazın. Otomatik takibi açın; mevcut yayınları da almak için varsayılan mevcut arşiv seçimini açık bırakıp kaydedin. VOD bağlantılarını tek tek bulmak gerekmez.
 3. Kanal ayarları kaydedildiğinde açık takip için tarama istenir. Panelde bulunan VOD'ları, son kontrolü ve bağlı işlerin durumunu izleyin. Yeniden tarama düğmesi ayrıca bir kontrol isteği bırakır; HTTP isteği boyunca Kick yanıtı beklenmez.
 4. Yalnızca bundan sonraki VOD'ları istiyorsanız mevcut arşiv seçimini kapatın. Yeni bir kanalın ilk başarılı taraması bu modda başlangıç listesini kaydeder. Seçenek daha sonra açılırsa önceki başlangıç listesinde atlanan ve hâlâ erişilebilen kayıtlar da bir kez içeri alınır. Önceden oluşmuş işler iptal edilmez veya tekrar oluşturulmaz.
-5. `dry_run=true` iken indirme ve hazırlama yapılır; YouTube'a gönderilmez. Hesap bağlandıktan sonra yükleme modu ayrıca açılır. Belirli bir kayıt için tek VOD alanı kullanılabilir.
+5. Genel duraklatma kapalı ve `dry_run=true` iken indirme ve hazırlama yapılır; YouTube'a gönderilmez. Hesap bağlantısı, başlık/kapak ve içerik sahibinin izleyici kitlesi seçimi [YouTube kurulum rehberine](docs/YOUTUBE_SETUP.md) göre tamamlandıktan sonra yükleme modu ayrıca açılır. Belirli bir kayıt için tek VOD alanı kullanılabilir.
 
 Paneldeki kanal bağlantısı, takip açma/kapama ve mevcut arşiv seçimi `data/queue.sqlite` içindeki ayarlarda saklanır; yeniden başlatmada korunur. İlk değerler `config.json` içinden gelir. Panelden kayıt yapıldıktan sonra bu üç seçimde veritabanındaki değerler geçerlidir; sonradan yalnızca dosyadaki karşılığını değiştirmek panel seçimini değiştirmez. Tarama aralığı ve liste sınırı `config.json` ayarlarıdır; bunları değiştirdikten sonra sunucuyu yeniden başlatın.
 
@@ -87,6 +93,30 @@ Komut satırı karşılıkları:
 `scan-vods`, kaydedilmiş kanal ayarlarıyla bir tarama yapıp en çok 10 adayı kuyruğa aktarır; varsayılan mevcut arşiv seçimi ilk taramada da geçerlidir. Bu tek seferlik komut otomatik takip kapalıyken de açık bir tarama isteğidir. VOD indirme veya işleme işini çalışan sunucu ya da `once` yürütür. Sunucu kapalıyken arka planda periyodik tarama yapılmaz; Windows başlangıç servisi bu sürümde kurulmaz. Liste dışındaki erişilebilir bir VOD, bağlantısı biliniyorsa tek VOD alanından ayrıca eklenebilir.
 
 Kick geliştirici uygulaması bilgileri bu herkese açık VOD akışı için gerekli değildir. Resmî webhook ve OBS eşleştirmesi kullanılırsa aşağıdaki ek ayarlar gerekir.
+
+## Başlık, kapak ve gizli yükleme tercihleri
+
+Paneldeki **YouTube yükleme tercihleri** alanında varsayılan başlık şablonu ve kapak seçilir. `{source_title}` Kick başlığını, `{channel}` kanal adını, `{date}` kaynak tarihi varsa onu, yoksa işin oluşturulma tarihini Türkiye saatine göre kullanır. Örneğin `Jantoo | {source_title} | {date}` girilebilir. Şablon en çok 250 karakterdir; son YouTube başlığı boşluklar düzenlendikten sonra 100 karaktere kısaltılır. Desteklenmeyen şablon alanları, kontrol karakterleri ve `<` / `>` kabul edilmez.
+
+Kapak için üretilen görsel veya kullanıcının seçtiği tek kareli JPEG/PNG kullanılabilir. **Bu uygulamanın sınırı 2 MiB'dır**; dosya gerçekten JPEG/PNG olmalı, bir kenarı 8192 pikseli ve toplamı 16 milyon pikseli aşmamalıdır. Bu sınırlar uygulamaya aittir; güncel YouTube API sınırıyla aynı olduğu varsayılmaz. Geçerli özel görselin baytları korunur, sessizce küçültülmez. Dosyayı seçmek yerel varlığı hazırlar; varsayılan olarak kullanılabilmesi için **Tercihleri kaydet** adımı tamamlanır.
+
+İlk yüklemeden önce bir işin inceleme alanında başlığı ve kapağı ayrıca değiştirilebilir. Yükleme başladığında o işin tercihleri sabitlenir; yeniden deneme başka bir başlık/kapakla yeni video oluşturmaz. Özel kapak aktarımı başarısız olursa mevcut YouTube video kimliği korunarak kapak aşaması tekrar denenir. Panel, daha önce YouTube'a gönderilmiş başlık/açıklamayı uzaktan düzenleyen bir editör değildir.
+
+VOD ve etkinleştirilmiş Shorts yüklemeleri API'ye açıkça `privacyStatus=private` gönderir. Panelde görünen **Gizli (private)** hedefi otomatik herkese açık yayına çevrilmez. YouTube hesabı, kanal doğrulaması, özel kapak/uzun video uygunluğu ve gelecekteki etkinleştirme sırası: [docs/YOUTUBE_SETUP.md](docs/YOUTUBE_SETUP.md).
+
+## İnternet ve işlem duraklatma
+
+Paneldeki **İşlemleri duraklat** düğmesi genel durumu veritabanına kaydeder. Uygulamanın yeniden başlaması bu seçimi kaldırmaz. **İnternet işlemlerini aç** düğmesi açıkça kullanılana kadar yeni kanal sorguları, indirmeler, YouTube kontrolleri/yüklemeleri, OAuth yetkilendirmesi ve ajan aktarımları bekler. Yerel kuyruk/katalog görüntüleme, başlık/kapak tercihleri, iş incelemesi ve kanal ayarlarını kaydetme kullanılabilir.
+
+Duraklatma iş birliğine dayalıdır: başlamış bir HTTP çağrısı veya FFmpeg aşaması ilk uygun kontrol noktasına kadar sürebilir. Mevcut parça ve doğrulanmış çıktılar korunur. Duraklatma hata denemesi sayılmaz; bekleyen tarama isteği kaybolmaz. Ayar bozuksa işlemler güvenli biçimde kapalı tutulur. Zamanla otomatik devam yoktur.
+
+| Seçim | Etkisi |
+| --- | --- |
+| `automation_paused=true` | Yeni otomatik iş/ağ aşamalarını durdurur; kalıcı runtime kaydı varsa o önceliklidir |
+| `dry_run=true` | YouTube yüklemesini kapatır; genel duraklatma kapalıysa indirme ve hazırlama yapılabilir |
+| `kick_vod_watch_enabled=false` | Periyodik keşfi kapatır; genel duraklatma kapalıysa mevcut kuyruk işlenebilir |
+
+Yerel komutlar `python -m vod.app pause` ve `python -m vod.app resume` şeklindedir. API karşılıkları `GET /api/runtime` ve `POST /api/runtime` olur; yazma gövdesi `{paused, expected_revision?}` kullanır. Duraklatılmış açık tarama isteği 409, webhook ve aktarım yazmaları `automation_paused` koduyla 503 ve `Retry-After: 300` döndürür. Ajan bu durumu hata bütçesinden düşmeden bekler.
 
 ## Görüntü kalitesini koruma
 
@@ -142,23 +172,27 @@ Kick geliştirici uygulamasına herkese açık HTTPS `/webhook/kick` adresini gi
 .venv\Scripts\python.exe -m vod.app subscribe
 ```
 
-Abonelik varsa ikinci kez açılmaz. İmza, ham gövde/mesaj kimliği/zaman üzerinden doğrulanır; yayınevi kimliği ve olay sürümü kontrol edilir. İmza anahtarı resmî uçtan alınır ve gerektiğinde yenilenir. Başarılı iki çevrimdışı sorgu yedek bitiş algılaması sağlar; API hatası yayın bitişi sayılmaz. HTTP sorgularından çıkarılan bitiş zamanı yaklaşık bir gözlemdir.
+Abonelik varsa ikinci kez açılmaz. İmza, ham gövde/mesaj kimliği/zaman üzerinden doğrulanır; yayıncı kimliği ve olay sürümü kontrol edilir. İmza anahtarı resmî uçtan alınır ve gerektiğinde yenilenir. Doğrulanmış bitiş olayı VOD keşfi için tarama isteği bırakır; arşivin hazır olması ayrıca beklenir. Başarılı iki çevrimdışı sorgu yedek bitiş algılaması sağlar; API hatası yayın bitişi sayılmaz. HTTP sorgularından çıkarılan bitiş zamanı yaklaşık bir gözlemdir. Webhook kurulmasa da kanalın periyodik arşiv takibi kullanılabilir.
 
 Uzak kurulumda ters proxy yalnızca gereken uçları yayınlamalı; agent token ve panel token farklıdır. Panelin yerel adresinden gelen istekler de kimlik doğrulaması ister. HTTPS üzerinden panel kullanılacaksa `public_origin` tam origin olarak ayarlanmalı. Büyük aktarım gövdeleri için proxy sınırını en az 16 MiB + başlık payı ve zaman aşımını aktarım hızına göre ayarlayın. Bu depo ters proxy/TLS sertifikası dağıtımını otomatik yapmaz.
 
 ## YouTube bağlantısı
 
-Google Cloud'da YouTube Data API v3 açık, masaüstü OAuth istemcisi hazır olmalı. İstemci dosyası `client_secret.json` olarak tutulabilir.
+Tam kurulum ve resmî kaynaklar [docs/YOUTUBE_SETUP.md](docs/YOUTUBE_SETUP.md) içindedir. Google Cloud'da YouTube Data API v3 ve masaüstü OAuth istemcisi gerekir. Kanal sahibi, doğru YouTube kanalıyla Google onayını verir; Kick moderatörlüğü veya yalnızca Studio kanal izni API yetkisi sağlamaz. API anahtarı tek başına yükleme için yeterli değildir. Şifre, `client_secret.json` veya `token.json` sohbete ya da Git'e eklenmez.
+
+**Bu bağlantı şu anda yapılmaz.** Genel duraklatma `authorize` komutunu da engeller. Kullanıcı hazır olduğunda ana `serve` süreci durdurulmuş ve `dry_run=true` korunmuş olmalıdır. Ardından yalnızca yetkilendirme için aşağıdaki sıra uygulanır; son `pause`, yetkilendirme başarısız olsa bile çalıştırılır:
 
 ```bat
-.venv\Scripts\python.exe -m vod.app authorize
+.venv\Scripts\python.exe -m vod.app --config config.json resume
+.venv\Scripts\python.exe -m vod.app --config config.json authorize
+.venv\Scripts\python.exe -m vod.app --config config.json pause
 ```
 
-Tarayıcıda yayıncının doğru YouTube kanalı seçilir; komut seçilen kanal kimliğini döndürür. `youtube_channel_handle` ayarlıysa bu handle'ın resmî API'de çözümlenen kimliğiyle seçilen kanal karşılaştırılır; bu kurulumda hedef `@imjanto`dur. `youtube_channel_id` komutun doğruladığı kimliğe ayarlanır. `youtube_made_for_kids` içerik sahibi tarafından `true` veya `false` seçilmelidir; `null` iken yükleme engellenir.
+Çalışan sunucu varken bu sırayı kullanmayın: `resume`, bekleyen gerçek işleri de serbest bırakabilir. Tarayıcıda yayıncının doğru YouTube kanalı seçilir; komut doğrulanmış kanal kimliğini döndürür. Operatör bu kimliği `youtube_channel_id` alanına yazar; komutun yapılandırmayı kendiliğinden doldurduğu varsayılmaz. Hedef `youtube_channel_handle=@imjanto` ile yapılandırılmış kanal kimliği birlikte doğrulanır; yanlış hesap seçimi mevcut token'ı değiştirmez. `youtube_made_for_kids`, içerik sahibi tarafından `true` veya `false` seçilmelidir; `null` iken yükleme engellenir.
 
-İlk canlı denemede `privacy=private` ile küçük bir video kullanın. Yüklemeyi açmak için `dry_run=false` ayarlanıp sunucu yeniden başlatılır. Önceden hazırlanmış kayıt panelden yükleme kuyruğuna alınabilir. Yeni kayıtlar doğrudan akışa girer. `privacy=public` ya da `unlisted` seçimi yapılandırmadan yapılabilir.
+İlk gerçek deneme ayrıca kararlaştırılan küçük bir örnekle yapılmalıdır. Sonraki sürekli çalışmada `dry_run=false` ayarlanır, sunucu yeniden başlatılır ve genel duraklatma açıkça kaldırılır. Önceden hazırlanmış işler ve alan bekleyen kuyruk da devam edebilir. VOD/Shorts için `private` görünürlüğü korunur; bu akış otomatik herkese açık paylaşım içermez. OAuth uygulamasının Testing durumunda kalması ve kanalın uzun video/özel kapak özelliklerine erişimiyle ilgili koşullar kurulum rehberinde açıklanır.
 
-Sistem OAuth kanalını doğrular; upload kimliğini kanalına bağlar; yükleme oturumu ve son video kimliğini SQLite'ta saklar. Son yanıt kaybolursa aynı oturum sorgulanır. Süresi dolmuş/belirsiz oturum için otomatik yeni video açılmaz. Studio'da önceki yüklemenin sonucu incelenmelidir. Eski sürümden kalan ve kanal bağı olmayan upload satırları da bu incelemeyi gerektirir.
+Sistem OAuth kanalını doğrular; upload kimliğini kanalına bağlar; yükleme oturumu ve son video kimliğini SQLite'ta saklar. Son yanıt kaybolursa aynı oturum sorgulanır. Süresi dolmuş/belirsiz oturum için otomatik yeni video açılmaz. Kapak yüklemesi başarısız olduğunda da video kimliği korunur; kapak yeniden denenirken VOD tekrar yüklenmez. Studio'da önceki yüklemenin sonucu incelenmelidir. Eski sürümden kalan ve kanal bağı olmayan upload satırları da bu incelemeyi gerektirir.
 
 `uploaded`: baytlar kabul edildi. `processing`: YouTube hâlâ işliyor. `completed`: API işleme başarı durumunu bildirdi. Bu durum telif uygunluğu, reklam uygunluğu veya herkese açık yayında olma garantisi vermez; görünürlük ayrıca gösterilir.
 
@@ -181,7 +215,7 @@ Shorts seçenekleri:
 | `shorts_width`, `shorts_height` | Varsayılan 1080×1920 |
 | `upload_shorts` | Üretilen klipleri YouTube'a da yükle; başlangıçta kapalı |
 | `shorts_require_review` | Açıkken panelde seçilmiş klipler yüklenir |
-| `shorts_privacy` | Shorts görünürlüğü; varsayılan private |
+| `shorts_privacy` | Bu akışta `private`; API isteğinde gizlilik açıkça belirtilir |
 
 Tam otomatik klip yükleme için `upload_shorts=true` ve `shorts_require_review=false` ayarlanır. İncelemeli akışta uzun VOD yüklenmiş olsa bile panelde ek Shorts seçilebilir; mevcut VOD ikinci kez yüklenmez. Yayınlanmış başlık/açıklamanın güncellenmesi bu panelin kapsamı dışındadır.
 
@@ -203,13 +237,14 @@ Uçlar ve ayrıntılı akış: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 node tests/test_panel.mjs --logic-only
 ```
 
-`tools/verify.py` Python ve panel mantık kontrollerini birlikte çalıştırıp `docs/QA_REPORT.json` üretir. `--browser` seçeneği, gerçek tarayıcı kontrolünü de aynı rapora ekler:
+`tools/verify.py --offline` Python ve panel mantık kontrollerini birlikte çalıştırıp `docs/QA_REPORT.json` üretir. Dış DNS/socket erişimleri engellenir; Python alt süreçleri aynı korumayı devralır. FFmpeg/ffprobe yalnızca yerel girişlerle kullanılabilir. Beklenmeyen bir dış erişim denemesi, uygulama hatayı yakalasa bile kontrolü başarısız yapar. Bu, test süreci korumasıdır; işletim sistemi güvenlik duvarı değildir.
+
+Kurulu bağımlılıklarla küçük çevrimdışı kontrol:
 
 ```bat
-npm ci
-.venv\Scripts\python.exe tools\verify.py --browser
+.venv\Scripts\python.exe tools\verify.py --offline
 ```
 
-Windows'ta tarayıcı testi kurulu Google Chrome'u geçici bir test profiliyle kullanır; kişisel oturuma dokunmaz. Diğer sistemlerde Playwright Chromium kurulumu gerekir. Bu bilgisayarda gerçek Chrome ile masaüstü/mobil görünüm, giriş, inceleme, yeniden deneme ve önizleme kontrolleri çalıştırıldı. Test verileri yapaydır; gerçek API davranışı ayrıca yerel HTTP ve bağımlılık enjeksiyonlu testlerle doğrulanır.
+Playwright ve Chrome/Chromium zaten kuruluysa `--browser` eklenir. Tarayıcı testi ayrı yerel test API'si ve yapay kayıtlar kullanır; dış istekleri kapatır. Windows'ta kurulu Google Chrome, diğer sistemlerde mevcut Playwright Chromium kullanılır. 0.5.0 için Windows birleşik kontrolü tamamlandı; Python ve Chrome kontrollerinde beklenmeyen dış ağ girişimi olmadı. Önceki sürümlerin raporları tarihli olarak saklanır. Bu kontrol komutları paket veya tarayıcı indirmez.
 
 Test raporu ve doğrulanmamış noktalar: [docs/QA.md](docs/QA.md).

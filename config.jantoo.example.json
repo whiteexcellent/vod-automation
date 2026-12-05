@@ -19,5 +19,6 @@
   "shorts_enabled": false,
   "upload_shorts": false,
   "shorts_require_review": true,
-  "shorts_privacy": "private"
+  "shorts_privacy": "private",
+  "automation_paused": true
 }

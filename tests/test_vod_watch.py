@@ -7,9 +7,10 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from vod import vod_watch
+from vod import runtime, vod_watch
+from vod.channel import ACK, REQUEST, ChannelService
 from vod.db import DB
-from vod.errors import Blocked, Retry
+from vod.errors import Blocked, Paused, Retry
 from vod.locking import WorkerLock
 
 
@@ -118,6 +119,66 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(failed["last_scan_at"], 400)
         self.assertEqual(vod_watch.status(self.cfg, self.db)["state"], "blocked")
         self.assertEqual(self.scan([entry(2), entry(1)], now=700)["last_queued_count"], 1)
+
+    def test_direct_paused_watch_does_not_lookup_or_drain_pending(self):
+        self.seed(pending=[1, 2])
+        before = self.saved()
+        runtime.save(self.cfg, self.db, {"paused": True})
+        with patch("vod.vod_watch.kick_vod.archive") as archive, self.assertRaises(Paused):
+            vod_watch.watch_once(self.cfg, self.db, now=400)
+        archive.assert_not_called()
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(self.db.list(), [])
+
+    def test_real_watcher_propagates_adapter_pause_without_draining_or_scan_ack(self):
+        self.seed(pending=[1, 2])
+        channels = ChannelService(self.cfg, self.db)
+        channels.save({"url": "https://kick.com/jantoo", "enabled": True, "import_existing": False})
+        request = self.db.setting(REQUEST)
+        before = self.saved()
+        health = self.db.setting("kick_vod_watch:jantoo:health")
+        def paused_archive(*args, **kwargs):
+            runtime.save(self.cfg, self.db, {"paused": True})
+            raise Paused("fixture pause")
+        with patch("vod.vod_watch.kick_vod.archive", side_effect=paused_archive):
+            self.assertIsNone(channels.run_if_due())
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(self.db.setting("kick_vod_watch:jantoo:health"), health)
+        self.assertEqual(self.db.setting(REQUEST), request)
+        self.assertIsNone(self.db.setting(ACK))
+        self.assertEqual(self.db.list(), [])
+        self.assertTrue(channels.status()["scan_requested"])
+
+    def test_pause_while_metadata_finishes_does_not_start_pending_drain(self):
+        self.seed(pending=[1, 2])
+        before = self.saved()
+        def paused_archive(*args, **kwargs):
+            runtime.save(self.cfg, self.db, {"paused": True})
+            return {"channel": "jantoo", "url": "https://kick.com/jantoo", "items": [],
+                    "limit": 10, "scanned_count": 0, "excluded_count": 0, "available_count": 0,
+                    "truncated": False, "provider_exhausted": True,
+                    "coverage": "provider_listing", "history_complete": False}
+        with patch("vod.vod_watch.kick_vod.archive", side_effect=paused_archive), self.assertRaises(Paused):
+            vod_watch.watch_once(self.cfg, self.db, now=400)
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(self.db.list(), [])
+
+    def test_pause_between_candidate_enqueues_preserves_checkpoint_for_deduplication(self):
+        self.seed(pending=[1, 2])
+        enqueue = self.db.enqueue
+        def first_then_pause(*args, **kwargs):
+            result = enqueue(*args, **kwargs)
+            runtime.save(self.cfg, self.db, {"paused": True})
+            return result
+        with patch.object(self.db, "enqueue", side_effect=first_then_pause), self.assertRaises(Paused):
+            self.scan([], now=400)
+        self.assertEqual(len(self.db.list()), 1)
+        self.assertEqual(len(self.saved()["pending"]), 2)
+        runtime.save(self.cfg, self.db, {"paused": False})
+        result = self.scan([], now=700)
+        self.assertEqual((result["last_queued_count"], result["last_existing_count"]), (1, 1))
+        self.assertEqual(result["pending_count"], 0)
+        self.assertEqual(len(self.db.list()), 2)
 
     def test_entire_scan_is_validated_before_any_candidate_is_saved(self):
         self.scan([entry(1)])

@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import math
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -9,6 +11,9 @@ from datetime import datetime
 from pathlib import Path
 
 from .errors import Blocked, Retry
+from .runtime import paused_in_connection
+
+_UNSET = object()
 
 
 def epoch(value):
@@ -153,6 +158,8 @@ class DB:
     def claim(self):
         with self.conn() as c:
             c.execute("BEGIN IMMEDIATE")
+            if paused_in_connection(c):
+                return None
             row = c.execute("""SELECT * FROM jobs WHERE state IN ('queued','retry')
                 AND next_at<=? ORDER BY created LIMIT 1""", (time.time(),)).fetchone()
             if not row:
@@ -163,6 +170,19 @@ class DB:
             d["attempts"] += 1
             d["state"] = "running"
             return d
+
+    def defer_paused(self, jid):
+        """Release a claimed job at a pause checkpoint without spending a retry."""
+        with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            changed = c.execute("""UPDATE jobs SET state='queued',stage='queued',error=NULL,next_at=0,
+                attempts=MAX(0,attempts-1),updated=? WHERE id=? AND state='running'""", (now, jid)).rowcount
+            if not changed:
+                return False
+            c.execute("INSERT INTO job_logs(job_id,at,stage,message) VALUES(?,?,?,?)",
+                      (jid, now, "paused", "İşlem duraklatıldı; iş ve hazırlanmış sonuçlar korundu"))
+        return True
 
     def recover(self):
         """Only call while holding WorkerLock for this data directory."""
@@ -217,6 +237,8 @@ class DB:
         resumed = []
         with self.conn() as c:
             c.execute("BEGIN IMMEDIATE")
+            if paused_in_connection(c):
+                return resumed
             rows = c.execute("SELECT id,wait_info FROM jobs WHERE state='waiting_space' AND next_at<=?", (now,)).fetchall()
             for row in rows:
                 try:
@@ -260,7 +282,37 @@ class DB:
         if public:
             for key in ("source", "fingerprint", "source_signature"):
                 d.pop(key, None)
+            d["metadata_locked"] = self.metadata_locked(jid)
         return d
+
+    @staticmethod
+    def _metadata_locked(connection, jid, row):
+        result = json.loads(row["result"] or "{}")
+        return (row["state"] in ("uploaded", "processing", "completed")
+                or bool(result.get("videos"))
+                or connection.execute("SELECT 1 FROM uploads WHERE substr(id,1,?)=? LIMIT 1",
+                                      (len(jid) + 1, jid + ":")).fetchone() is not None)
+
+    def metadata_locked(self, jid):
+        """Remote initialization freezes metadata, including ambiguous outcomes."""
+        with self.conn() as connection:
+            row = connection.execute("SELECT state,result FROM jobs WHERE id=?", (jid,)).fetchone()
+            if row is None:
+                raise KeyError(jid)
+            return self._metadata_locked(connection, jid, row)
+
+    def defer_source(self, jid, message, retry_after=300):
+        """Archive finalization is waiting, not a failed transfer attempt."""
+        if not (type(retry_after) is int and retry_after > 0
+                or type(retry_after) is float and math.isfinite(retry_after) and retry_after > 0):
+            retry_after = 300
+        delay = min(86400, max(10, retry_after))
+        with self.conn() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            connection.execute("""UPDATE jobs SET state='retry',stage='waiting_source',error=?,
+                attempts=MAX(0,attempts-1),next_at=?,updated=? WHERE id=? AND state='running'""",
+                               (str(message)[:500], now + delay, now, jid))
 
     def list(self):
         with self.conn() as c:
@@ -295,33 +347,59 @@ class DB:
             c.execute("UPDATE jobs SET state='queued',stage='queued',mode=?,attempts=0,next_at=0,error=NULL,wait_info=NULL,updated=? WHERE id=?",
                       (mode, time.time(), jid))
 
-    def review(self, jid, title, description, approved_shorts):
-        if (not isinstance(title, str) or not isinstance(description, str)
-                or not isinstance(approved_shorts, list)
-                or any(not isinstance(name, str) for name in approved_shorts)):
+    def review(self, jid, title=_UNSET, description=_UNSET, approved_shorts=_UNSET, thumbnail_asset=_UNSET):
+        """Merge only supplied fields while holding the write transaction.
+
+        Missing title/description overrides stay absent on a first partial
+        review: a cover or Shorts choice must not pin a stale source title or
+        replace the resolved publication profile's title and description.
+        """
+        if (title is not _UNSET and not isinstance(title, str)
+                or description is not _UNSET and not isinstance(description, str)
+                or approved_shorts is not _UNSET and (not isinstance(approved_shorts, list)
+                    or any(not isinstance(name, str) for name in approved_shorts))):
             raise ValueError("Başlık ve açıklama metin, Shorts seçimi dosya adları listesi olmalı")
+        if thumbnail_asset is not _UNSET and thumbnail_asset is not None and (
+                not isinstance(thumbnail_asset, str) or not re.fullmatch(r"[a-f0-9]{64}\.(?:jpg|png)", thumbnail_asset)):
+            raise ValueError("Kapak için kayıtlı bir görsel kimliği gerekli")
+        if title is not _UNSET:
+            title = " ".join(title.split()).strip()
+            if not 1 <= len(title) <= 100 or "<" in title or ">" in title:
+                raise ValueError("Başlık 1–100 karakter olmalı")
+        if description is not _UNSET and len(description.encode("utf-8")) > 4900:
+            raise ValueError("Açıklama çok uzun")
         with self.conn() as c:
             c.execute("BEGIN IMMEDIATE")
             row = c.execute("SELECT state,result,review,title FROM jobs WHERE id=?", (jid,)).fetchone()
             if not row:
                 raise KeyError(jid)
-            if row["state"] not in ("prepared", "uploaded", "processing", "completed"):
+            if row["state"] not in ("queued", "retry", "waiting_space", "blocked", "failed", "prepared", "uploaded", "processing", "completed"):
                 raise ValueError("İş şu anda düzenlenemez")
             result = json.loads(row["result"] or "{}")
-            if row["state"] != "prepared":
-                old = json.loads(row["review"] or "{}")
-                if title != old.get("title", row["title"]) or description != old.get("description", result.get("description", "")):
-                    raise ValueError("Yüklenmiş VOD başlığı/açıklaması burada değiştirilemez; yalnızca Shorts seçimi kaydedilebilir")
-            if not set(approved_shorts) <= set(result.get("shorts", [])):
+            old = json.loads(row["review"] or "{}")
+            if not isinstance(old, dict):
+                raise ValueError("Mevcut inceleme kaydı geçersiz; kaydı kontrol edin")
+            snapshot = result.get("publication") or {}
+            if self._metadata_locked(c, jid, row):
+                previous_title = old.get("title", snapshot.get("title", row["title"]))
+                previous_description = old.get("description", snapshot.get("description", result.get("description", "")))
+                changed_cover = thumbnail_asset is not _UNSET and thumbnail_asset != old.get("thumbnail_asset", _UNSET)
+                if (title is not _UNSET and title != previous_title
+                        or description is not _UNSET and description != previous_description or changed_cover):
+                    raise ValueError("Yükleme başlamış işin başlığı/açıklaması/kapağı burada değiştirilemez; yalnızca Shorts seçimi kaydedilebilir")
+            selected = old.get("approved_shorts", []) if approved_shorts is _UNSET else approved_shorts
+            if (not isinstance(selected, list) or any(not isinstance(name, str) for name in selected)
+                    or not set(selected) <= set(result.get("shorts", []))):
                 raise ValueError("Bilinmeyen Shorts dosyası")
-            title = " ".join(title.split()).strip()
-            if not 1 <= len(title) <= 100 or "<" in title or ">" in title:
-                raise ValueError("Başlık 1–100 karakter olmalı")
-            if len(description.encode("utf-8")) > 4900:
-                raise ValueError("Açıklama çok uzun")
-            review = {"title": title, "description": description,
-                      "approved_shorts": sorted(set(approved_shorts)), "at": time.time()}
-            c.execute("UPDATE jobs SET review=?,title=?,updated=? WHERE id=?", (_json(review), title, time.time(), jid))
+            review = dict(old, approved_shorts=sorted(set(selected)), at=time.time())
+            if title is not _UNSET:
+                review["title"] = title
+            if description is not _UNSET:
+                review["description"] = description
+            if thumbnail_asset is not _UNSET:
+                review["thumbnail_asset"] = thumbnail_asset
+            c.execute("UPDATE jobs SET review=?,title=?,updated=? WHERE id=?",
+                      (_json(review), row["title"] if title is _UNSET else title, time.time(), jid))
         return review
 
     def upload(self, uid):

@@ -2,6 +2,8 @@
 
 ## Bileşenler
 
+- `runtime.py`: kalıcı genel duraklatma, sürümlü güncelleme, bozuk kayıtta kapalı kalma ve yeni işlem/ağ aşamalarında kontrol.
+- `publishing.py`: kalıcı başlık/kapak tercihleri, sınırlı başlık şablonları, değişmez JPEG/PNG varlıkları ve işe bağlı yayın planı.
 - `channel.py`: kanal URL doğrulaması, SQLite'ta kalıcı takip tercihleri, sürümlü tarama isteği ve etkin yapılandırma kopyası.
 - `kick_vod.py`: hedef kanalın herkese açık VOD listesi/bağlantıları, yt-dlp Kick adaptörü, normal HTTPS, en yüksek uygun kaynak seçimi, kısmi aktarım, SHA-256 ve disk kontrolü.
 - `vod_watch.py`: varsayılan mevcut arşiv alımı, kanal başına kalıcı katalog/aday listesi, tarama başına en çok 10 kuyruk işlemi, kaynak kimliğiyle yinelenme kontrolü; isteğe bağlı yalnızca yeni VOD modu.
@@ -18,7 +20,13 @@
 
 ## Durumlar
 
+Genel duraklatma bir iş durumu değildir. `runtime_control`, `{paused,revision,updated_at}` kaydıyla tüm işçilerin ortak kontrolüdür. SQLite'taki kaydın bulunmaması halinde `automation_paused` dosya ayarı başlangıç değeridir. JSON `null`, bozuk şekil/değer veya okunamayan kayıt işlemleri kapalı tutar. Durumu açıkça yeniden kaydetmek bozuk kaydı onarabilir; eski `expected_revision` ile gelen değişiklik reddedilir.
+
+İş alma ve disk beklemeden kuyruğa döndürme, kendi veritabanı işlemleri içinde duraklatmayı yeniden kontrol eder. İşlenirken gelen `Paused`, işi tekrar sıraya bırakır ve harcanmış denemeyi iade eder; hazırlanmış sonuçlar ile yükleme modu korunur. Duraklatma kontrol noktalarında gerçekleşir. Başlamış HTTP isteği, FFmpeg veya model çağrısı bitene kadar sürebilir. Otomatik zamanlı devam yoktur.
+
 `queued → running → prepared` test/hazırlık akışıdır. Gerçek aktarım açıkken `running → uploaded → processing → completed` devam eder. Geçici ağ hatası `retry` durumuna ve `next_at` zamanına gider. Sürekli hata `failed`, insan/config müdahalesi isteyen durum `blocked` olur. Asıl hatanın giderilmesinden sonra tekrar denenebilir.
+
+Kaynak açıkça canlı, yaklaşan veya arşivlenmekte olan yayınsa `SourceNotReady`, `state=retry`, `stage=waiting_source` ve sınırlı `next_at` ile bekletir. Bu bekleme hata denemesini tüketmez. Kaynağı kapalı/silinmiş veya yanlış kanala ait bir VOD bu bekleme yoluna çevrilmez. Doğrulanmış yayın bitiş webhook'u yalnızca etkin ve eşleşen kanal için kalıcı tarama isteği bırakır; tekrarlanan/eski bitiş zamanı yeni istek oluşturmaz. Webhook HTTP çağrısı içinde VOD indirilmez.
 
 Alan yetersizliği ayrı bir `running → waiting_space → queued` geçişidir. `wait_info`, gereken ve görülen boş baytı, ayrılan payı ve sonraki kontrol bilgisini saklar. İşin hazırlık/yükleme modu ve kalıcı çıktıları korunur; alan bekleyen deneme, ağ hata bütçesini azaltmamak için deneme sayacından düşülür. Depolama işçisi varsayılan 60 saniyelik aralıklarla yalnızca yeniden kontrol zamanı gelmiş işleri inceler. Gereken boş alan sağlandığında işi kuyruğa döndürür; medya aşaması kendi alan tahminini tekrar hesaplar. İş için varsayılan bekleme aralığı 300 saniyedir. Dosyalar otomatik silinmez.
 
@@ -56,15 +64,21 @@ Doğrulanmış katalog ve en çok 500 bekleyen aday, iş kuyruğuna yazmadan ön
 | `POST /api/session` | Admin Bearer | Önizleme için imzalı HttpOnly çerez |
 | `POST /api/session/logout` | Admin Bearer | Önizleme çerezini kaldır |
 | `GET /api/status` | Admin Bearer | Gizli bilgi içermeyen yetenek/ayar durumu |
+| `GET /api/runtime` | Admin Bearer | Kalıcı genel duraklatma ve ayar sürümü |
+| `POST /api/runtime` | Admin Bearer | `{paused,expected_revision?}` kaydet; iş çalıştırmadan arşiv işçisini uyandır |
 | `GET /api/channel` | Admin Bearer | Kayıtlı kanal tercihleri, sürüm, tarama durumu ve sonraki kontrol |
 | `POST /api/channel` | Admin Bearer | `{url,enabled,import_existing,expected_revision?}` tercihlerini kalıcı kaydet; 202 |
 | `POST /api/channel/scan` | Admin Bearer | Tek seferlik tarama isteği bırak; 202 |
 | `GET /api/channel/vods` | Admin Bearer | Son başarılı yerel katalog, kapsam bilgisi ve VOD–iş eşleşmeleri |
 | `GET /api/jobs` | Admin Bearer | Son 200 iş |
-| `GET /api/jobs/{id}` | Admin Bearer | İş, günlük ve çıktı listesi |
+| `GET /api/jobs/{id}` | Admin Bearer | İş, günlük, çıktılar, `metadata_locked` ve seçilmiş kapak bilgisi |
+| `GET /api/publishing` | Admin Bearer | Başlık/kapak profili, sürüm, sabit `private` ve örnek başlık |
+| `POST /api/publishing` | Admin Bearer | `{title_template?,thumbnail_mode?,thumbnail_asset?,expected_revision?}`; kalıcı yerel tercih |
+| `POST /api/publishing/cover` | Admin Bearer | Ham JPEG/PNG gövdesi; en çok 2 MiB; `201` varlık bilgisi; profili değiştirmez |
+| `GET/HEAD /media/covers/{asset_id}` | Admin Bearer veya önizleme çerezi | Kayıtlı değişmez kapağın doğrulanan baytları |
 | `GET /api/streams` | Admin veya ajan Bearer | Yayın eşleştirme verisi |
 | `POST /api/kick-vod` | Admin Bearer | `{url}` ile herkese açık Kick VOD'u kuyruğa al; `{id,created}` |
-| `POST /api/jobs/{id}/review` | Admin Bearer | Başlık/açıklama/Shorts seçimi |
+| `POST /api/jobs/{id}/review` | Admin Bearer | Kısmi `{title?,description?,approved_shorts?,thumbnail_asset?}`; eksik alanlar aynı SQLite işlemi içinde korunur |
 | `POST /api/jobs/{id}/retry` | Admin Bearer | Engellenmiş/başarısız/hazır veya alan bekleyen işi yeniden dene |
 | `POST /api/jobs/{id}/enqueue-upload` | Admin Bearer | Hazır VOD veya yeni onaylanmış Shorts'u yüklemeye al |
 | `POST /api/vod` | Admin Bearer | `{stream_id,url}` ile yetkili doğrudan dosya |
@@ -77,7 +91,25 @@ Doğrulanmış katalog ve en çok 500 bekleyen aday, iş kuyruğuna yazmadan ön
 
 Panel anahtarı, ajan anahtarı ve OAuth token farklı amaçlara sahiptir. Panelin loopback'ten gelmesi tek başına yetki sağlamaz. Önizleme URL'sine kalıcı anahtar eklenmez. Session çerezi yalnızca medya yolunda kullanılır; mutasyonlar Bearer gerektirir. API açık bir CORS politikası yayımlamaz ve başka origin'den gelen mutasyonları reddeder.
 
+## Gizli yayınlama ve metadata bütünlüğü
+
+`publishing_control` profili `title_template`, `thumbnail_mode`, `thumbnail_asset`, `revision`, `updated_at` alanlarını saklar. Varsayılan şablon `{source_title}`, kapak otomatik, görünürlük daima `private` olur. Şablon yalnızca `{source_title}`, `{channel}`, `{date}` alanlarını ve kaçırılmış süslü parantezleri kabul eder. Son başlık en çok 100 Unicode karakterdir; tarih Türkiye saatine göre hesaplanır.
+
+Özel kapak gerçek tek kare JPEG/PNG olmalıdır; uygulama sınırı 2 MiB, kenar sınırı 8192, toplam piksel sınırı 16 milyondur. Kaydedilen dosya içerik SHA-256 özetiyle adlandırılır. İş klasörüne alınan kapak ayrıca boyut/özet/MIME kaydıyla doğrulanır. Profil kaydı ve varlık yüklemesi ayrı işlemlerdir; kapağı seçmek tek başına varsayılanı değiştirmez.
+
+İnceleme alanı yoksa genel plan miras alınır. `thumbnail_asset=null` o iş için otomatik kapak, varlık kimliği özel kapak seçer; alanın atlanması önceki seçimi korur. Başlık veya açıklama verilmeyen ilk kısmi inceleme bu alanlarda override oluşturmaz. `DB.review` yalnızca gönderilmiş alanları `BEGIN IMMEDIATE` içindeki güncel kayıtla birleştirir. Başlamış yüklemede başlık/açıklama/kapak kilitlidir; izin verilen Shorts seçimi ayrıca kaydedilebilir.
+
+VOD ve etkinleştirilmiş Shorts yüklemeleri açıkça `private` gönderilir. Hazırlanan başlık, açıklama, kapak ve kitle/kategori tercihleri yüklemeden önce kalıcı plana bağlanır. Resumable oturum metadata ve kaynak özetine bağlıdır; başka tercihle sessizce kullanılamaz. Kabul edilen video kimliği kapak çağrısından önce yazılır. Kapak hatası mevcut video kimliği üzerinden tekrar edilir; VOD tekrar gönderilmez. Bütün VOD parçaları, gerekli kapak onayları, başarılı işlenme ve gözlenen `private` görünürlüğü doğrulanmadan iş tamamlanmaz.
+
+Yerel token dosyasının bulunması API doğrulaması sayılmaz. Durum uç noktası ayarların varlığını ve son kaydedilmiş kanal doğrulamasını ayırır; bu okuma Google'a istek atmaz. Her yeni yükleme hesabı/hedef kanalı tekrar kontrol eder. Hesap kurulumu: [YOUTUBE_SETUP.md](YOUTUBE_SETUP.md).
+
 ## Depolama ve sınırlar
+
+Duraklatılmış sunucuda webhook ve aktarım yazmaları gövde işlenmeden `503`, `code=automation_paused`, `Retry-After: 300` alır. Ajan bu açık durumu deneme bütçesinden düşmeden `next_at` ile erteler; sıradan 503 hataları geçici hata olarak kalır. Katalog/durum okuma ve yerel inceleme kullanılabilir. Kanal kaydı sırasında yeni tarama isteği saklanabilir fakat duraklatma bitene kadar tüketilmez. Tarama sırasında `Paused` genel ağ hatası olarak yutulmaz; pending adaylar ve istek ACK'i korunur.
+
+YouTube başlangıç kaydı oluşturulduktan sonra yerel kontrol isteğin henüz gönderilmediğini kanıtlarsa `init_not_sent` saklanır; açık devam sonrasında yeni başlangıç güvenlidir. İstek taşıyıcısına girdikten sonraki hata veya belirsiz sonuç bu duruma çevrilmez. `initializing` kaydı uzlaştırma gerektirir. İşlenme kontrolleri sunucunun geçerli bekleme süresini, yapılandırılmış aralıktan kısa olmamak ve en çok bir gün olmak üzere korur.
+
+Yetkili doğrudan dosya yedeği `source.partial` dosyasını duraklatmada korur ancak bu yol byte-range indirme devamı uygulamaz; sonraki denemede baştan indirir. Kick VOD adaptörünün kendi parça devamı ayrı bir yoldur. Bu fark disk ve veri bütçesi hesabında dikkate alınmalıdır.
 
 Her veri klasöründe bir sunucu ve tek medya işleyicisi desteklenir; arşiv, medya ve platform/depolama kontrolleri ayrı iş parçacıklarında yürür. `vod-watch.lock` ayrıca aynı veri klasöründe çakışan arşiv taramalarını engeller. SQLite WAL, tek sunucu/tek etkin yayıncı hedefi içindir. Ajan, sunucu alımı ve medya çıktıları ayrı alan tüketir. Veritabanı kanal tercihlerini ve keşif kayıtlarını da içerir; token dosyaları ve medya ile birlikte yedeklenmelidir. Çıktıların otomatik temizlenmesi uygulanmadı.
 
@@ -91,7 +123,9 @@ Kick VOD adaptörü çözünürlük, FPS ve bit hızına göre en yüksek uygun 
 
 ## Kurulumda kalan doğrulama
 
-Gerçek OAuth ve doğru kanal, küçük private video, YouTube işlenme durumu, gerçek RP sesinde aday kalitesi ve disk/aktarım hızına göre uzun süreli uçtan uca deneme hâlâ gerekir. OBS yolu seçilirse gerçek OBS WebSocket oturumu ayrıca doğrulanmalıdır. Herkese açık Jantoo listesi ve VOD metadatası alındı; tam gerçek VOD'un indirme–hazırlama–YouTube aktarımı henüz tamamlanmadı. Windows medya işleme, panel ve hata kurtarma kontrollerinin güncel kapsamı `QA.md` dosyasındadır.
+0.5.0 kaynakları Windows reposuyla birleştirilmiş ve kurulu bağımlılıklarla tam çevrimdışı Python/Chrome kontrolünden geçmiştir. Güncel sonuçlar ve ortam atlamaları `QA.md` içindedir. 0.3/0.4 raporları geçmiş kanıt olarak korunur.
+
+Gerçek OAuth ve doğru kanal, küçük private video, YouTube işlenme durumu, gerçek RP sesinde aday kalitesi ve disk/aktarım hızına göre uzun süreli uçtan uca deneme hâlâ gerekir. OBS yolu seçilirse gerçek OBS WebSocket oturumu ayrıca doğrulanmalıdır. Herkese açık Jantoo listesi ve VOD metadatası önceki 0.3 çalışmasında alınmıştı; 0.5 çalışmasında yeni platform sorgusu yapılmadı. Gerçek kuyruk duraklatılmıştır; tam VOD'un indirme–hazırlama–YouTube aktarımı henüz tamamlanmadı.
 
 ## Birincil teknik kaynaklar
 

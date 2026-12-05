@@ -11,7 +11,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from vod import app, worker
+from PIL import Image
+
+from vod import app, publishing, worker
 from vod.config import DEFAULTS
 from vod.db import DB
 from vod.errors import Blocked, Retry
@@ -31,6 +33,7 @@ class APILoopbackTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="vod-api-")
         self.cfg = settings(self.temp.name)
+        self.cfg["youtube_made_for_kids"] = False
         self.db = DB(self.cfg["data_dir"])
         self.server = app.create_server(self.cfg, self.db)
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
@@ -218,6 +221,7 @@ class WorkerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="vod-worker-")
         self.cfg = settings(self.temp.name)
+        self.cfg["youtube_made_for_kids"] = False
         self.db = DB(self.cfg["data_dir"])
 
     def tearDown(self):
@@ -227,6 +231,7 @@ class WorkerTests(unittest.TestCase):
         jid = self.db.enqueue("source", "file", "FiveM Test")
         folder = Path(self.cfg["data_dir"]) / "jobs" / jid
         folder.mkdir(parents=True)
+        Image.new("RGB", (32, 18), "navy").save(folder / "thumbnail.jpg")
         for name in ("vod-01.mp4", "short-01.mp4", "short-02.mp4"):
             (folder / name).write_bytes(name.encode())
         def output_record(path):
@@ -245,13 +250,15 @@ class WorkerTests(unittest.TestCase):
                                 "subtitle_sha256": hashlib.sha256(script.encode()).hexdigest()})
             (folder / (name + ".json")).write_text(json.dumps(manifest), encoding="utf-8")
         result = {"media": ["vod-01.mp4"], "shorts": ["short-01.mp4", "short-02.mp4"],
-                  "description": "Test açıklaması", "videos": [], "warnings": []}
+                  "thumbnail": "thumbnail.jpg", "description": "Test açıklaması", "videos": [], "warnings": []}
+        result["publication"] = dict(publishing.resolve(self.cfg, self.db, self.db.get(jid), "FiveM Test"),
+                                     description=result["description"], cover=publishing.cover_record(folder, "thumbnail.jpg"))
         self.db.finish(jid, "prepared", result=result)
         return jid, folder, result
 
     def test_short_review_gate_excludes_unapproved_files(self):
         jid, folder, result = self.prepared_job()
-        self.cfg.update(dry_run=False, upload_shorts=True)
+        self.cfg.update(dry_run=False, upload_shorts=True, privacy="public", shorts_privacy="unlisted")
         self.db.review(jid, "FiveM Test", "Test açıklaması", ["short-02.mp4"])
         uploaded = []
         class YouTube:
@@ -259,6 +266,7 @@ class WorkerTests(unittest.TestCase):
             def upload(self, uid, path, title, description, privacy):
                 uploaded.append((path.name, privacy))
                 return "video-" + path.stem
+            def thumbnail(self, video_id, path): pass
             def close(self): pass
         with patch.object(worker, "YouTube", YouTube):
             state, output = worker.publish(self.db.get(jid), self.cfg, self.db, folder, result)
@@ -286,6 +294,8 @@ class WorkerTests(unittest.TestCase):
     def test_processing_poll_cannot_overwrite_a_concurrently_requeued_job(self):
         jid, _, result = self.prepared_job()
         result["videos"] = [{"id": "vod-id", "file": "vod-01.mp4"}]
+        result["videos"][0].update(expected_privacy="private", thumbnail={
+            "required": True, "state": "applied", "sha256": result["publication"]["cover"]["sha256"]})
         self.db.finish(jid, "uploaded", result=result)
         self.cfg["dry_run"] = False
         db = self.db
@@ -304,6 +314,8 @@ class WorkerTests(unittest.TestCase):
     def test_processing_poll_includes_old_jobs_beyond_dashboard_history_limit(self):
         jid, _, result = self.prepared_job()
         result["videos"] = [{"id": "old-video", "file": "vod-01.mp4"}]
+        result["videos"][0].update(expected_privacy="private", thumbnail={
+            "required": True, "state": "applied", "sha256": result["publication"]["cover"]["sha256"]})
         self.db.finish(jid, "uploaded", result=result)
         for number in range(205):
             newer = self.db.enqueue(f"newer-{number}", "file", "Newer recording")

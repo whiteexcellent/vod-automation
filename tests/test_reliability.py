@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from PIL import Image
+
 from vod import media, worker
 from vod.config import DEFAULTS
 from vod.db import DB
@@ -112,7 +114,8 @@ class StorageAndWorkerTests(unittest.TestCase):
             return source, {"url": url, "title": "Original title", "channel_slug": "jantoo"}
         with patch("vod.kick_vod.download", side_effect=download), \
                 patch.object(worker, "prepare", return_value=([self.root / "vod.mp4"], {"duration": 30})), \
-                patch.object(worker, "thumbnail"), patch.object(worker, "publish", side_effect=AssertionError("Snapshot must retain dry-run")):
+                patch.object(worker, "thumbnail", side_effect=lambda src, target, title: Image.new("RGB", (32, 18), "navy").save(target)), \
+                patch.object(worker, "publish", side_effect=AssertionError("Snapshot must retain dry-run")):
             state, result = worker.process(self.db.get(jid), self.cfg, self.db)
         self.assertEqual(state, "prepared")
         self.assertEqual(observed, ["jantoo"])

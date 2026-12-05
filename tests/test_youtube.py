@@ -1,15 +1,19 @@
 """Protocol simulations; these tests never contact Google or upload a video."""
 
 import json
+import importlib.util
 import tempfile
 import unittest
+import io
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from PIL import Image
+
 from vod import youtube
 from vod.db import DB
-from vod.errors import Blocked, Retry
+from vod.errors import Blocked, Paused, Retry
 from vod.media import sha256
 
 
@@ -96,6 +100,9 @@ class YouTubeProtocolTests(unittest.TestCase):
 
     def existing_session(self, state="uploading", video_id=None):
         self.db.setting("youtube_upload_channel:job-1:vod", CHANNEL_ID)
+        self.db.setting("youtube_upload_metadata:job-1:vod", youtube._metadata_binding({
+            "snippet": {"title": "FiveM RP", "description": "Türkçe açıklama", "categoryId": "20"},
+            "status": {"privacyStatus": "private", "selfDeclaredMadeForKids": False}}))
         self.db.save_upload("job-1:vod", SESSION, video_id, self.source.stat().st_size, sha256(self.source), state)
 
     def upload(self, http, **config):
@@ -117,7 +124,7 @@ class YouTubeProtocolTests(unittest.TestCase):
         self.assertEqual(puts[2][2]["data"], self.source.read_bytes()[262144:])
         self.assertTrue(all(not call[2]["allow_redirects"] for call in http.calls))
         before = len(http.calls)
-        self.assertEqual(client.upload("job-1:vod", self.source, "Title", "", "private"), VIDEO_ID)
+        self.assertEqual(client.upload("job-1:vod", self.source, "FiveM RP", "Türkçe açıklama", "private"), VIDEO_ID)
         self.assertEqual(len(http.calls), before)
         fresh_http = Transport()
         self.assertEqual(self.upload(fresh_http)[0], VIDEO_ID)
@@ -239,6 +246,8 @@ class YouTubeProtocolTests(unittest.TestCase):
         self.assertEqual(len(http.calls), 3)
 
     def _mock_authorize(self, http, **overrides):
+        if importlib.util.find_spec("google_auth_oauthlib") is None:
+            self.skipTest("Google OAuth SDK is not installed; no package download in offline QA")
         client_file = self.root / "client_secret.json"
         client_file.write_text("{}", encoding="utf-8")
         cfg = dict(self.cfg, youtube_client_secrets=str(client_file), youtube_channel_handle="@imjanto")
@@ -320,6 +329,114 @@ class YouTubeProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "initialization outcome"):
             self.upload(second)
         self.assertFalse(any(method == "post" for method, _, _ in second.calls))
+
+    def test_pause_before_initial_post_is_resumable_without_an_unknown_outcome(self):
+        self.source.write_bytes(b"v" * 100)
+        client_http = Transport()
+        client = youtube.YouTube(self.cfg, self.db, http=client_http)
+        original = self.db.save_upload
+
+        def pause_after_marker(uid, uri, video_id, size, sha, state):
+            original(uid, uri, video_id, size, sha, state)
+            if state == "initializing":
+                self.db.setting("runtime_control", {"paused": True, "revision": 1, "updated_at": 1000})
+
+        with patch.object(self.db, "save_upload", side_effect=pause_after_marker):
+            with self.assertRaises(Paused):
+                client.upload("job-1:vod", self.source, "FiveM RP", "Türkçe açıklama", "private")
+        self.assertEqual(self.db.upload("job-1:vod")["state"], "init_not_sent")
+        self.assertFalse(any(method == "post" for method, _, _ in client_http.calls))
+        self.db.setting("runtime_control", {"paused": False, "revision": 2, "updated_at": 1001})
+        resumed = Transport([Response(200, headers={"Location": SESSION}), Response(308),
+                             Response(201, {"id": VIDEO_ID})])
+        self.assertEqual(self.upload(resumed)[0], VIDEO_ID)
+        self.assertEqual(len([call for call in resumed.calls if call[0] == "post"]), 1)
+        self.assertEqual(self.db.upload("job-1:vod")["state"], "uploaded")
+
+    def test_pause_from_inside_transport_keeps_ambiguous_initialization_marker(self):
+        first = Transport([Paused("Transport stopped after an unknown amount of work")])
+        with self.assertRaises(Paused):
+            self.upload(first)
+        self.assertEqual(self.db.upload("job-1:vod")["state"], "initializing")
+        self.assertEqual(len([call for call in first.calls if call[0] == "post"]), 1)
+        second = Transport()
+        with self.assertRaisesRegex(Blocked, "initialization outcome"):
+            self.upload(second)
+        self.assertFalse(any(method == "post" for method, _, _ in second.calls))
+
+    def test_metadata_changes_cannot_reuse_a_saved_session_or_completed_video(self):
+        for state, video_id in (("uploading", None), ("uploaded", VIDEO_ID)):
+            for field, value in (("title", "Changed"), ("description", "Changed"), ("privacy", "public"),
+                                 ("youtube_made_for_kids", True), ("youtube_category_id", "24")):
+                with self.subTest(state=state, field=field):
+                    self.db = MemoryDB()
+                    self.existing_session(state, video_id)
+                    cfg = dict(self.cfg)
+                    args = {"title": "FiveM RP", "description": "Türkçe açıklama", "privacy": "private"}
+                    if field in args:
+                        args[field] = value
+                    else:
+                        cfg[field] = value
+                    http = Transport()
+                    client = youtube.YouTube(cfg, self.db, http=http)
+                    with self.assertRaisesRegex(Blocked, "changed"):
+                        client.upload("job-1:vod", self.source, **args)
+                    self.assertFalse(any(method in ("post", "put") for method, _, _ in http.calls))
+
+    def test_legacy_channel_bound_upload_without_metadata_requires_reconciliation(self):
+        self.existing_session()
+        del self.db.settings["youtube_upload_metadata:job-1:vod"]
+        http = Transport()
+        with self.assertRaisesRegex(Blocked, "no metadata binding"):
+            self.upload(http)
+        self.assertFalse(any(method in ("post", "put") for method, _, _ in http.calls))
+
+    def test_corrupt_boolean_metadata_version_is_not_accepted(self):
+        self.existing_session()
+        self.db.settings["youtube_upload_metadata:job-1:vod"]["version"] = True
+        http = Transport()
+        with self.assertRaisesRegex(Blocked, "metadata binding is invalid"):
+            self.upload(http)
+        self.assertFalse(any(method in ("post", "put") for method, _, _ in http.calls))
+
+    def test_thumbnail_uses_detected_mime_and_requires_confirmation(self):
+        for kind, extension, mime in (("PNG", ".png", "image/png"), ("JPEG", ".jpg", "image/jpeg")):
+            with self.subTest(kind=kind):
+                path = self.root / ("selected" + extension)
+                Image.new("RGB", (32, 18), "navy").save(path, format=kind)
+                http = Transport([Response(200, {"items": [{"default": {"url": "https://i.ytimg.com/fixture.jpg"}}]})])
+                client = youtube.YouTube(self.cfg, self.db, http=http)
+                receipt = client.thumbnail(VIDEO_ID, path)
+                call = [c for c in http.calls if c[0] == "post"][0]
+                self.assertEqual(call[2]["headers"]["Content-Type"], mime)
+                self.assertEqual(call[2]["data"], path.read_bytes())
+                self.assertEqual(receipt, {"state": "applied", "sha256": sha256(path), "mime": mime})
+                incomplete = Transport([Response(200, {})])
+                client = youtube.YouTube(self.cfg, self.db, http=incomplete)
+                with self.assertRaisesRegex(Retry, "cover response incomplete"):
+                    client.thumbnail(VIDEO_ID, path)
+
+    def test_invalid_cover_is_rejected_before_thumbnail_request(self):
+        path = self.root / "broken.jpg"
+        path.write_bytes(b"not an image")
+        http = Transport()
+        client = youtube.YouTube(self.cfg, self.db, http=http)
+        with self.assertRaises(Blocked):
+            client.thumbnail(VIDEO_ID, path)
+        self.assertFalse(any(method == "post" for method, _, _ in http.calls))
+
+    def test_channel_verification_timestamp_is_saved_only_after_handle_matches(self):
+        http = Transport()
+        client = youtube.YouTube(dict(self.cfg, youtube_channel_handle="@imjanto"), self.db, http=http)
+        with patch("vod.youtube.time.time", return_value=1234):
+            client.channel()
+        self.assertEqual(self.db.setting("youtube_connection"), {
+            "channel_id": CHANNEL_ID, "channel_title": "RP channel", "channel_handle": "@imjanto", "verified_at": 1234})
+        wrong = Transport(handle_channel="UC_WRONG")
+        client = youtube.YouTube(dict(self.cfg, youtube_channel_handle="@imjanto"), self.db, http=wrong)
+        with self.assertRaises(Blocked):
+            client.channel()
+        self.assertEqual(self.db.setting("youtube_connection")["verified_at"], 1234)
 
     def test_no_progress_and_all_bytes_pending_do_not_loop(self):
         self.existing_session()

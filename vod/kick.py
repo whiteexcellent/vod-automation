@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import padding
 
 from .db import epoch
 from .errors import Blocked, Retry
+from .runtime import require_active
 
 API = "https://api.kick.com/public/v1"
 
@@ -36,6 +37,7 @@ class Kick:
         return response
 
     def _refresh_key(self):
+        require_active(self.cfg, self.db)
         try:
             response = self.check(self.http.get(API + "/public-key", timeout=10))
         except requests.RequestException:
@@ -83,6 +85,7 @@ class Kick:
         return self.db.event(mid, payload)
 
     def auth(self):
+        require_active(self.cfg, self.db)
         if time.time() >= self.expires:
             r = self.check(self.http.post("https://id.kick.com/oauth/token", data={
                 "grant_type": "client_credentials", "client_id": self.cfg["kick_client_id"],
@@ -93,10 +96,15 @@ class Kick:
         return {"Authorization": "Bearer " + self.token}
 
     def _get(self, path, **kwargs):
-        r = self.http.get(API + path, headers=self.auth(), timeout=20, **kwargs)
+        require_active(self.cfg, self.db)
+        headers = self.auth()
+        require_active(self.cfg, self.db)
+        r = self.http.get(API + path, headers=headers, timeout=20, **kwargs)
         if r.status_code == 401:
             self.expires = 0
-            r = self.http.get(API + path, headers=self.auth(), timeout=20, **kwargs)
+            headers = self.auth()
+            require_active(self.cfg, self.db)
+            r = self.http.get(API + path, headers=headers, timeout=20, **kwargs)
         return self.check(r)
 
     def subscribe(self):
@@ -106,12 +114,15 @@ class Kick:
             if (e.get("broadcaster_user_id") == bid and e.get("event") == "livestream.status.updated"
                     and e.get("version") == 1):
                 return {"already_subscribed": True, "id": e["id"]}
-        r = self.http.post(API + "/events/subscriptions", headers=self.auth(), json={
+        headers = self.auth()
+        require_active(self.cfg, self.db)
+        r = self.http.post(API + "/events/subscriptions", headers=headers, json={
             "broadcaster_user_id": bid,
             "events": [{"name": "livestream.status.updated", "version": 1}], "method": "webhook"}, timeout=20)
         return self.check(r).json()
 
     def poll(self):
+        require_active(self.cfg, self.db)
         try:
             rows = self._get("/channels", params={"slug": self.cfg["channel_slug"]}).json()["data"]
             if len(rows) != 1 or int(rows[0]["broadcaster_user_id"]) != int(self.cfg["broadcaster_id"]):

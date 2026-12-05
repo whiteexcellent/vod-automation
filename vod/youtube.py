@@ -9,6 +9,7 @@ been lost before the local video ID was stored.
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import os
 import re
@@ -19,8 +20,9 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .errors import Blocked, Retry
+from .errors import Blocked, Paused, Retry
 from .media import sha256
+from .runtime import require_active
 
 # OAuth dependencies are deliberately lazy: dry-run/media processing and tests
 # do not need Google credentials or an installed Google SDK.
@@ -51,6 +53,16 @@ SESSION_HOSTS = {"www.googleapis.com", "youtube.googleapis.com", "upload.youtube
 RETRY_REASONS = {"quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded",
                  "userRateLimitExceeded", "uploadLimitExceeded", "backendError"}
 DAILY_REASONS = {"quotaExceeded", "dailyLimitExceeded", "uploadLimitExceeded"}
+
+
+class _BeforeRequestPause(Paused):
+    """Only the local guard can prove the HTTP transport was not invoked."""
+
+
+def _metadata_binding(body, notify_subscribers=False):
+    payload = {"body": body, "notify_subscribers": notify_subscribers}
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return {"version": 1, "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def _atomic_text(path, contents):
@@ -185,13 +197,14 @@ def _verify_handle(response, channel, expected_id=""):
         raise Blocked("Connected YouTube channel does not match youtube_channel_handle")
 
 
-def authorize(cfg):
+def authorize(cfg, *, db=None):
     """Interactive desktop OAuth; return the selected channel for setup UI/CLI.
 
     This function is only called by the explicit authorize command. It never
     changes config or performs uploads. Existing tokens survive a wrong-account
     selection because the channel is verified before replacing the token.
     """
+    require_active(cfg, db)
     handle = _configured_handle(cfg)
     try:
         from google.auth.transport.requests import AuthorizedSession
@@ -201,7 +214,9 @@ def authorize(cfg):
     if not Path(cfg["youtube_client_secrets"]).is_file():
         raise Blocked("Google desktop OAuth client file is missing")
     try:
-        flow = InstalledAppFlow.from_client_secrets_file(cfg["youtube_client_secrets"], SCOPES)
+        flow = InstalledAppFlow.from_client_secrets_file(
+            cfg["youtube_client_secrets"], SCOPES, autogenerate_code_verifier=True)
+        require_active(cfg, db)
         credentials = flow.run_local_server(
             host="127.0.0.1", port=0, access_type="offline", prompt="consent", timeout_seconds=300,
         )
@@ -209,10 +224,12 @@ def authorize(cfg):
             raise Blocked("Google did not issue an offline refresh token; reconnect with consent")
         session = AuthorizedSession(credentials)
         try:
+            require_active(cfg, db)
             response = session.get(API + "/channels", params={"part": "id,snippet", "mine": "true"},
                                    timeout=30, allow_redirects=False)
             channel = _single_channel(response, cfg.get("youtube_channel_id", ""))
             if handle:
+                require_active(cfg, db)
                 resolved = session.get(API + "/channels", params={"part": "id", "forHandle": handle},
                                        timeout=30, allow_redirects=False)
                 _verify_handle(resolved, channel, cfg.get("youtube_channel_id", ""))
@@ -222,6 +239,9 @@ def authorize(cfg):
             _atomic_text(cfg["youtube_token"], credentials.to_json())
         except OSError:
             raise Blocked("Cannot save YouTube OAuth token; check token directory permissions") from None
+        if db is not None:
+            db.setting("youtube_connection", {"channel_id": channel["id"], "channel_title": channel["title"],
+                                               "channel_handle": handle, "verified_at": time.time()})
         return channel
     except (Blocked, Retry):
         raise
@@ -235,6 +255,7 @@ def authorize(cfg):
 
 class YouTube:
     def __init__(self, cfg, db, *, http=None):
+        require_active(cfg, db)
         self.cfg, self.db = cfg, db
         self.credentials = None
         self._saved_credentials = None
@@ -277,6 +298,10 @@ class YouTube:
         self._saved_credentials = current
 
     def _request(self, method, url, **kwargs):
+        try:
+            require_active(self.cfg, self.db)
+        except Paused as exc:
+            raise _BeforeRequestPause(str(exc)) from None
         kwargs.setdefault("timeout", (15, 60))
         kwargs["allow_redirects"] = False  # Do not forward credentials to a redirect.
         try:
@@ -299,6 +324,8 @@ class YouTube:
             resolved = self._request("get", API + "/channels", params={"part": "id", "forHandle": handle})
             _verify_handle(resolved, channel, self.cfg.get("youtube_channel_id", ""))
         self._channel_handle = handle
+        self.db.setting("youtube_connection", {"channel_id": channel["id"], "channel_title": channel["title"],
+                                               "channel_handle": handle, "verified_at": time.time()})
         return channel
 
     def ensure_channel(self):
@@ -315,6 +342,7 @@ class YouTube:
         return self._channel
 
     def upload(self, uid, path, title, description, privacy):
+        require_active(self.cfg, self.db)
         path = Path(path)
         self.ensure_channel()
         if privacy not in ("private", "unlisted", "public"):
@@ -329,6 +357,13 @@ class YouTube:
             raise Blocked("Video title cannot be empty")
         description = str(description).replace("<", "").replace(">", "")
         description = description.encode("utf-8")[:4900].decode("utf-8", errors="ignore")
+        notify = self.cfg.get("youtube_notify_subscribers", False)
+        if type(notify) is not bool:
+            raise Blocked("youtube_notify_subscribers must be a JSON boolean")
+        metadata = {"snippet": {"title": title, "description": description,
+                                "categoryId": str(self.cfg.get("youtube_category_id", "20"))},
+                    "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": audience}}
+        metadata_binding = _metadata_binding(metadata, notify)
         chunk_size = int(self.cfg.get("youtube_chunk_bytes", CHUNK))
         if not CHUNK_ALIGNMENT <= chunk_size <= 64 * 1024 * 1024 or chunk_size % CHUNK_ALIGNMENT:
             raise Blocked("youtube_chunk_bytes must be a multiple of 256 KiB, between 256 KiB and 64 MiB")
@@ -354,26 +389,44 @@ class YouTube:
             raise Blocked("Legacy YouTube upload has no channel binding; reconcile it before resuming")
         if old and (old["size"] != size or old["sha"] != digest):
             raise Blocked("Upload source changed; do not reuse an existing upload ID")
+        metadata_key = "youtube_upload_metadata:" + uid
+        saved_metadata = self.db.setting(metadata_key)
+        if old and saved_metadata is None:
+            raise Blocked("Legacy YouTube upload has no metadata binding; reconcile title and visibility before resuming")
+        if saved_metadata is not None and (not isinstance(saved_metadata, dict)
+                or type(saved_metadata.get("version")) is not int or saved_metadata["version"] != 1
+                or not isinstance(saved_metadata.get("sha256"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", saved_metadata["sha256"])):
+            raise Blocked("Saved upload metadata binding is invalid; reconcile the upload")
+        if saved_metadata is not None and saved_metadata != metadata_binding:
+            raise Blocked("Upload title, description, visibility or audience changed; reconcile the saved upload")
         if old and old.get("video_id"):
             return _video_id(old["video_id"])
         uri = old.get("uri") if old else None
         if old and old.get("state") in ("expired", "needs_reconciliation"):
             raise Blocked("Upload needs reconciliation with YouTube Studio before any new session")
-        if old and not uri and old.get("state") != "init_rejected":
+        if old and not uri and old.get("state") not in ("init_rejected", "init_not_sent"):
             raise Blocked("Upload initialization outcome is unknown; reconcile before creating another session")
         if not uri:
             if not bound_channel:
                 self.db.setting(binding_key, self._channel["id"])
+            if saved_metadata is None:
+                self.db.setting(metadata_key, metadata_binding)
             self.db.save_upload(uid, None, None, size, digest, "initializing")
-            response = self._request(
-                "post", UPLOAD + "/videos",
-                params={"uploadType": "resumable", "part": "snippet,status",
-                        "notifySubscribers": str(bool(self.cfg.get("youtube_notify_subscribers", False))).lower()},
-                json={"snippet": {"title": title, "description": description,
-                                  "categoryId": str(self.cfg.get("youtube_category_id", "20"))},
-                      "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": audience}},
-                headers={"X-Upload-Content-Type": "video/mp4", "X-Upload-Content-Length": str(size)},
-            )
+            try:
+                response = self._request(
+                    "post", UPLOAD + "/videos",
+                    params={"uploadType": "resumable", "part": "snippet,status",
+                            "notifySubscribers": str(notify).lower()},
+                    json=metadata,
+                    headers={"X-Upload-Content-Type": "video/mp4", "X-Upload-Content-Length": str(size)},
+                )
+            except _BeforeRequestPause:
+                # A local guard before transport proves no request was sent.
+                # A timeout or any exception after transport keeps the ambiguous
+                # marker so a retry cannot silently create a second video.
+                self.db.save_upload(uid, None, None, size, digest, "init_not_sent")
+                raise
             # An explicit rejection has no upload to resume. Other failures keep
             # the initialization marker; a retry cannot blindly create a video.
             if response.status_code in (400, 401, 403, 404, 413, 429):
@@ -426,18 +479,37 @@ class YouTube:
                         raise Retry("YouTube accepted no new bytes", retry_after=_retry_after(response))
 
     def thumbnail(self, video_id, path):
+        require_active(self.cfg, self.db)
         self.ensure_channel()
         _video_id(video_id)
         path = Path(path)
-        if not path.is_file() or not 0 < path.stat().st_size <= 50_000_000:
-            raise Blocked("Thumbnail missing, empty or over 50 MB")
-        with path.open("rb") as handle:
-            response = self._request("post", UPLOAD + "/thumbnails/set",
-                                     params={"videoId": video_id, "uploadType": "media"},
-                                     data=handle, headers={"Content-Type": "image/jpeg"})
+        from .publishing import cover_record
+        record = cover_record(path.parent, path.name)
+        try:
+            with path.open("rb") as handle:
+                content = handle.read(record["size"] + 1)
+        except OSError:
+            raise Blocked("Selected cover cannot be read") from None
+        if len(content) != record["size"] or hashlib.sha256(content).hexdigest() != record["sha256"]:
+            raise Blocked("Selected cover changed before upload")
+        response = self._request("post", UPLOAD + "/thumbnails/set",
+                                 params={"videoId": video_id, "uploadType": "media"},
+                                 data=content, headers={"Content-Type": record["mime"]})
         check(response)
         if response.status_code not in (200, 201):
             raise Blocked("Unexpected YouTube thumbnail response")
+        try:
+            items = response.json()["items"]
+            if not isinstance(items, list) or not items or not any(
+                    isinstance(item, dict) and any(isinstance(value, dict) and isinstance(value.get("url"), str)
+                                                   and bool(value["url"]) for value in item.values())
+                    for item in items):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            # Setting the same cover on the same video is idempotent. An
+            # incomplete response retries only this stage, never a new video.
+            raise Retry("YouTube cover response incomplete; retry the saved video cover", retry_after=30) from None
+        return {"state": "applied", "sha256": record["sha256"], "mime": record["mime"]}
 
     def status(self, video_id):
         self.ensure_channel()

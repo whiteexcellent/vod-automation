@@ -66,5 +66,6 @@
   "agent_chunk_bytes": 8388608,
   "max_transfer_bytes": 256000000000,
   "max_pending_transfers": 8,
-  "recording_allow_unmatched": false
+  "recording_allow_unmatched": false,
+  "automation_paused": false
 }

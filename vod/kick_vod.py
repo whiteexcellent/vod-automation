@@ -22,8 +22,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urldefrag, urlsplit
 
-from .errors import Blocked, Retry
+from .errors import Blocked, Paused, Retry, SourceNotReady
 from .media import atomic_json, check_space, clean_text, probe, sha256, storage_wait
+from .runtime import require_active
 
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
@@ -247,13 +248,15 @@ def _base_metadata(cfg, raw, url, *, entry=False):
         raise Blocked("Kick VOD kimliği bağlantıyla eşleşmiyor")
     if raw.get("availability") != "public":
         raise Blocked("Bu Kick VOD herkese açık değil veya erişim durumu doğrulanamadı")
-    if raw.get("is_live") or raw.get("live_status") in ("is_live", "is_upcoming", "post_live"):
-        raise Blocked("Yayın hâlâ canlı veya arşivi tamamlanmamış")
     uploader_id = raw.get("uploader_id")
     if not isinstance(uploader_id, str) or not SLUG.fullmatch(uploader_id.lower()):
         raise Blocked("VOD yayıncısı metadata üzerinden doğrulanamadı")
     if uploader_id.lower() != _channel(cfg):
         raise Blocked("VOD farklı bir Kick yayıncısına ait")
+    if raw.get("is_live") is not None and type(raw["is_live"]) is not bool:
+        raise Blocked("Kick VOD canlılık bilgisi doğrulanamadı")
+    if raw.get("is_live") is True or raw.get("live_status") in ("is_live", "is_upcoming", "post_live"):
+        raise SourceNotReady()
     duration = _number(raw.get("duration"), minimum=0.01, maximum=7 * 86400)
     timestamp = _number(raw.get("timestamp"), minimum=0, maximum=4102444800)
     date = raw.get("upload_date")
@@ -303,6 +306,24 @@ def _disk_full(exc):
 
 
 def _error(exc):
+    # yt-dlp may wrap a callback exception; preserve a cooperative pause rather
+    # than converting it into a permanent block or a network retry.
+    pending, seen, not_ready = [exc], set(), None
+    while pending and len(seen) < 32:
+        current = pending.pop()
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, Paused):
+            return current
+        if isinstance(current, SourceNotReady):
+            not_ready = current
+        pending.extend(getattr(current, name, None) for name in ("__cause__", "__context__", "cause"))
+        original = getattr(current, "exc_info", None)
+        if isinstance(original, tuple) and len(original) == 3:
+            pending.append(original[1])
+    if not_ready is not None:
+        return not_ready
     if isinstance(exc, (Blocked, Retry)):
         return exc
     message = str(exc).lower()
@@ -320,6 +341,7 @@ def _error(exc):
 
 
 def info(cfg, url):
+    require_active(cfg)
     url = _check_url(cfg, url)
     deadline = _deadline(cfg, metadata=True)
     try:
@@ -339,6 +361,7 @@ def archive(cfg, limit=200):
     not that deleted/expired/older history has been recovered. The raw-row budget
     also bounds malformed or unexpectedly unending injected/extractor iterators.
     """
+    require_active(cfg)
     channel = _channel(cfg)
     if type(limit) is not int or not 1 <= limit <= MAX_ARCHIVE_ITEMS:
         raise ValueError("Kick VOD tarama sınırı 1–500 olmalı")
@@ -432,6 +455,7 @@ def _cached_metadata(cfg, meta, url):
 
 def download(cfg, job, folder, progress=None):
     """Return (local source Path, safe metadata), preserving original media."""
+    require_active(cfg)
     url = _check_url(cfg, job["source"])
     folder = Path(folder).resolve()
     folder.mkdir(parents=True, exist_ok=True)
@@ -498,6 +522,12 @@ def download(cfg, job, folder, progress=None):
             # Unknown size still has per-chunk disk/cap guards.
             check_space(folder, max(1024 * 1024, int((estimated or 0) * 2.3) - partial_bytes), reserve)
             atomic_json(marker, {"version": 1, "url": url, "id": metadata["id"], "format": selected, "complete": False})
+            # Metadata may have completed after a pause. The worker's callback
+            # reads persisted state again before the first media request starts.
+            require_active(cfg)
+            if progress:
+                progress({"stage": "downloading", "downloaded_bytes": int(partial_bytes),
+                          "total_bytes": int(estimated) if estimated else None})
             # Normal yt-dlp resume uses its .part/.ytdl state. The extractor is not
             # re-run here and no lower-quality fallback or recode is configured.
             client.process_ie_result(raw, download=True)

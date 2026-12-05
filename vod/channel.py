@@ -5,11 +5,16 @@ older scan from consuming a newer setting change made while the network is busy.
 """
 
 import json
+import math
 import re
 import secrets
 import threading
 import time
 from urllib.parse import urlsplit
+
+from . import runtime
+from .errors import Paused
+from .db import epoch
 
 SETTINGS = "channel_control"
 REQUEST = "channel_scan_request"
@@ -72,7 +77,7 @@ def _apply_settings(cfg, value):
 
 
 def effective_config(cfg, db):
-    return _apply_settings(cfg, settings(cfg, db))
+    return runtime.effective_config(_apply_settings(cfg, settings(cfg, db)), db)
 
 
 class ChannelService:
@@ -132,6 +137,8 @@ class ChannelService:
     def request_scan(self):
         with self._mutex, self.db.conn() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if runtime.paused_in_connection(connection, self.base_cfg):
+                raise Paused(runtime.PAUSED_MESSAGE)
             current = _validated_settings(self._read(connection, SETTINGS), self.base_cfg)
             if not current["url"]:
                 raise ValueError("Önce Kick kanal bağlantısını kaydedin")
@@ -153,10 +160,40 @@ class ChannelService:
             return None
         return request if request["id"] != ack else None
 
+    def notify_stream_ended(self, channel, ended_at):
+        """Queue discovery after a verified end event; never do HTTP here.
+
+        Public archive polling remains necessary because an end notification
+        does not contain a ready VOD URL. Replay/older end times do not rescan.
+        """
+        if not isinstance(channel, str) or not SLUG.fullmatch(channel.lower()):
+            raise ValueError("Yayın bitiş kanalı geçersiz")
+        try:
+            ended = epoch(ended_at)
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            raise ValueError("Yayın bitiş zamanı geçersiz") from None
+        if type(ended) not in (int, float) or not math.isfinite(ended) or ended <= 0:
+            raise ValueError("Yayın bitiş zamanı geçersiz")
+        with self._mutex, self.db.conn() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = _validated_settings(self._read(connection, SETTINGS), self.base_cfg)
+            if not current["enabled"] or current["url"].rsplit("/", 1)[-1] != channel.lower():
+                return False
+            key = "channel_last_end:" + channel.lower()
+            previous = self._read(connection, key)
+            if (isinstance(previous, dict) and type(previous.get("ended_at")) in (int, float)
+                    and 0 < previous["ended_at"] <= 4102444800
+                    and math.isfinite(previous["ended_at"]) and previous["ended_at"] >= ended):
+                return False
+            self._write(connection, key, {"ended_at": ended})
+            self._request(connection, current)
+        self.wake.set()
+        return True
+
     def status(self):
         from .vod_watch import status as watch_status
         current = settings(self.base_cfg, self.db)
-        cfg = _apply_settings(self.base_cfg, current)
+        cfg = runtime.effective_config(_apply_settings(self.base_cfg, current), self.db)
         health = watch_status(cfg, self.db)
         request = self._pending(current)
         with self._mutex:
@@ -164,9 +201,10 @@ class ChannelService:
         if runtime_error:
             health = dict(health, ok=False, message=runtime_error)
         return dict(current, channel=cfg["channel_slug"], scan_requested=bool(request),
+                    automation_paused=cfg["automation_paused"],
                     scan_running=running and channel == cfg["channel_slug"], scan_running_channel=channel,
                     scan_interval_seconds=cfg.get("kick_vod_watch_seconds", 300),
-                    next_scan_at=next_at if current["enabled"] else None,
+                    next_scan_at=next_at if current["enabled"] and not cfg["automation_paused"] else None,
                     last_scan_at=health.get("last_scan_at"), health=health,
                     message=runtime_error or health.get("message", ""),
                     import_scope="Kick'in herkese açık arşiv listesinde erişilebilen VOD'lar")
@@ -180,11 +218,14 @@ class ChannelService:
         if not self._scan_lock.acquire(blocking=False):
             return None
         request = None
+        started = False
         try:
             with self._mutex:
                 current = settings(self.base_cfg, self.db)
-                cfg = _apply_settings(self.base_cfg, current)
+                cfg = runtime.effective_config(_apply_settings(self.base_cfg, current), self.db)
                 request = self._pending(current)
+            if cfg["automation_paused"]:
+                return None
             if not current["enabled"] and not (request and request["force"]):
                 return None
             if not request and time.monotonic() < self._next_due:
@@ -193,7 +234,11 @@ class ChannelService:
                 self._running, self._running_channel, self._runtime_error = True, cfg["channel_slug"], None
             from .vod_watch import watch_once
             try:
+                started = True
                 result = watch_once(dict(cfg, kick_vod_watch_enabled=True), self.db)
+            except Paused:
+                started = False
+                return None
             except Exception:
                 with self._mutex:
                     self._runtime_error = "Arşiv taraması tamamlanamadı; otomatik kontrol yeniden deneyecek."
@@ -202,7 +247,7 @@ class ChannelService:
                 # A save/scan request arriving during this network operation is
                 # left pending; only the exact request we started can be acked.
                 try:
-                    if request:
+                    if started and request:
                         with self.db.conn() as connection:
                             connection.execute("BEGIN IMMEDIATE")
                             latest = self._read(connection, REQUEST)
@@ -212,7 +257,10 @@ class ChannelService:
                     interval = cfg.get("kick_vod_watch_seconds", 300)
                     with self._mutex:
                         self._running, self._running_channel = False, None
-                        self._next_due, self._next_at = time.monotonic() + interval, time.time() + interval
+                        if started:
+                            self._next_due, self._next_at = time.monotonic() + interval, time.time() + interval
+                        else:
+                            self._next_due, self._next_at = 0.0, None
             return result
         finally:
             self._scan_lock.release()

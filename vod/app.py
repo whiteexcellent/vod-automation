@@ -6,6 +6,7 @@ import hmac
 import importlib.util
 import json
 import logging
+import math
 import mimetypes
 import re
 import secrets
@@ -17,19 +18,63 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from . import __version__
+from . import __version__, publishing, runtime
 from .channel import ChannelService, effective_config
 from .config import DEFAULTS, ROOT, ensure_admin_token, load
 from .db import DB
-from .errors import Blocked, Retry
+from .errors import Blocked, Paused, Retry
 from .kick import Kick
 from .locking import WorkerLock
 from .transfers import Transfers
 from .worker import monitor_processing, once
-from .youtube import authorize
+from .youtube import SCOPES, authorize
 
 log = logging.getLogger(__name__)
 JOB_ID = re.compile(r"^[a-f0-9]{24}$")
+
+
+def youtube_setup(cfg, db):
+    """Local setup facts and the last recorded verification; no API request."""
+    token = Path(cfg["youtube_token"])
+    present, valid, scopes = token.is_file(), False, False
+    if present:
+        try:
+            with token.open("rb") as handle:
+                raw = handle.read(64 * 1024 + 1)
+            if len(raw) <= 64 * 1024:
+                saved = json.loads(raw.decode("utf-8-sig"))
+                valid = (isinstance(saved, dict) and all(isinstance(saved.get(k), str) and saved[k]
+                         for k in ("refresh_token", "client_id", "client_secret"))
+                         and saved.get("token_uri") == "https://oauth2.googleapis.com/token")
+                listed = saved.get("scopes") if isinstance(saved, dict) else None
+                scopes = isinstance(listed, list) and all(isinstance(x, str) for x in listed) and set(SCOPES) <= set(listed)
+        except (OSError, ValueError, TypeError, UnicodeError):
+            pass
+    checks = {"token_file": present, "token_format": bool(valid), "scopes": bool(scopes),
+              "target_channel": bool(cfg.get("youtube_channel_id")),
+              "audience_selected": type(cfg.get("youtube_made_for_kids")) is bool,
+              "client_file": Path(cfg["youtube_client_secrets"]).is_file()}
+    configured = all(checks[k] for k in ("token_file", "token_format", "scopes", "target_channel", "audience_selected"))
+    previous = db.setting("youtube_connection")
+    stamp = previous.get("verified_at") if isinstance(previous, dict) else None
+    matched = (isinstance(previous, dict) and previous.get("channel_id") == cfg.get("youtube_channel_id")
+               and str(previous.get("channel_handle", "")).lstrip("@").lower() == str(cfg.get("youtube_channel_handle", "")).lstrip("@").lower()
+               and type(stamp) in (int, float) and 0 < stamp <= 4102444800 and math.isfinite(stamp))
+    detail = ("Son kanal doğrulaması kayıtlı; yüklemeden önce yeniden kontrol edilir." if configured and matched else
+              "Yerel ayarlar hazır; API üzerinden kanal doğrulaması bekliyor." if configured else
+              "Google hesabı, hedef kanal veya kitle ayarında eksik var. Kurulum kılavuzunu tamamlayın.")
+    return {"ready": bool(configured and matched), "configured": configured,
+            "last_verified_at": stamp if matched else None, "checks": checks, "detail": detail}
+
+
+def review_thumbnail(cfg, job):
+    value = (job.get("review") or {}).get("thumbnail_asset")
+    if value is None:
+        return None
+    try:
+        return publishing.asset_info(cfg, value)
+    except (Blocked, ValueError, OSError):
+        return None
 
 
 def capabilities(cfg, db):
@@ -40,16 +85,16 @@ def capabilities(cfg, db):
     if disk.free < cfg["minimum_free_gb"] * 1e9:
         warnings.append("Boş disk alanı ayrılan güvenlik payının altında.")
     if cfg["dry_run"]:
-        warnings.append("Test modu açık. Dosyalar hazırlanır; YouTube'a gönderilmez.")
+        warnings.append("Hazırlık modu açık. İşlemler açıldığında dosyalar hazırlanabilir; YouTube yüklemesi kapalıdır.")
     if cfg["obs_enabled"] and not cfg["recordings_dir"]:
         warnings.append("OBS kayıt klasörü henüz yapılandırılmadı.")
     has = lambda name: importlib.util.find_spec(name) is not None
-    yt = (Path(cfg["youtube_token"]).is_file() and bool(cfg["youtube_channel_id"])
-          and type(cfg["youtube_made_for_kids"]) is bool)
+    yt = youtube_setup(cfg, db)
     counts = db.counts()
     queue = {state: counts.get(state, 0) for state in
              ("queued", "running", "retry", "waiting_space", "prepared", "uploaded", "processing", "completed", "blocked", "failed")}
-    return {"version": __version__, "dry_run": cfg["dry_run"], "privacy": cfg["privacy"],
+    return {"version": __version__, "dry_run": cfg["dry_run"], "privacy": "private",
+            "runtime": runtime.status(cfg, db),
             "channel_slug": cfg["channel_slug"], "youtube_channel_id": cfg["youtube_channel_id"],
             "youtube_channel_handle": cfg.get("youtube_channel_handle", ""),
             "capabilities": {
@@ -58,13 +103,13 @@ def capabilities(cfg, db):
                 "kick_vod": {"ready": has("yt_dlp"), "detail": "Kick VOD bağlantısıyla kaynak alınır; OBS gerekmez. Kick erişimi ayrıca kontrol edilir."},
                 "ai": {"ready": cfg["ai_enabled"] and has("faster_whisper"), "detail": "Yerel Whisper; model ayrıca gerekli"},
                 "obs": {"ready": cfg["obs_enabled"] and has("obsws_python") and bool(cfg["recordings_dir"]), "detail": "İsteğe bağlı yayıncı tarafı ajanı; VOD bağlantısı akışı için gerekmez"},
-                "youtube": {"ready": yt, "detail": "OAuth + hedef kanal + kitle ayarı"},
+                "youtube": yt,
                 "kick": {"ready": bool(cfg["kick_client_id"] and cfg["kick_client_secret"] and cfg["broadcaster_id"] and cfg["channel_slug"]),
                          "detail": "Resmî API yapılandırması"}},
             "disk": {"free_gb": round(disk.free / 1e9, 2), "total_gb": round(disk.total / 1e9, 2)},
             "queue": queue, "warnings": warnings, "kick_health": db.setting("kick_health"),
             "upload_shorts": cfg["upload_shorts"], "shorts_require_review": cfg.get("shorts_require_review", True),
-            "shorts_privacy": cfg.get("shorts_privacy", "private"),
+            "shorts_privacy": "private",
             "video_reencode_policy": cfg.get("video_reencode_policy", "preserve"),
             "kick_vod_watch_enabled": cfg.get("kick_vod_watch_enabled", False),
             "kick_vod_watch": watch_status(cfg, db),
@@ -201,6 +246,10 @@ def create_server(cfg, db, kick=None, channels=None):
                     return
                 if path == "/api/status":
                     return self.reply(200, capabilities(cfg, db))
+                if path == "/api/runtime":
+                    return self.reply(200, runtime.status(cfg, db))
+                if path == "/api/publishing":
+                    return self.reply(200, publishing.status(channels.config(), db))
                 if path == "/api/channel":
                     return self.reply(200, channels.status())
                 if path == "/api/channel/vods":
@@ -218,7 +267,9 @@ def create_server(cfg, db, kick=None, channels=None):
                     jid = path.rsplit("/", 1)[1]
                     job = db.get(jid, public=True) if JOB_ID.fullmatch(jid) else None
                     if job:
-                        return self.reply(200, {"job": job, "logs": db.logs(jid), "artifacts": artifacts(cfg, job)})
+                        return self.reply(200, {"job": job, "logs": db.logs(jid), "artifacts": artifacts(cfg, job),
+                                               "metadata_locked": db.metadata_locked(jid),
+                                               "review_thumbnail": review_thumbnail(cfg, job)})
                 self.reply(404, {"error": "Bulunamadı"})
             except (ValueError, KeyError):
                 self.reply(404, {"error": "Bulunamadı"})
@@ -230,6 +281,16 @@ def create_server(cfg, db, kick=None, channels=None):
 
         def media(self, path):
             parts = [unquote(p) for p in path.split("/")]
+            if len(parts) == 4 and parts[2] == "covers":
+                try:
+                    p = publishing.cover_path(cfg, parts[3])
+                    cover = publishing.asset_info(cfg, parts[3])
+                except (Blocked, ValueError, OSError):
+                    return self.reply(404, {})
+                self.headers_out(200, cover["size"], cover["mime"])
+                if self.command != "HEAD":
+                    self.wfile.write(p.read_bytes())
+                return
             if len(parts) != 4 or not JOB_ID.fullmatch(parts[2]):
                 return self.reply(404, {})
             job = db.get(parts[2], public=True)
@@ -278,6 +339,9 @@ def create_server(cfg, db, kick=None, channels=None):
                     return self.reply(403, {"error": "Geçersiz kaynak"})
                 if not path.startswith("/api/transfers/"):
                     return self.reply(404, {})
+                if runtime.is_paused(cfg, db):
+                    return self.reply(503, {"error": "İşlemler duraklatıldı", "code": "automation_paused"},
+                                      extra={"Retry-After": "300"})
                 tid = path.rsplit("/", 1)[1]
                 offset = int(self.headers.get("Upload-Offset", "-1"))
                 block = self.body(16 * 1024 * 1024)
@@ -296,15 +360,35 @@ def create_server(cfg, db, kick=None, channels=None):
             try:
                 path = urlsplit(self.path).path
                 if path == "/webhook/kick":
+                    if runtime.is_paused(cfg, db):
+                        return self.reply(503, {"error": "İşlemler duraklatıldı", "code": "automation_paused"},
+                                          extra={"Retry-After": "300"})
                     raw = self.body()
                     mid = kick.verify(self.headers, raw)
-                    kick.accept(mid, json.loads(raw))
+                    payload = json.loads(raw)
+                    kick.accept(mid, payload)
+                    if payload.get("is_live") is False:
+                        channels.notify_stream_ended(payload["broadcaster"]["channel_slug"], payload["ended_at"])
                     return self.reply(200, {"ok": True})
                 if not self.require(agent=path.startswith("/api/transfers") and not path.endswith("/reset")):
                     return
                 if not self.origin_ok():
                     return self.reply(403, {"error": "Geçersiz kaynak"})
+                if path.startswith("/api/transfers") and not path.endswith("/reset") and runtime.is_paused(cfg, db):
+                    return self.reply(503, {"error": "İşlemler duraklatıldı", "code": "automation_paused"},
+                                      extra={"Retry-After": "300"})
+                if path == "/api/publishing/cover":
+                    if self.headers.get_content_type() not in ("image/jpeg", "image/png", "application/octet-stream"):
+                        raise ValueError("Kapak için JPEG veya PNG dosyası seçin")
+                    cover = publishing.store_cover(cfg, self.body(publishing.MAX_COVER_BYTES))
+                    return self.reply(201, cover)
                 payload = self.json_body()
+                if path == "/api/publishing":
+                    return self.reply(200, publishing.save(channels.config(), db, payload))
+                if path == "/api/runtime":
+                    saved = runtime.save(cfg, db, payload)
+                    channels.wake.set()
+                    return self.reply(200, saved)
                 if path == "/api/channel":
                     return self.reply(202, channels.save(payload))
                 if path == "/api/channel/scan":
@@ -337,8 +421,16 @@ def create_server(cfg, db, kick=None, channels=None):
                 if match:
                     jid, action = match.groups()
                     if action == "review":
-                        data = db.review(jid, payload["title"], payload["description"], payload.get("approved_shorts", []))
-                        return self.reply(200, {"ok": True, "review": data})
+                        if set(payload) - {"title", "description", "approved_shorts", "thumbnail_asset"}:
+                            raise ValueError("İnceleme için bilinmeyen alan")
+                        fields = dict(payload)
+                        if "thumbnail_asset" in payload:
+                            asset = payload["thumbnail_asset"]
+                            if asset is not None:
+                                publishing.asset_info(cfg, asset)
+                        data = db.review(jid, **fields)
+                        return self.reply(200, {"ok": True, "review": data, "metadata_locked": db.metadata_locked(jid),
+                                               "review_thumbnail": review_thumbnail(cfg, {"review": data})})
                     if action == "enqueue-upload" and cfg["dry_run"]:
                         raise ValueError("Test modu açık. config.json içinde dry_run=false ayarlayıp sunucuyu yeniden başlatın.")
                     db.retry(jid, upload=action == "enqueue-upload")
@@ -348,6 +440,8 @@ def create_server(cfg, db, kick=None, channels=None):
                 self.reply(400, {"error": "Eksik veya bilinmeyen alan"})
             except (ValueError, TypeError) as exc:
                 self.reply(400, {"error": str(exc)[:250] if path != "/webhook/kick" else "Geçersiz webhook"})
+            except Paused as exc:
+                self.reply(409, {"error": str(exc)[:250], "code": "automation_paused"})
             except Blocked as exc:
                 self.reply(409, {"error": str(exc)[:250]})
             except Retry:
@@ -380,8 +474,9 @@ def _processing_loop(channels, db, stop, heartbeat):
                 # Do not strand it or start a second worker after an exception.
                 db.recover()
                 recover_needed = False
-            worked = once(channels.config(), db)
-            heartbeat("processing")
+            current = channels.config()
+            worked = once(current, db)
+            heartbeat("processing", True, "Duraklatıldı" if runtime.is_paused(current, db) else "")
             if not worked:
                 stop.wait(2)
         except Exception as exc:
@@ -393,16 +488,23 @@ def _processing_loop(channels, db, stop, heartbeat):
 
 def _poll_platforms(current, kick, db, heartbeat):
     """A Kick outage must not prevent completed YouTube uploads being checked."""
+    if runtime.is_paused(current, db):
+        heartbeat("platforms", True, "Duraklatıldı")
+        return
     if current["kick_client_id"] and current["kick_client_secret"] and current["broadcaster_id"]:
         try:
             kick.poll()
             heartbeat("kick_api")
+        except Paused:
+            heartbeat("kick_api", True, "Duraklatıldı")
         except Exception as exc:
             log.warning("Kick API durum kontrolü: %s", type(exc).__name__)
             heartbeat("kick_api", False, "Kick API bağlantısı yeniden kontrol edilecek")
     try:
         monitor_processing(current, db)
         heartbeat("youtube_processing")
+    except Paused:
+        heartbeat("youtube_processing", True, "Duraklatıldı")
     except Exception as exc:
         log.warning("YouTube durum kontrolü: %s", type(exc).__name__)
         heartbeat("youtube_processing", False, "YouTube işleme durumu yeniden kontrol edilecek")
@@ -453,8 +555,11 @@ def serve(cfg, db, kick):
                 now = time.monotonic()
                 if now >= next_storage:
                     try:
-                        db.resume_space(shutil.disk_usage(cfg["data_dir"]).free)
-                        heartbeat("storage")
+                        if runtime.is_paused(cfg, db):
+                            heartbeat("storage", True, "Duraklatıldı")
+                        else:
+                            db.resume_space(shutil.disk_usage(cfg["data_dir"]).free)
+                            heartbeat("storage")
                     except Exception as exc:
                         log.warning("Disk kontrolü: %s", type(exc).__name__)
                         heartbeat("storage", False, "Disk bekleyen işler yeniden kontrol edilecek")
@@ -464,7 +569,7 @@ def serve(cfg, db, kick):
                     try:
                         current = channels.config()
                         _poll_platforms(current, kick, db, heartbeat)
-                        heartbeat("platforms")
+                        heartbeat("platforms", True, "Duraklatıldı" if runtime.is_paused(current, db) else "")
                     except Exception as exc:
                         log.warning("Platform durum kontrolü: %s", type(exc).__name__)
                         heartbeat("platforms", False, "Platform bağlantısı yeniden kontrol edilecek")
@@ -497,7 +602,7 @@ def main():
     p = argparse.ArgumentParser(description="VOD Automation Studio")
     p.add_argument("--config")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("serve", "authorize", "subscribe", "once", "jobs", "doctor", "init", "agent-jobs", "scan-vods"):
+    for name in ("serve", "authorize", "subscribe", "once", "jobs", "doctor", "init", "agent-jobs", "scan-vods", "pause", "resume"):
         sub.add_parser(name)
     e = sub.add_parser("enqueue")
     e.add_argument("path")
@@ -526,11 +631,23 @@ def main():
         return
     cfg = load(a.config)
     db, kick = DB(cfg["data_dir"]), None
+    if a.cmd in ("pause", "resume"):
+        print(json.dumps(runtime.save(cfg, db, {"paused": a.cmd == "pause"}), ensure_ascii=True, indent=2))
+        return
+    # The server retains the original channel/broadcaster binding; its channel
+    # service supplies fresh snapshots for each worker operation.
+    if a.cmd != "serve":
+        cfg = effective_config(cfg, db)
+    if a.cmd in ("authorize", "subscribe", "scan-vods", "once", "agent"):
+        try:
+            runtime.require_active(cfg, db)
+        except Paused as exc:
+            p.exit(2, str(exc) + "\n")
     kick = Kick(cfg, db)
     if a.cmd == "serve":
         serve(cfg, db, kick)
     elif a.cmd == "authorize":
-        print(json.dumps(authorize(cfg), ensure_ascii=True, indent=2))
+        print(json.dumps(authorize(cfg, db=db), ensure_ascii=True, indent=2))
     elif a.cmd == "subscribe":
         print(json.dumps(kick.subscribe(), ensure_ascii=True, indent=2))
     elif a.cmd == "scan-vods":
@@ -558,7 +675,7 @@ def main():
         from .agent import Spool, run_agent
         if a.cmd == "agent":
             try:
-                run_agent(cfg, threading.Event(), once=a.once)
+                run_agent(cfg, threading.Event(), once=a.once, db=db)
             except KeyboardInterrupt:
                 pass
         elif a.cmd == "agent-jobs":

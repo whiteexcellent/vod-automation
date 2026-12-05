@@ -19,14 +19,17 @@ from pathlib import Path
 from .errors import Blocked
 from .media import (INPUT_OPTIONS, artifact_path, atomic_json, check_space, clean_text,
                     identity, local_file, probe, run, sha256)
+from .runtime import require_active
 
 
-def _model(cfg):
+def _model(cfg, *, db=None):
+    require_active(cfg, db)
     try:
         from faster_whisper import WhisperModel
     except ImportError:
         raise Blocked("Install requirements-ai.txt to enable Whisper transcription") from None
     device = cfg.get("whisper_device", "cpu")
+    require_active(cfg, db)
     try:
         return WhisperModel(
             cfg.get("whisper_model", "small"), device=device,
@@ -70,76 +73,278 @@ def _normalize_chunk(segments, offset, lo, hi):
     return rows
 
 
-def transcribe(src, folder, cfg):
-    """Transcribe bounded audio chunks and checkpoint them for resumable work.
+MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
+MAX_TRANSCRIPT_CHUNK_BYTES = 4 * 1024 * 1024
+MAX_TRANSCRIPT_META_BYTES = 64 * 1024
 
-    Full multi-hour PCM is never handed to faster-whisper. Each temporary WAV is
-    mono 16 kHz, at most ai_chunk_seconds + four seconds. The model is loaded only
-    when an uncached chunk actually needs recognition.
+
+def _transcript_source(src):
+    source = identity(src)
+    checksum = sha256(src)
+    if identity(src) != source:
+        raise Blocked("Recording changed while computing its transcript checksum")
+    return dict(source, sha256=checksum)
+
+
+def _transcript_rows_bytes(rows):
+    return json.dumps(rows, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _transcript_json(path, limit):
+    path = artifact_path(path.parent, path.name)
+    try:
+        if not path.is_file() or path.stat().st_size > limit:
+            raise ValueError
+        with path.open("rb") as handle:
+            raw = handle.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError
+        return json.loads(raw.decode("utf-8")), raw
+    except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+        raise Blocked("Saved transcript JSON is missing, too large or invalid; preserve it and inspect this job") from None
+
+
+def _transcript_number(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _transcript_rows(rows, lo, hi):
+    span = hi - lo
+    if not isinstance(rows, list) or len(rows) > min(100_000, math.ceil(span * 8) + 32):
+        raise Blocked("Saved transcript segment list is invalid or too large")
+    previous, total_words = lo - 0.001, 0
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"start", "end", "text", "words"}:
+            raise Blocked("Saved transcript segment shape is invalid")
+        start, end = row["start"], row["end"]
+        if (not _transcript_number(start) or not _transcript_number(end)
+                or not lo - 0.001 <= start < end <= hi + 0.001 or start < previous):
+            raise Blocked("Saved transcript segment timing is invalid")
+        previous = start
+        text, words = row["text"], row["words"]
+        if not isinstance(text, str) or not text or text != clean_text(text, 2000):
+            raise Blocked("Saved transcript text is invalid")
+        if not isinstance(words, list) or len(words) > 512:
+            raise Blocked("Saved transcript words are invalid or too large")
+        word_previous = start - 0.001
+        for word in words:
+            if not isinstance(word, dict) or set(word) != {"start", "end", "word"}:
+                raise Blocked("Saved transcript word shape is invalid")
+            a, b, label = word["start"], word["end"], word["word"]
+            if (not _transcript_number(a) or not _transcript_number(b)
+                    or not start - 0.001 <= a < b <= end + 0.001 or a < word_previous):
+                raise Blocked("Saved transcript word timing is invalid")
+            if not isinstance(label, str) or not label or label != clean_text(label, 100):
+                raise Blocked("Saved transcript word text is invalid")
+            word_previous = a
+        if words and text != " ".join(word["word"] for word in words):
+            raise Blocked("Saved transcript words do not match their text")
+        total_words += len(words)
+        if total_words > math.ceil(span * 16) + 64:
+            raise Blocked("Saved transcript word list is too large")
+    return rows
+
+
+def _commit_transcript_file(source, target):
+    if source.is_symlink() or not source.is_file():
+        raise Blocked("Transcript commit paths must be ordinary files")
+    target = artifact_path(target.parent, target.name)
+    try:
+        os.link(source, target)
+    except FileExistsError:
+        raise Blocked("A transcript output appeared during commit; it was not overwritten") from None
+    source.unlink()
+
+
+def _commit_transcript_json(target, value, limit):
+    with tempfile.TemporaryDirectory(prefix="transcript-write-", dir=target.parent) as temporary:
+        draft = Path(temporary) / target.name
+        atomic_json(draft, value)
+        if draft.stat().st_size > limit:
+            raise Blocked("Transcript checkpoint is too large")
+        _commit_transcript_file(draft, target)
+
+
+def _transcript_segments(segments, cfg, db):
+    iterator = iter(segments)
+    while True:
+        require_active(cfg, db)
+        try:
+            segment = next(iterator)
+        except StopIteration:
+            return
+        require_active(cfg, db)
+        yield segment
+
+
+def _read_transcript_output(folder, stamp, duration):
+    meta, _ = _transcript_json(artifact_path(folder, "transcript.meta.json"), MAX_TRANSCRIPT_META_BYTES)
+    if not isinstance(meta, dict) or meta.get("version") != 3:
+        raise Blocked("Legacy transcript manifest lacks checksums; preserve the files and create a new reviewed job")
+    if meta.get("signature") != stamp:
+        raise Blocked("Transcript source or settings changed; preserve the files and create a new reviewed job")
+    out = artifact_path(folder, "transcript.json")
+    rows, raw = _transcript_json(out, MAX_TRANSCRIPT_BYTES)
+    if (meta.get("file") != out.name or type(meta.get("size")) is not int
+            or meta["size"] != len(raw) or not _checksum(meta.get("sha256"))
+            or hashlib.sha256(raw).hexdigest() != meta["sha256"]):
+        raise Blocked("Transcript checksum changed; preserve the saved output")
+    _transcript_rows(rows, 0, duration)
+    subtitle = artifact_path(folder, "transcript.srt")
+    saved = meta.get("subtitle")
+    if (not isinstance(saved, dict) or saved.get("file") != subtitle.name
+            or type(saved.get("size")) is not int or not 0 <= saved["size"] <= MAX_TRANSCRIPT_BYTES
+            or not _checksum(saved.get("sha256")) or not subtitle.is_file()
+            or subtitle.stat().st_size != saved["size"] or sha256(subtitle) != saved["sha256"]):
+        raise Blocked("Transcript subtitle checksum changed or output is missing; preserve the saved output")
+    return rows
+
+
+def _write_transcript_output(folder, stamp, rows):
+    out = artifact_path(folder, "transcript.json")
+    subtitle = artifact_path(folder, "transcript.srt")
+    meta = artifact_path(folder, "transcript.meta.json")
+    with tempfile.TemporaryDirectory(prefix="transcript-final-", dir=folder) as temporary:
+        scratch = Path(temporary)
+        draft_out, draft_subtitle, draft_meta = (scratch / item.name for item in (out, subtitle, meta))
+        atomic_json(draft_out, rows)
+        write_srt(draft_subtitle, rows)
+        if max(draft_out.stat().st_size, draft_subtitle.stat().st_size) > MAX_TRANSCRIPT_BYTES:
+            raise Blocked("Transcript output is too large")
+        atomic_json(draft_meta, {
+            "version": 3, "signature": stamp, "file": out.name,
+            "size": draft_out.stat().st_size, "sha256": sha256(draft_out),
+            "subtitle": {"file": subtitle.name, "size": draft_subtitle.stat().st_size,
+                         "sha256": sha256(draft_subtitle)},
+        })
+        if draft_meta.stat().st_size > MAX_TRANSCRIPT_META_BYTES:
+            raise Blocked("Transcript metadata is too large")
+        if any(artifact_path(folder, item.name).exists() for item in (out, subtitle, meta)):
+            raise Blocked("Uncommitted transcript outputs exist; preserve them and inspect this job")
+        _commit_transcript_file(draft_out, out)
+        _commit_transcript_file(draft_subtitle, subtitle)
+        # The metadata is the last commit marker. Interrupted finals are retained.
+        _commit_transcript_file(draft_meta, meta)
+
+
+def transcribe(src, folder, cfg, *, db=None):
+    """Recognize bounded audio chunks with pause checks and verified checkpoints.
+
+    Legacy identity-only caches are preserved for review, never silently reused
+    or overwritten. Source SHA-256 is checked once before and once after work;
+    it is not recomputed for each chunk of a multi-hour recording.
     """
+    require_active(cfg, db)
+    if Path(src).is_symlink() or Path(folder).is_symlink():
+        raise Blocked("Transcript source and directory must not be symbolic links")
     src, folder = local_file(src), Path(folder).resolve()
     folder.mkdir(parents=True, exist_ok=True)
+    require_active(cfg, db)
     info = probe(src)
     if not info["audio"]:
         return []
-    source = identity(src)
-    duration = info["duration"]
-    max_seconds = float(cfg.get("ai_max_seconds", 86_400))
+    duration, max_seconds = info["duration"], cfg.get("ai_max_seconds", 86_400)
+    if (not _transcript_number(duration) or duration <= 0
+            or not _transcript_number(max_seconds) or max_seconds <= 0):
+        raise Blocked("Transcript duration and ai_max_seconds must be finite positive numbers")
     if duration > max_seconds:
         raise Blocked("Recording exceeds ai_max_seconds; split it or explicitly raise the limit")
-    chunk_size = float(cfg.get("ai_chunk_seconds", 900))
-    if not 30 <= chunk_size <= 1800:
-        raise Blocked("ai_chunk_seconds must be between 30 and 1800")
-    audio_index = int(cfg.get("audio_stream_index", 0))
-    if audio_index < 0 or audio_index >= info["audio_streams"]:
+    chunk_size = cfg.get("ai_chunk_seconds", 900)
+    if not _transcript_number(chunk_size) or not 30 <= chunk_size <= 1800:
+        raise Blocked("ai_chunk_seconds must be a finite number between 30 and 1800")
+    chunk_size = float(chunk_size)
+    audio_index = cfg.get("audio_stream_index", 0)
+    if type(audio_index) is not int or not 0 <= audio_index < info["audio_streams"]:
         raise Blocked("Selected transcription audio track does not exist")
+    require_active(cfg, db)
+    source = _transcript_source(src)
+    require_active(cfg, db)
     stamp = {
-        "version": 2, "source": source, "model": cfg.get("whisper_model", "small"),
+        "version": 3, "source": source, "duration": duration,
+        "model": cfg.get("whisper_model", "small"),
         "language": cfg.get("whisper_language", "tr"), "chunk_seconds": chunk_size,
         "audio_stream_index": audio_index,
     }
-    out, meta = folder / "transcript.json", folder / "transcript.meta.json"
-    if out.exists() and meta.exists() and json.loads(meta.read_text(encoding="utf-8")) == stamp:
-        rows = json.loads(out.read_text(encoding="utf-8"))
-        if isinstance(rows, list):
-            return rows
-        raise Blocked("Invalid saved transcript")
+    out, subtitle, meta = (artifact_path(folder, name) for name in
+                           ("transcript.json", "transcript.srt", "transcript.meta.json"))
+    if any(path.exists() for path in (out, subtitle, meta)):
+        if not out.exists() or not meta.exists():
+            raise Blocked("Uncommitted transcript outputs exist; preserve them and inspect this job")
+        return _read_transcript_output(folder, stamp, duration)
+    if any(re.fullmatch(r"transcript-chunks-[0-9a-f]{16}", path.name) for path in folder.iterdir()):
+        raise Blocked("Legacy transcript chunks lack checksums; preserve them and create a new reviewed job")
     key = hashlib.sha256(json.dumps(stamp, sort_keys=True).encode()).hexdigest()[:16]
-    cache = folder / f"transcript-chunks-{key}"
+    cache = folder / f"transcript-chunks-v3-{key}"
+    if cache.is_symlink() or cache.resolve().parent != folder or (cache.exists() and not cache.is_dir()):
+        raise Blocked("Transcript cache directory is unsafe")
     cache.mkdir(exist_ok=True)
-    model = None
-    rows = []
+    invalid = artifact_path(cache, "invalid.json")
+    if invalid.exists():
+        raise Blocked("An earlier source change invalidated this transcript cache; preserve it and create a new reviewed job")
+    model, rows, total_bytes = None, [], 0
     for index in range(math.ceil(duration / chunk_size)):
+        require_active(cfg, db)
         lo, hi = index * chunk_size, min(duration, (index + 1) * chunk_size)
-        chunk_json = cache / f"chunk-{index:04}.json"
+        chunk_json = artifact_path(cache, f"chunk-{index:04}.json")
         if chunk_json.exists():
-            rows.extend(json.loads(chunk_json.read_text(encoding="utf-8")))
-            continue
-        offset, finish = max(0, lo - 2), min(duration, hi + 2)
-        check_space(cache, math.ceil((finish - offset) * 32_000 + 1_000_000), cfg.get("minimum_free_gb", 5))
-        if model is None:
-            model = _model(cfg)
-        wav = cache / f"audio-{index:04}.wav"
-        try:
-            run("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                "-ss", offset, *INPUT_OPTIONS, "-i", src, "-t", finish - offset,
-                "-map", f"0:a:{audio_index}", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav)
-            segments, _ = model.transcribe(
-                str(wav), language=cfg.get("whisper_language", "tr") or None,
-                vad_filter=True, word_timestamps=True, beam_size=5,
-                condition_on_previous_text=False,
-            )
-            part = _normalize_chunk(segments, offset, lo, hi)
-            atomic_json(chunk_json, part)
-            rows.extend(part)
-        finally:
-            wav.unlink(missing_ok=True)
-    if identity(src) != source:
-        raise Blocked("Recording changed during transcription")
+            saved, _ = _transcript_json(chunk_json, MAX_TRANSCRIPT_CHUNK_BYTES)
+            if (not isinstance(saved, dict) or saved.get("version") != 3
+                    or saved.get("signature") != stamp or type(saved.get("index")) is not int
+                    or saved["index"] != index or not _transcript_number(saved.get("start"))
+                    or not _transcript_number(saved.get("end"))
+                    or saved["start"] != lo or saved["end"] != hi):
+                raise Blocked("Saved transcript chunk settings or bounds are invalid")
+            part = _transcript_rows(saved.get("rows"), lo, hi)
+            if (not _checksum(saved.get("rows_sha256"))
+                    or hashlib.sha256(_transcript_rows_bytes(part)).hexdigest() != saved["rows_sha256"]):
+                raise Blocked("Transcript chunk checksum changed; preserve the saved chunk")
+        else:
+            offset, finish = max(0, lo - 2), min(duration, hi + 2)
+            check_space(cache, math.ceil((finish - offset) * 32_000 + 1_000_000), cfg.get("minimum_free_gb", 5))
+            if model is None:
+                model = _model(cfg, db=db)
+            require_active(cfg, db)
+            with tempfile.TemporaryDirectory(prefix="transcript-audio-", dir=cache) as temporary:
+                wav = Path(temporary) / "audio.wav"
+                run("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                    "-ss", offset, *INPUT_OPTIONS, "-i", src, "-t", finish - offset,
+                    "-map", f"0:a:{audio_index}", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav)
+                require_active(cfg, db)
+                segments, _ = model.transcribe(
+                    str(wav), language=cfg.get("whisper_language", "tr") or None,
+                    vad_filter=True, word_timestamps=True, beam_size=5,
+                    condition_on_previous_text=False,
+                )
+                part = _normalize_chunk(_transcript_segments(segments, cfg, db), offset, lo, hi)
+            part.sort(key=lambda item: (item["start"], item["end"]))
+            _transcript_rows(part, lo, hi)
+            _commit_transcript_json(chunk_json, {
+                "version": 3, "signature": stamp, "index": index, "start": lo, "end": hi,
+                "rows": part, "rows_sha256": hashlib.sha256(_transcript_rows_bytes(part)).hexdigest(),
+            }, MAX_TRANSCRIPT_CHUNK_BYTES)
+        total_bytes += len(_transcript_rows_bytes(part))
+        if total_bytes > MAX_TRANSCRIPT_BYTES:
+            raise Blocked("Transcript output is too large")
+        rows.extend(part)
+    require_active(cfg, db)
+    try:
+        finished_source = _transcript_source(src)
+    except (Blocked, OSError):
+        _commit_transcript_json(invalid, {"version": 3, "reason": "source_unverifiable"}, MAX_TRANSCRIPT_META_BYTES)
+        raise Blocked("Recording could not be verified after transcription; preserved checkpoints were invalidated") from None
+    if finished_source != source:
+        _commit_transcript_json(invalid, {"version": 3, "reason": "source_changed"}, MAX_TRANSCRIPT_META_BYTES)
+        raise Blocked("Recording changed during transcription; preserved checkpoints were invalidated")
+    require_active(cfg, db)
     rows.sort(key=lambda item: (item["start"], item["end"]))
-    atomic_json(out, rows)
-    atomic_json(meta, stamp)
-    write_srt(folder / "transcript.srt", rows)
+    _transcript_rows(rows, 0, duration)
+    _write_transcript_output(folder, stamp, rows)
     return rows
 
 

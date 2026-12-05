@@ -12,19 +12,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from vod import __version__
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", action="store_true", help="Include the rendered Chrome/Chromium checks")
+    parser.add_argument("--offline", action="store_true", help="Reject external Python networking; run only local and simulated checks")
     args = parser.parse_args()
-    checks = [([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"], "python")]
+    python_check = ([sys.executable, "tools/offline_check.py"] if args.offline else
+                    [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"])
+    checks = [(python_check, "python")]
     if shutil.which("node"):
         checks.append((["node", "tests/test_panel.mjs", "--logic-only"], "panel_logic"))
         if args.browser:
             checks.append((["node", "tests/test_panel.mjs"], "panel_browser"))
-    report = {"version": "0.3.0", "checked_at_utc": datetime.now(timezone.utc).isoformat(),
+    report = {"version": __version__, "checked_at_utc": datetime.now(timezone.utc).isoformat(),
               "platform": platform.platform(), "python": sys.version.split()[0], "checks": [],
+              "offline_mode": args.offline, "network_policy": "loopback_only" if args.offline else "not_enforced",
               "not_verified": ["Real OBS", "Real Kick webhook credentials and delivery", "Full-length public Kick VOD download",
                                "Real YouTube OAuth and upload", "Real Whisper transcription quality",
                                "Long-duration production load"]}
@@ -33,6 +39,8 @@ def main():
     if not args.browser:
         report["not_verified"].append("Rendered browser layout in this run")
     environment = dict(os.environ, PYTHONUTF8="1")
+    if args.offline:
+        environment.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", VOD_QA_OFFLINE="1")
     for command, name in checks:
         start = time.monotonic()
         try:
@@ -43,6 +51,28 @@ def main():
         except (OSError, subprocess.TimeoutExpired) as exc:
             check = {"name": name, "command": command, "exit_code": 1,
                      "stdout": "", "stderr": type(exc).__name__ + ": verification did not complete"}
+        if args.offline and name in ("python", "panel_browser"):
+            try:
+                summary = json.loads(check["stdout"])
+                guard = summary["network_guard"]
+                if not isinstance(guard, dict):
+                    raise ValueError("Offline guard report must be an object")
+                check["network_guard"] = guard
+                valid = guard.get("policy") == "loopback_only" and summary.get("ok") is True
+                if name == "python":
+                    self_check = guard.get("self_check")
+                    valid = (valid and guard.get("active") is True and guard.get("blocked_attempts") == 0
+                             and type(guard.get("blocked_attempts")) is int
+                             and isinstance(self_check, dict) and self_check.get("passed") is True)
+                    check["test_summary"] = {key: summary.get(key) for key in
+                                             ("tests_run", "failures", "errors", "skipped")}
+                else:
+                    valid = valid and type(guard.get("blocked_requests")) is int and guard["blocked_requests"] == 0
+                if not valid:
+                    raise ValueError("Offline guard did not confirm a clean run")
+            except (KeyError, TypeError, ValueError):
+                check["exit_code"] = 1
+                check["stderr"] += "\nOffline guard report missing, invalid, or contained blocked external activity."
         check["duration_seconds"] = round(time.monotonic() - start, 3)
         report["checks"].append(check)
         print(name + ": " + ("PASS" if check["exit_code"] == 0 else "FAIL"))

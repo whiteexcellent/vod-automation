@@ -12,7 +12,9 @@ import time
 from contextlib import ExitStack
 
 from . import kick_vod
+from .errors import Paused
 from .locking import WorkerLock
+from .runtime import require_active
 
 
 SCAN_LIMIT = 10  # Queue writes per pass, independent of archive discovery depth.
@@ -295,12 +297,15 @@ def _failure(cfg, db, channel, active, state, previous, now, code, listing=None)
     return _result(cfg, channel, active, state, health, listing)
 
 
-def _drain(db, state):
+def _drain(cfg, db, state):
     queued = existing = 0
     for row in state["pending"][:SCAN_LIMIT]:
+        require_active(cfg, db)
         try:
             _, created = db.enqueue(row["url"], "kick_vod", row["title"],
                                     fingerprint="kick-vod:" + row["id"], with_status=True)
+        except Paused:
+            raise
         except Exception:
             return queued, existing, True
         queued += int(created)
@@ -319,12 +324,18 @@ def _scan(cfg, db, channel, now):
         return _failure(cfg, db, channel, None, None, None, now, "state_failed")
     durable_state = dict(state, seen=list(state["seen"]), pending=list(state["pending"])) if state else None
     try:
+        require_active(cfg, db)
         value = kick_vod.archive(cfg, limit=limit)
+        require_active(cfg, db)
+    except Paused:
+        raise
     except Exception:
+        require_active(cfg, db)
         # Previously discovered work can continue even if the catalog is offline.
         # Its candidate checkpoint was committed before the earlier enqueue pass.
         if state and state["pending"]:
-            queued, existing, failed = _drain(db, state)
+            queued, existing, failed = _drain(cfg, db, state)
+            require_active(cfg, db)
             health = _health("enqueue_failed" if failed else "lookup_failed", now, previous,
                              queued, existing, blocked=1)
             try:
@@ -368,7 +379,8 @@ def _scan(cfg, db, channel, now):
         return _failure(cfg, db, channel, active, durable_state, previous, now, "state_failed", old_listing)
 
     durable_state = dict(state, seen=list(state["seen"]), pending=list(state["pending"]))
-    queued, existing, failed = _drain(db, state)
+    queued, existing, failed = _drain(cfg, db, state)
+    require_active(cfg, db)
     code = ("enqueue_failed" if failed else "pending_limit" if overflow else "pending" if state["pending"] else
             "queued" if queued else "deduplicated" if existing else "idle")
     health = _health(code, now, previous, queued, existing,
@@ -395,6 +407,7 @@ def watch_once(cfg, db, now=None):
         raise ValueError("now must be a finite Unix timestamp")
     if cfg.get("kick_vod_watch_enabled", False) is not True:
         return status(cfg, db)
+    require_active(cfg, db)
     try:
         channel = _channel(cfg)
     except ValueError:
