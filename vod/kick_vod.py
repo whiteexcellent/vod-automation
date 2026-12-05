@@ -1,0 +1,480 @@
+"""Public Kick VOD intake through maintained yt-dlp extractors.
+
+Only normal anonymous HTTPS is used: no browser cookies, impersonation,
+challenge bypass, private login, custom API endpoints or media recoding.
+The caller owns authorization to reuse/publish the recording.
+"""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import http.cookiejar
+import ipaddress
+import itertools
+import json
+import math
+import re
+import socket
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urldefrag, urlsplit
+
+from .errors import Blocked, Retry
+from .media import atomic_json, check_space, clean_text, probe, sha256
+
+UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
+VOD_PATH = re.compile(rf"^/([a-z0-9][a-z0-9_-]{{0,99}})/videos/({UUID})/?$")
+EXTENSIONS = frozenset(("mp4", "mkv", "webm", "ts", "mov", "flv"))
+PROTOCOLS = frozenset(("https", "m3u8_native", "m3u8", "http_dash_segments"))
+
+
+def canonical_url(value):
+    if not isinstance(value, str) or len(value) > 500:
+        raise ValueError("Tek bir HTTPS Kick VOD bağlantısı gerekli")
+    value = value.strip()
+    if any(c.isspace() or ord(c) < 32 for c in value) or "\\" in value or "%" in value:
+        raise ValueError("Kick VOD bağlantısında geçersiz karakter")
+    try:
+        parsed = urlsplit(value)
+        match = VOD_PATH.fullmatch(parsed.path.lower())
+        if (parsed.scheme != "https" or parsed.hostname not in ("kick.com", "www.kick.com")
+                or parsed.username or parsed.password or parsed.port is not None
+                or parsed.query or parsed.fragment or not match):
+            raise ValueError
+    except ValueError:
+        raise ValueError("https://kick.com/KANAL/videos/VIDEO-KIMLIGI biçiminde tamamlanmış VOD bağlantısı gerekli") from None
+    return "https://kick.com/" + match[1] + "/videos/" + match[2]
+
+
+def _channel(cfg):
+    channel = str(cfg.get("channel_slug", "")).lower().strip()
+    if not SLUG.fullmatch(channel):
+        raise Blocked("Önce hedef Kick kanalını channel_slug ayarında tanımlayın")
+    return channel
+
+
+def _check_url(cfg, url):
+    url = canonical_url(url)
+    if urlsplit(url).path.split("/")[1] != _channel(cfg):
+        raise Blocked("VOD bağlantısı yapılandırılmış Kick kanalına ait değil")
+    return url
+
+
+def _number(value, default=None, minimum=0, maximum=10**15):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    if not math.isfinite(value) or not minimum <= value <= maximum:
+        return default
+    return value
+
+
+def _deadline(cfg, metadata=False):
+    seconds = cfg.get("kick_vod_info_timeout_seconds", 90) if metadata else cfg.get("kick_vod_timeout_seconds", 43200)
+    if _number(seconds, minimum=5, maximum=86400) is None:
+        raise Blocked("Kick VOD zaman aşımı ayarı geçersiz")
+    return time.monotonic() + seconds
+
+
+def _check_deadline(deadline):
+    if time.monotonic() >= deadline:
+        raise Retry("Kick VOD işlemi zaman sınırına ulaştı; kısmi indirme korunuyor", retry_after=60)
+
+
+def _remote_url(value, *, resolve=False):
+    """Reject unsafe remote protocols/credentials and nonpublic address literals."""
+    if not isinstance(value, str) or len(value) > 16384:
+        raise Blocked("Kick geçersiz medya adresi döndürdü")
+    try:
+        u = urlsplit(value)
+        host = u.hostname
+        if (u.scheme != "https" or not host or u.username or u.password or u.port not in (None, 443)
+                or host == "localhost" or host.endswith((".localhost", ".local", ".internal"))):
+            raise ValueError
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            address = None
+        if address is not None and not address.is_global:
+            raise ValueError
+        if resolve:
+            addresses = {row[4][0] for row in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
+            if not addresses or any(not ipaddress.ip_address(ip).is_global for ip in addresses):
+                raise ValueError
+        return value
+    except socket.gaierror:
+        raise Retry("Kick bağlantısında DNS hatası", retry_after=60) from None
+    except ValueError:
+        raise Blocked("Kick medya adresi herkese açık HTTPS olmalı") from None
+
+
+class _QuietLogger:
+    # Raw extractor errors can contain signed URLs. They must not enter logs/UI.
+    def debug(self, message): pass
+    def info(self, message): pass
+    def warning(self, message): pass
+    def error(self, message): pass
+
+
+class _NoCookies(http.cookiejar.DefaultCookiePolicy):
+    def set_ok(self, cookie, request): return False
+    def return_ok(self, cookie, request): return False
+    def domain_return_ok(self, domain, request): return False
+    def path_return_ok(self, path, request): return False
+
+
+def _client(options, deadline, *, listing=False):
+    """Construct a plain-HTTP-only client even if curl_cffi exists globally."""
+    try:
+        from yt_dlp import YoutubeDL
+        from yt_dlp.extractor.kick import KickVODIE, KickVideosIE
+        from yt_dlp.networking._urllib import UrllibRH
+    except ImportError:
+        raise Blocked("Kick VOD için güncel yt-dlp gerekli; SETUP.bat veya requirements.txt ile kurun") from None
+
+    class PlainYoutubeDL(YoutubeDL):
+        @functools.cached_property
+        def _request_director(self):
+            return self.build_request_director([UrllibRH])
+
+        def urlopen(self, request):
+            _check_deadline(deadline)
+            value = request if isinstance(request, str) else request.url
+            host = urlsplit(value).hostname
+            checked = getattr(self, "_checked_public_hosts", set())
+            _remote_url(value, resolve=host not in checked)
+            checked.add(host)
+            self._checked_public_hosts = checked
+            extensions = getattr(request, "extensions", {}) or {}
+            if extensions.get("impersonate"):
+                raise Blocked("Kick isteği tarayıcı taklidi gerektiriyor; otomatik aşma uygulanmadı")
+            headers = getattr(request, "headers", {}) or {}
+            if any(str(key).lower() in ("authorization", "cookie") for key in headers):
+                raise Blocked("Kick VOD yalnızca oturumsuz herkese açık erişimi destekliyor")
+            response = super().urlopen(request)
+            try:
+                _check_deadline(deadline)
+            except Retry:
+                response.close()
+                raise
+            return response
+
+    client = PlainYoutubeDL(options, auto_init=False)
+    client.cookiejar.clear()
+    client.cookiejar.set_policy(_NoCookies())
+    client.add_info_extractor(KickVideosIE() if listing else KickVODIE())
+    # If a future yt-dlp version changes transport construction, fail closed.
+    handlers = list(client._request_director.handlers.values())
+    if len(handlers) != 1 or type(handlers[0]) is not UrllibRH or client._get_available_impersonate_targets():
+        client.close()
+        raise Blocked("Düz HTTPS taşıması doğrulanamadı; yt-dlp uyumluluğunu kontrol edin")
+    return client
+
+
+def _pick_format(info_dict):
+    formats = info_dict.get("formats")
+    if not isinstance(formats, list) or not 1 <= len(formats) <= 1000:
+        raise Blocked("Kick VOD oynatılabilir video formatı döndürmedi")
+    eligible = []
+    for item in formats:
+        if not isinstance(item, dict) or item.get("has_drm"):
+            continue
+        if item.get("vcodec") == "none" or item.get("acodec") == "none":
+            continue
+        if item.get("ext") not in EXTENSIONS:
+            continue
+        protocol = item.get("protocol") or ("m3u8_native" if ".m3u8" in str(item.get("url", "")) else "https")
+        if protocol not in PROTOCOLS:
+            continue
+        _remote_url(item.get("url"))
+        eligible.append(item)
+    if not eligible:
+        raise Blocked("Korumalı olmayan, ses ve görüntü içeren uygun Kick VOD formatı yok")
+    # Preserve the highest available source resolution, then frame rate/bitrate.
+    return max(eligible, key=lambda f: (
+        _number(f.get("height"), 0), _number(f.get("width"), 0),
+        _number(f.get("fps"), 0), _number(f.get("tbr"), 0),
+    ))
+
+
+def _format_selector(context):
+    yield _pick_format(context)
+
+
+def _options(cfg, *, folder=None, hook=None, listing=False):
+    timeout = cfg.get("kick_vod_socket_timeout", 20)
+    retries = cfg.get("kick_vod_retries", 2)
+    if _number(timeout, minimum=1, maximum=60) is None or type(retries) is not int or not 0 <= retries <= 3:
+        raise Blocked("Kick VOD bağlantı sınırları geçersiz")
+    opts = {
+        "quiet": True, "no_warnings": True, "noprogress": True, "logger": _QuietLogger(),
+        "socket_timeout": timeout, "retries": retries, "extractor_retries": retries,
+        "fragment_retries": retries, "file_access_retries": 1,
+        "continuedl": True, "overwrites": False, "nopart": False,
+        "skip_unavailable_fragments": False, "concurrent_fragment_downloads": 1,
+        "buffersize": 1024 * 1024, "noresizebuffer": True,
+        "cachedir": False, "noplaylist": not listing,
+        "extract_flat": True if listing else False,
+        "cookiefile": None, "cookiesfrombrowser": None, "usenetrc": False,
+        "geo_bypass": False, "impersonate": None, "enable_file_urls": False,
+        "nocheckcertificate": False, "ignoreerrors": False,
+        "js_runtimes": {}, "remote_components": [],
+        "http_headers": {"User-Agent": "VOD-Automation-Studio/0.2 (public VOD archive)"},
+        "writeinfojson": False, "writethumbnail": False, "writesubtitles": False,
+        "writeautomaticsub": False, "writedescription": False,
+        "format": _format_selector, "fixup": "never", "postprocessors": [],
+        "external_downloader": {"default": "native", "m3u8": "native", "dash": "native"},
+    }
+    if folder is not None:
+        opts["outtmpl"] = str(Path(folder) / "kick-source.%(ext)s")
+        opts["paths"] = {"home": str(folder), "temp": str(folder)}
+        opts["max_filesize"] = int(cfg.get("max_download_bytes", 256_000_000_000))
+        opts["progress_hooks"] = [hook] if hook else []
+    return opts
+
+
+def _base_metadata(cfg, raw, url, *, entry=False):
+    if not isinstance(raw, dict) or raw.get("_type", "video") not in (
+            ("url", "url_transparent", "video") if entry else ("video",)):
+        raise Blocked("Kick tek bir VOD yerine farklı bir içerik döndürdü")
+    expected_id = url.rsplit("/", 1)[-1]
+    if raw.get("id") != expected_id:
+        raise Blocked("Kick VOD kimliği bağlantıyla eşleşmiyor")
+    if raw.get("availability") != "public":
+        raise Blocked("Bu Kick VOD herkese açık değil veya erişim durumu doğrulanamadı")
+    if raw.get("is_live") or raw.get("live_status") in ("is_live", "is_upcoming", "post_live"):
+        raise Blocked("Yayın hâlâ canlı veya arşivi tamamlanmamış")
+    uploader_id = raw.get("uploader_id")
+    if not isinstance(uploader_id, str) or not SLUG.fullmatch(uploader_id.lower()):
+        raise Blocked("VOD yayıncısı metadata üzerinden doğrulanamadı")
+    if uploader_id.lower() != _channel(cfg):
+        raise Blocked("VOD farklı bir Kick yayıncısına ait")
+    duration = _number(raw.get("duration"), minimum=0.01, maximum=7 * 86400)
+    timestamp = _number(raw.get("timestamp"), minimum=0, maximum=4102444800)
+    date = raw.get("upload_date")
+    if not isinstance(date, str) or not re.fullmatch(r"\d{8}", date):
+        date = datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y%m%d") if timestamp is not None else None
+    return {
+        "id": expected_id, "url": url, "title": clean_text(raw.get("title") or "FiveM RP", 100) or "FiveM RP",
+        "channel_slug": uploader_id.lower(), "channel_verified": True, "availability": "public",
+        "duration": duration, "upload_date": date, "timestamp": timestamp,
+    }
+
+
+def _metadata(cfg, raw, url):
+    result = _base_metadata(cfg, raw, url)
+    chosen = _pick_format(raw)
+    size = _number(chosen.get("filesize")) or _number(chosen.get("filesize_approx"))
+    bitrate = _number(chosen.get("tbr"))
+    if size is None and bitrate and result["duration"]:
+        size = result["duration"] * bitrate * 1000 / 8
+    result.update({
+        "format_id": clean_text(chosen.get("format_id") or "", 80),
+        "width": _number(chosen.get("width")), "height": _number(chosen.get("height")),
+        "fps": _number(chosen.get("fps")), "vcodec": clean_text(chosen.get("vcodec") or "unknown", 80),
+        "acodec": clean_text(chosen.get("acodec") or "unknown", 80),
+        "bitrate_kbps": bitrate, "estimated_size": int(size) if size else None,
+        "ext": chosen["ext"], "quality_policy": "highest_source_resolution_fps_no_recode",
+    })
+    return result
+
+
+def _error(exc):
+    if isinstance(exc, (Blocked, Retry)):
+        return exc
+    message = str(exc).lower()
+    if re.search(r"\b(?:401|403)\b", message) or any(x in message for x in (
+            "cloudflare", "captcha", "challenge", "login required", "sign in", "subscriber", "private video")):
+        return Blocked("Kick anonim VOD erişimini reddetti veya oturum gerektiriyor; erişim engeli aşılmadı")
+    if re.search(r"\b(?:404|410)\b", message) or any(x in message for x in ("not available", "not found", "unavailable", "removed")):
+        return Blocked("Kick VOD artık bulunamıyor veya herkese açık değil")
+    if "429" in message or "rate limit" in message:
+        return Retry("Kick istek sınırına ulaşıldı", retry_after=600)
+    if isinstance(exc, (TimeoutError, ConnectionError, socket.gaierror)) or any(x in message for x in (
+            "timed out", "timeout", "connection reset", "connection aborted", "temporary failure", "502", "503", "504")):
+        return Retry("Kick VOD bağlantısında geçici hata", retry_after=60)
+    return Blocked("Kick VOD okunamadı; bağlantıyı ve yt-dlp sürümünü kontrol edin")
+
+
+def info(cfg, url):
+    url = _check_url(cfg, url)
+    deadline = _deadline(cfg, metadata=True)
+    try:
+        with _client(_options(cfg), deadline) as client:
+            raw = client.extract_info(url, download=False, process=False)
+            _check_deadline(deadline)
+            return _metadata(cfg, raw, url)
+    except Exception as exc:
+        raise _error(exc) from None
+
+
+def recent(cfg, limit=10):
+    """Newest completed public archives; flat listing, no format/media requests."""
+    channel = _channel(cfg)
+    if type(limit) is not int or not 1 <= limit <= 50:
+        raise ValueError("Kick VOD tarama sınırı 1–50 olmalı")
+    deadline = _deadline(cfg, metadata=True)
+    try:
+        with _client(_options(cfg, listing=True), deadline, listing=True) as client:
+            result = client.extract_info(f"https://kick.com/{channel}/videos", download=False, process=False)
+            if not isinstance(result, dict) or result.get("_type") != "playlist" or result.get("id") != channel:
+                raise Blocked("Kick kanal arşivi doğrulanamadı")
+            entries = result.get("entries")
+            if entries is None or isinstance(entries, (str, bytes, dict)):
+                raise Blocked("Kick arşiv yanıtı geçersiz")
+            output = []
+            # Filter at most 50 public-list entries, so private/live entries do not
+            # consume the requested completed-VOD count. No pagination loop.
+            for raw in itertools.islice(entries, 50):
+                _check_deadline(deadline)
+                if not isinstance(raw, dict):
+                    raise Blocked("Kick arşiv girdisi geçersiz")
+                if raw.get("availability") in ("private", "subscriber_only") or raw.get("is_live") or raw.get("live_status") in ("is_live", "is_upcoming", "post_live"):
+                    continue
+                entry_url, fragment = urldefrag(raw.get("url", ""))
+                if fragment and not fragment.startswith("__youtubedl_smuggle="):
+                    raise Blocked("Kick arşiv bağlantısı doğrulanamadı")
+                url = _check_url(cfg, entry_url)
+                output.append(_base_metadata(cfg, raw, url, entry=True))
+                if len(output) >= limit:
+                    break
+            if len({item["id"] for item in output}) != len(output):
+                raise Blocked("Kick arşiv yanıtı tekrar eden kimlikler içeriyor")
+            return sorted(output, key=lambda item: item.get("timestamp") or 0, reverse=True)
+    except Exception as exc:
+        raise _error(exc) from None
+
+
+def _read_state(path):
+    try:
+        if path.stat().st_size > 65536:
+            raise ValueError
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError
+        return value
+    except (OSError, ValueError):
+        raise Blocked("Kick indirme kayıt dosyası bozuk; yeni iş oluşturun") from None
+
+
+def _format_identity(meta):
+    return {key: meta.get(key) for key in ("format_id", "width", "height", "fps", "vcodec", "acodec", "ext")}
+
+
+def _cached_metadata(cfg, meta, url):
+    if (not isinstance(meta, dict) or meta.get("url") != url
+            or meta.get("id") != url.rsplit("/", 1)[-1]
+            or meta.get("channel_slug") != _channel(cfg) or meta.get("channel_verified") is not True
+            or meta.get("availability") != "public" or meta.get("ext") not in EXTENSIONS
+            or meta.get("quality_policy") != "highest_source_resolution_fps_no_recode"):
+        raise Blocked("Kaydedilmiş Kick metadata kaynağı doğrulanamadı")
+    for key, limit in (("title", 100), ("format_id", 80), ("vcodec", 80), ("acodec", 80)):
+        value = meta.get(key)
+        if not isinstance(value, str) or len(value) > limit or clean_text(value, limit) != value:
+            raise Blocked("Kaydedilmiş Kick metadata metni geçersiz")
+    for key in ("duration", "timestamp", "width", "height", "fps", "bitrate_kbps", "estimated_size"):
+        if meta.get(key) is not None and _number(meta[key]) is None:
+            raise Blocked("Kaydedilmiş Kick metadata sayısı geçersiz")
+    if meta.get("upload_date") is not None and (
+            not isinstance(meta["upload_date"], str) or not re.fullmatch(r"\d{8}", meta["upload_date"])):
+        raise Blocked("Kaydedilmiş Kick VOD tarihi geçersiz")
+    allowed = ("id", "url", "title", "channel_slug", "channel_verified", "availability",
+               "duration", "upload_date", "timestamp", "format_id", "width", "height", "fps",
+               "vcodec", "acodec", "bitrate_kbps", "estimated_size", "ext", "quality_policy")
+    return {key: meta.get(key) for key in allowed}
+
+
+def download(cfg, job, folder, progress=None):
+    """Return (local source Path, safe metadata), preserving original media."""
+    url = _check_url(cfg, job["source"])
+    folder = Path(folder).resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    marker = folder / "kick-source-state.json"
+    cap = cfg.get("max_download_bytes", 256_000_000_000)
+    if type(cap) is not int or cap <= 0:
+        raise Blocked("Kick indirme boyut sınırı geçersiz")
+    if any(p.is_symlink() or not p.resolve().is_relative_to(folder) for p in folder.glob("kick-source*")):
+        raise Blocked("Kick çıktı klasöründe beklenmeyen dosya bağlantısı var")
+    state = _read_state(marker) if marker.exists() else None
+    if state and (state.get("version") != 1 or type(state.get("complete")) is not bool
+                  or state.get("id") != url.rsplit("/", 1)[-1] or state.get("url") != url):
+        raise Blocked("Kick VOD kaynağı değişmiş; yeni iş oluşturun")
+    if state and state.get("complete"):
+        name, metadata = state.get("file"), state.get("metadata")
+        if not isinstance(name, str) or name not in {f"kick-source.{ext}" for ext in EXTENSIONS} or not isinstance(metadata, dict):
+            raise Blocked("Kaydedilmiş Kick VOD bilgisi geçersiz")
+        metadata = _cached_metadata(cfg, metadata, url)
+        if state.get("format") != _format_identity(metadata):
+            raise Blocked("Kaydedilmiş Kick VOD formatı doğrulanamadı")
+        cached = folder / name
+        if (not cached.is_file() or cached.is_symlink() or cached.stat().st_size != state.get("size")
+                or cached.stat().st_mtime_ns != state.get("mtime_ns") or cached.stat().st_size > cap):
+            raise Blocked("Kaydedilmiş Kick VOD eksik veya değiştirilmiş")
+        probe(cached)
+        return cached, metadata
+    if not state and any(folder.glob("kick-source.*")):
+        raise Blocked("Sahibi doğrulanamayan kısmi Kick dosyası var; yeni iş oluşturun")
+    deadline = _deadline(cfg)
+    reserve = cfg.get("minimum_free_gb", 5)
+    check_space(folder, 1024 * 1024, reserve)
+    last_notice = 0.0
+
+    def hook(update):
+        nonlocal last_notice
+        _check_deadline(deadline)
+        amount = _number(update.get("downloaded_bytes"), 0)
+        total = _number(update.get("total_bytes"))
+        if amount > cap or (total is not None and total > cap):
+            raise Blocked("Kick VOD yapılandırılmış indirme boyut sınırını aştı")
+        check_space(folder, 1024 * 1024, reserve)
+        if progress and (time.monotonic() - last_notice >= 2 or update.get("status") == "finished"):
+            last_notice = time.monotonic()
+            progress({"stage": "downloading", "downloaded_bytes": int(amount), "total_bytes": int(total) if total else None})
+
+    try:
+        with _client(_options(cfg, folder=folder, hook=hook), deadline) as client:
+            raw = client.extract_info(url, download=False, process=False)
+            metadata = _metadata(cfg, raw, url)
+            selected = _format_identity(metadata)
+            if state and state.get("format") != selected:
+                raise Blocked("Kısmi Kick VOD formatı değişmiş; yeni iş oluşturun")
+            final = folder / f"kick-source.{metadata['ext']}"
+            if final.is_symlink():
+                raise Blocked("Kick çıktı yolu bağlantı dosyası olamaz")
+            estimated = metadata.get("estimated_size")
+            if estimated and estimated > cap:
+                raise Blocked("Kick VOD tahmini boyutu indirme sınırını aşıyor")
+            partial_bytes = sum(p.stat().st_size for p in folder.glob("kick-source.*") if p.is_file() and not p.is_symlink())
+            # Reserve the source plus prepared copy and small working margin.
+            # Unknown size still has per-chunk disk/cap guards.
+            check_space(folder, max(1024 * 1024, int((estimated or 0) * 2.3) - partial_bytes), reserve)
+            atomic_json(marker, {"version": 1, "url": url, "id": metadata["id"], "format": selected, "complete": False})
+            # Normal yt-dlp resume uses its .part/.ytdl state. The extractor is not
+            # re-run here and no lower-quality fallback or recode is configured.
+            client.process_ie_result(raw, download=True)
+            _check_deadline(deadline)
+            if not final.is_file() or final.is_symlink() or not 0 < final.stat().st_size <= cap:
+                raise Blocked("Kick indirmesi geçerli tam dosya üretmedi")
+            actual = probe(final)
+            expected = metadata.get("duration")
+            if expected and abs(actual["duration"] - expected) > max(3, expected * 0.02):
+                raise Blocked("İndirilen Kick VOD süresi kaynakla uyuşmuyor")
+            if metadata.get("width") and actual["width"] != metadata["width"]:
+                raise Blocked("İndirilen Kick VOD çözünürlüğü seçilen kaynakla uyuşmuyor")
+            if metadata.get("height") and actual["height"] != metadata["height"]:
+                raise Blocked("İndirilen Kick VOD çözünürlüğü seçilen kaynakla uyuşmuyor")
+            if metadata.get("fps"):
+                fps = _number(actual.get("nominal_fps"))
+                if fps is None or abs(fps - metadata["fps"]) > max(0.05, metadata["fps"] * 0.002):
+                    raise Blocked("İndirilen Kick VOD kare hızı seçilen kaynakla uyuşmuyor")
+            stat = final.stat()
+            atomic_json(marker, {
+                "version": 1, "url": url, "id": metadata["id"], "format": selected,
+                "complete": True, "file": final.name, "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns, "sha256": sha256(final), "metadata": metadata,
+            })
+            return final, metadata
+    except Exception as exc:
+        raise _error(exc) from None

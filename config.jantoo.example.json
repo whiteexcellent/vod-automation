@@ -1,0 +1,20 @@
+{
+  "channel_slug": "jantoo",
+  "youtube_channel_handle": "@imjanto",
+  "youtube_channel_id": "",
+  "youtube_made_for_kids": null,
+  "kick_vod_watch_enabled": true,
+  "kick_vod_watch_seconds": 300,
+  "video_reencode_policy": "preserve",
+  "video_crf": 18,
+  "dry_run": true,
+  "privacy": "private",
+  "minimum_free_gb": 5,
+  "data_dir": "data",
+  "obs_enabled": false,
+  "ai_enabled": false,
+  "shorts_enabled": false,
+  "upload_shorts": false,
+  "shorts_require_review": true,
+  "shorts_privacy": "private"
+}

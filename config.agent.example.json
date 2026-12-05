@@ -1,0 +1,12 @@
+{
+  "data_dir": "data-agent",
+  "server_url": "http://127.0.0.1:8787",
+  "agent_token": "",
+  "channel_slug": "",
+  "recordings_dir": "",
+  "obs_enabled": true,
+  "obs_host": "127.0.0.1",
+  "obs_port": 4455,
+  "obs_password": "",
+  "recording_allow_unmatched": false
+}

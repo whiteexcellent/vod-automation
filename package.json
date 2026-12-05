@@ -1,0 +1,13 @@
+{
+  "name": "vod-automation-studio",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Browser regression checks for the local VOD management panel",
+  "scripts": {
+    "test:panel": "node tests/test_panel.mjs",
+    "test:panel:logic": "node tests/test_panel.mjs --logic-only"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.2"
+  }
+}

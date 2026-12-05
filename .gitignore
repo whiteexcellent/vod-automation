@@ -1,0 +1,14 @@
+data/
+data-agent/
+.venv/
+__pycache__/
+*.pyc
+config.json
+config.agent.json
+config.server.json
+client_secret*.json
+token*.json
+.env
+node_modules/
+test-results/
+playwright-report/
