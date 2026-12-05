@@ -1,10 +1,13 @@
 {
   "channel_slug": "jantoo",
+  "kick_channel_url": "https://kick.com/jantoo",
   "youtube_channel_handle": "@imjanto",
   "youtube_channel_id": "",
   "youtube_made_for_kids": null,
   "kick_vod_watch_enabled": true,
   "kick_vod_watch_seconds": 300,
+  "kick_vod_import_existing": true,
+  "kick_vod_scan_limit": 200,
   "video_reencode_policy": "preserve",
   "video_crf": 18,
   "dry_run": true,

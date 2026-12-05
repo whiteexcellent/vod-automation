@@ -8,6 +8,7 @@ The caller owns authorization to reuse/publish the recording.
 from __future__ import annotations
 
 import functools
+import errno
 import hashlib
 import http.cookiejar
 import ipaddress
@@ -22,13 +23,15 @@ from pathlib import Path
 from urllib.parse import urldefrag, urlsplit
 
 from .errors import Blocked, Retry
-from .media import atomic_json, check_space, clean_text, probe, sha256
+from .media import atomic_json, check_space, clean_text, probe, sha256, storage_wait
 
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
 VOD_PATH = re.compile(rf"^/([a-z0-9][a-z0-9_-]{{0,99}})/videos/({UUID})/?$")
 EXTENSIONS = frozenset(("mp4", "mkv", "webm", "ts", "mov", "flv"))
 PROTOCOLS = frozenset(("https", "m3u8_native", "m3u8", "http_dash_segments"))
+MAX_ARCHIVE_ITEMS = 500
+MAX_ARCHIVE_ROWS = 2000
 
 
 def canonical_url(value):
@@ -281,6 +284,24 @@ def _metadata(cfg, raw, url):
     return result
 
 
+def _disk_full(exc):
+    """Recognize numeric disk-full errors, including retained yt-dlp causes."""
+    pending, seen = [exc], set()
+    while pending and len(seen) < 32:
+        current = pending.pop()
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, OSError) and (
+                current.errno == errno.ENOSPC or getattr(current, "winerror", None) in (39, 112)):
+            return True
+        pending.extend(getattr(current, name, None) for name in ("__cause__", "__context__", "cause"))
+        original = getattr(current, "exc_info", None)
+        if isinstance(original, tuple) and len(original) == 3:
+            pending.append(original[1])
+    return False
+
+
 def _error(exc):
     if isinstance(exc, (Blocked, Retry)):
         return exc
@@ -310,11 +331,17 @@ def info(cfg, url):
         raise _error(exc) from None
 
 
-def recent(cfg, limit=10):
-    """Newest completed public archives; flat listing, no format/media requests."""
+def archive(cfg, limit=200):
+    """Read a bounded provider listing; never claim a complete historical archive.
+
+    yt-dlp's KickVideos extractor exposes one provider VOD-list response, without
+    a pagination contract. Exhausting it means that returned listing was consumed,
+    not that deleted/expired/older history has been recovered. The raw-row budget
+    also bounds malformed or unexpectedly unending injected/extractor iterators.
+    """
     channel = _channel(cfg)
-    if type(limit) is not int or not 1 <= limit <= 50:
-        raise ValueError("Kick VOD tarama sınırı 1–50 olmalı")
+    if type(limit) is not int or not 1 <= limit <= MAX_ARCHIVE_ITEMS:
+        raise ValueError("Kick VOD tarama sınırı 1–500 olmalı")
     deadline = _deadline(cfg, metadata=True)
     try:
         with _client(_options(cfg, listing=True), deadline, listing=True) as client:
@@ -324,27 +351,44 @@ def recent(cfg, limit=10):
             entries = result.get("entries")
             if entries is None or isinstance(entries, (str, bytes, dict)):
                 raise Blocked("Kick arşiv yanıtı geçersiz")
-            output = []
-            # Filter at most 50 public-list entries, so private/live entries do not
-            # consume the requested completed-VOD count. No pagination loop.
-            for raw in itertools.islice(entries, 50):
+            output, seen = [], set()
+            scanned = excluded = 0
+            raw_truncated = False
+            for index, raw in enumerate(itertools.islice(entries, MAX_ARCHIVE_ROWS + 1)):
                 _check_deadline(deadline)
+                if index == MAX_ARCHIVE_ROWS:
+                    raw_truncated = True
+                    break
+                scanned += 1
                 if not isinstance(raw, dict):
                     raise Blocked("Kick arşiv girdisi geçersiz")
-                if raw.get("availability") in ("private", "subscriber_only") or raw.get("is_live") or raw.get("live_status") in ("is_live", "is_upcoming", "post_live"):
+                if raw.get("availability") in ("private", "subscriber_only", "premium_only", "needs_auth", "unlisted") or raw.get("is_live") or raw.get("live_status") in ("is_live", "is_upcoming", "post_live"):
+                    excluded += 1
                     continue
                 entry_url, fragment = urldefrag(raw.get("url", ""))
                 if fragment and not fragment.startswith("__youtubedl_smuggle="):
                     raise Blocked("Kick arşiv bağlantısı doğrulanamadı")
                 url = _check_url(cfg, entry_url)
-                output.append(_base_metadata(cfg, raw, url, entry=True))
-                if len(output) >= limit:
-                    break
-            if len({item["id"] for item in output}) != len(output):
-                raise Blocked("Kick arşiv yanıtı tekrar eden kimlikler içeriyor")
-            return sorted(output, key=lambda item: item.get("timestamp") or 0, reverse=True)
+                item = _base_metadata(cfg, raw, url, entry=True)
+                if item["id"] in seen:
+                    raise Blocked("Kick arşiv yanıtı tekrar eden kimlikler içeriyor")
+                seen.add(item["id"])
+                output.append(item)
+            output.sort(key=lambda item: (item.get("timestamp") or 0, item["id"]), reverse=True)
+            return {"channel": channel, "url": f"https://kick.com/{channel}", "items": output[:limit],
+                    "scanned_count": scanned, "excluded_count": excluded,
+                    "available_count": len(output), "truncated": raw_truncated or len(output) > limit,
+                    "limit": limit, "coverage": "provider_listing", "history_complete": False,
+                    "provider_exhausted": not raw_truncated}
     except Exception as exc:
         raise _error(exc) from None
+
+
+def recent(cfg, limit=10):
+    """Compatibility helper for a short, flat list of completed public VODs."""
+    if type(limit) is not int or not 1 <= limit <= 50:
+        raise ValueError("Kick VOD kısa liste sınırı 1–50 olmalı")
+    return archive(cfg, limit=limit)["items"]
 
 
 def _read_state(path):
@@ -412,6 +456,9 @@ def download(cfg, job, folder, progress=None):
         if (not cached.is_file() or cached.is_symlink() or cached.stat().st_size != state.get("size")
                 or cached.stat().st_mtime_ns != state.get("mtime_ns") or cached.stat().st_size > cap):
             raise Blocked("Kaydedilmiş Kick VOD eksik veya değiştirilmiş")
+        digest = state.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) or sha256(cached) != digest:
+            raise Blocked("Kaydedilmiş Kick VOD içeriği doğrulanamadı")
         probe(cached)
         return cached, metadata
     if not state and any(folder.glob("kick-source.*")):
@@ -477,4 +524,6 @@ def download(cfg, job, folder, progress=None):
             })
             return final, metadata
     except Exception as exc:
+        if not isinstance(exc, (Blocked, Retry)) and _disk_full(exc):
+            raise storage_wait(folder, reserve) from None
         raise _error(exc) from None

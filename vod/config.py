@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULTS = {
-    "channel_slug": "", "broadcaster_id": 0,
+    "channel_slug": "", "kick_channel_url": "", "broadcaster_id": 0,
     "dry_run": True, "privacy": "private", "data_dir": "data",
     "recordings_dir": "", "kick_client_id": "", "kick_client_secret": "",
     "youtube_client_secrets": "client_secret.json", "youtube_token": "token.json",
@@ -19,6 +19,8 @@ DEFAULTS = {
     "vod_allowed_hosts": [], "max_download_bytes": 256_000_000_000,
     "kick_vod_socket_timeout": 20, "kick_vod_retries": 2, "kick_vod_timeout_seconds": 43200,
     "kick_vod_watch_enabled": False, "kick_vod_watch_seconds": 300,
+    "kick_vod_import_existing": True, "kick_vod_scan_limit": 200,
+    "storage_poll_seconds": 60,
     "video_reencode_policy": "preserve", "video_crf": 18,
     "ai_enabled": False, "ai_allow_model_download": False,
     "ai_chunk_seconds": 900, "whisper_model": "small", "whisper_device": "cpu",
@@ -41,19 +43,29 @@ SECRET_KEYS = ("kick_client_secret", "admin_token", "agent_token", "obs_password
 
 
 def validate(cfg):
+    if not isinstance(cfg.get("channel_slug"), str):
+        raise ValueError("channel_slug must be text")
+    if cfg.get("kick_channel_url"):
+        from .channel import canonical_channel_url
+        url = canonical_channel_url(cfg["kick_channel_url"])
+        slug = url.rsplit("/", 1)[-1]
+        if cfg["channel_slug"] and cfg["channel_slug"].lower() != slug:
+            raise ValueError("kick_channel_url and channel_slug must identify the same channel")
+        cfg["kick_channel_url"], cfg["channel_slug"] = url, slug
     if cfg.get("video_reencode_policy") not in ("preserve", "compatible"):
         raise ValueError("video_reencode_policy must be preserve or compatible")
     if type(cfg.get("video_crf")) is not int or not 0 <= cfg["video_crf"] <= 23:
         raise ValueError("video_crf must be an integer between 0 and 23")
     if cfg["privacy"] not in ("private", "unlisted", "public") or cfg["shorts_privacy"] not in ("private", "unlisted", "public"):
         raise ValueError("privacy must be private, unlisted or public")
-    for name in ("dry_run", "ai_enabled", "shorts_enabled", "upload_shorts", "shorts_require_review", "obs_enabled", "ai_allow_model_download", "recording_allow_unmatched", "kick_vod_watch_enabled"):
+    for name in ("dry_run", "ai_enabled", "shorts_enabled", "upload_shorts", "shorts_require_review", "obs_enabled", "ai_allow_model_download", "recording_allow_unmatched", "kick_vod_watch_enabled", "kick_vod_import_existing"):
         if type(cfg[name]) is not bool:
             raise ValueError(f"{name} must be a JSON boolean")
     if cfg["youtube_made_for_kids"] is not None and type(cfg["youtube_made_for_kids"]) is not bool:
         raise ValueError("youtube_made_for_kids must be a boolean or null")
     for name, low, high in (("port", 1, 65535), ("obs_port", 1, 65535),
                             ("kick_vod_watch_seconds", 60, 86400),
+                            ("kick_vod_scan_limit", 1, 500), ("storage_poll_seconds", 10, 3600),
                             ("kick_vod_socket_timeout", 5, 60), ("kick_vod_retries", 0, 3),
                             ("kick_vod_timeout_seconds", 60, 86400),
                             ("max_attempts", 1, 20), ("max_shorts", 0, 10),

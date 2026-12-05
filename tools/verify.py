@@ -20,9 +20,10 @@ def main():
     args = parser.parse_args()
     checks = [([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"], "python")]
     if shutil.which("node"):
-        checks.append((["node", "tests/test_panel.mjs"] + ([] if args.browser else ["--logic-only"]),
-                       "panel_browser_and_logic" if args.browser else "panel_logic"))
-    report = {"version": "0.2.0", "checked_at_utc": datetime.now(timezone.utc).isoformat(),
+        checks.append((["node", "tests/test_panel.mjs", "--logic-only"], "panel_logic"))
+        if args.browser:
+            checks.append((["node", "tests/test_panel.mjs"], "panel_browser"))
+    report = {"version": "0.3.0", "checked_at_utc": datetime.now(timezone.utc).isoformat(),
               "platform": platform.platform(), "python": sys.version.split()[0], "checks": [],
               "not_verified": ["Real OBS", "Real Kick webhook credentials and delivery", "Full-length public Kick VOD download",
                                "Real YouTube OAuth and upload", "Real Whisper transcription quality",
@@ -49,7 +50,7 @@ def main():
     if not shutil.which("node"):
         report["not_verified"].append("Panel logic: Node.js unavailable")
         if args.browser:
-            report["checks"].append({"name": "panel_browser_and_logic", "exit_code": 1,
+            report["checks"].append({"name": "panel_browser", "exit_code": 1,
                                      "stdout": "", "stderr": "Node.js is required for --browser"})
     target = ROOT / "docs" / "QA_REPORT.json"
     target.parent.mkdir(exist_ok=True)

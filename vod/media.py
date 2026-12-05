@@ -20,7 +20,7 @@ import unicodedata
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .errors import Blocked, Retry
+from .errors import Blocked, Retry, WaitingForSpace
 
 INPUT_OPTIONS = ("-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,avi,flv,mpegts")
 MAX_VIDEO_BYTES = 256_000_000_000
@@ -43,6 +43,12 @@ def run(*args, cwd=None, timeout=86_400):
                 end = err.tell()
                 err.seek(max(0, end - 2000))
                 detail = err.read().decode("utf-8", errors="replace").strip()
+                if (Path(argv[0]).name.lower() in ("ffmpeg", "ffmpeg.exe")
+                        and "no space left on device" in detail.lower()):
+                    output = Path(argv[-1])
+                    if not output.is_absolute():
+                        output = Path(cwd or Path.cwd()) / output
+                    raise storage_wait(output.parent)
                 raise Blocked(f"Media command failed ({Path(argv[0]).name}): {detail}")
             return result.stdout.decode("utf-8", errors="replace")
     except FileNotFoundError:
@@ -121,20 +127,108 @@ def identity(path):
 
 def atomic_json(path, value):
     path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("w", encoding="utf-8") as handle:
-        json.dump(value, handle, ensure_ascii=False, indent=2, allow_nan=False)
-        handle.flush()
-        os.fsync(handle.fileno())
-    tmp.replace(path)
+    if path.is_symlink():
+        raise Blocked("Metadata output must not be a symbolic link")
+    # An old predictable .tmp filename may be a link. O_EXCL creates a fresh
+    # file in the intended directory instead of following that path.
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, indent=2, allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if path.is_symlink():
+            raise Blocked("Metadata output must not be a symbolic link")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def artifact_path(folder, name):
+    """A generated artifact must be one ordinary child of its job directory."""
+    folder = Path(folder).resolve()
+    if (not isinstance(name, str) or not name or name in (".", "..")
+            or any(c in name for c in ("/", "\\", ":")) or any(ord(c) < 32 for c in name)):
+        raise Blocked("Generated artifact name is invalid")
+    path = folder / name
+    if path.is_symlink() or path.resolve().parent != folder:
+        raise Blocked("Generated artifact must stay inside its job directory")
+    if path.exists() and not path.is_file():
+        raise Blocked("Generated artifact is not an ordinary file")
+    return path
+
+
+def _read_manifest(path, max_bytes=2 * 1024 * 1024):
+    path = artifact_path(Path(path).parent, Path(path).name)
+    try:
+        if path.stat().st_size > max_bytes:
+            raise ValueError
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError
+        return value
+    except (OSError, ValueError, TypeError):
+        raise Blocked("Saved media manifest is missing or invalid") from None
 
 
 def check_space(folder, required, reserve):
     required, reserve = int(required), float(reserve)
     if required < 0 or not math.isfinite(reserve) or reserve < 0:
         raise Blocked("Invalid storage requirement")
-    if shutil.disk_usage(folder).free < required + reserve * 1_000_000_000:
-        raise Blocked("Insufficient disk space; move the data directory to a larger drive")
+    reserve_bytes = math.ceil(reserve * 1_000_000_000)
+    free_bytes = shutil.disk_usage(folder).free
+    if free_bytes < required + reserve_bytes:
+        raise WaitingForSpace(required + reserve_bytes, free_bytes, reserve_bytes=reserve_bytes)
+
+
+def storage_wait(folder, reserve=0):
+    """Classify a proven disk-full write; the next stage rechecks its full estimate."""
+    folder = Path(folder).resolve()
+    while not folder.exists() and folder.parent != folder:
+        folder = folder.parent
+    free_bytes = shutil.disk_usage(folder).free
+    reserve_bytes = math.ceil(float(reserve) * 1_000_000_000)
+    # The failed write did not reveal its eventual output size. Require new
+    # headroom, then let normal preflight calculate the complete stage budget.
+    required_bytes = max(free_bytes, reserve_bytes) + 1024 * 1024
+    return WaitingForSpace(required_bytes, free_bytes, reserve_bytes=reserve_bytes)
+
+
+def _prepared_paths(folder, saved, names=None):
+    parts = saved.get("parts")
+    if not isinstance(parts, list) or not parts or len(parts) > 10000:
+        raise Blocked("Prepared manifest contains no valid output list")
+    if any(not isinstance(part, dict) for part in parts):
+        raise Blocked("Prepared manifest part is invalid")
+    if names is not None and (not isinstance(names, list) or names != [part.get("file") for part in parts]):
+        raise Blocked("Prepared output list changed; inspect the saved output")
+    paths, seen = [], set()
+    for part in parts:
+        path = artifact_path(folder, part.get("file"))
+        if path.name in seen or not path.is_file():
+            raise Blocked("Prepared media missing or modified")
+        before = path.stat()
+        if before.st_size != part.get("size") or before.st_size <= 0:
+            raise Blocked("Prepared media missing or modified")
+        seen.add(path.name)
+        checksum = part.get("sha256")
+        if not isinstance(checksum, str) or len(checksum) != 64 or sha256(path) != checksum:
+            raise Blocked("Prepared media checksum is missing or changed; inspect the saved output")
+        after = path.stat()
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise Blocked("Prepared media changed during verification")
+        paths.append(path)
+    return paths
+
+
+def verify_prepared_outputs(folder, names):
+    """Verify committed upload bytes without requiring the original recording."""
+    folder = Path(folder)
+    if folder.is_symlink() or (hasattr(folder, "is_junction") and folder.is_junction()):
+        raise Blocked("Media output directory must not be a link")
+    manifest = artifact_path(folder, "prepared.json")
+    return _prepared_paths(folder, _read_manifest(manifest), names)
 
 
 def validate_vod_url(url, allowed_hosts):
@@ -166,19 +260,22 @@ def source_file(job, cfg, folder):
         raise Blocked("Install requirements.txt for direct VOD downloads") from None
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    final, partial = folder / "source.media", folder / "source.partial"
-    marker = folder / "source.json"
-    url_hash = hashlib.sha256(job["source"].encode()).hexdigest()
-    if final.exists() and marker.exists():
-        saved = json.loads(marker.read_text(encoding="utf-8"))
-        if saved.get("url_hash") == url_hash and saved.get("size") == final.stat().st_size:
-            probe(final)
-            return final
-        raise Blocked("Downloaded source changed; create a new job")
-    url = validate_vod_url(job["source"], cfg.get("vod_allowed_hosts", []))
+    final, partial = artifact_path(folder, "source.media"), artifact_path(folder, "source.partial")
+    marker = artifact_path(folder, "source.json")
     cap = int(cfg.get("max_download_bytes", 512_000_000_000))
     if cap <= 0:
         raise Blocked("Invalid download size limit")
+    url_hash = hashlib.sha256(job["source"].encode()).hexdigest()
+    if final.exists() and marker.exists():
+        saved = _read_manifest(marker)
+        if (saved.get("url_hash") == url_hash and saved.get("size") == final.stat().st_size
+                and final.stat().st_size <= cap and saved.get("sha256") == sha256(final)):
+            probe(final)
+            return final
+        raise Blocked("Downloaded source changed; create a new job")
+    if final.exists() or marker.exists():
+        raise Blocked("Uncommitted downloaded source exists; inspect it before retrying")
+    url = validate_vod_url(job["source"], cfg.get("vod_allowed_hosts", []))
     # A failed direct-file download restarts; resumable upload is handled separately.
     with requests.get(url, stream=True, timeout=(20, 90), allow_redirects=False,
                       headers={"Accept-Encoding": "identity"}) as response:
@@ -213,7 +310,7 @@ def source_file(job, cfg, folder):
             raise Retry("Incomplete VOD download")
     probe(partial)
     partial.replace(final)
-    atomic_json(marker, {"url_hash": url_hash, "size": final.stat().st_size})
+    atomic_json(marker, {"url_hash": url_hash, "size": final.stat().st_size, "sha256": sha256(final)})
     return final
 
 
@@ -245,7 +342,10 @@ def prepare(src, folder, cfg):
     each output, so a long recording does not repeat or omit GOPs at every cut.
     A pathological keyframe interval is rejected if a part exceeds the cap.
     """
-    src, folder = local_file(src), Path(folder).resolve()
+    raw_folder = Path(folder)
+    if raw_folder.is_symlink() or (hasattr(raw_folder, "is_junction") and raw_folder.is_junction()):
+        raise Blocked("Media output directory must not be a link")
+    src, folder = local_file(src), raw_folder.resolve()
     folder.mkdir(parents=True, exist_ok=True)
     info = probe(src)
     source = identity(src)
@@ -267,23 +367,20 @@ def prepare(src, folder, cfg):
         raise Blocked("HDR kaynak otomatik SDR'ye çevrilmez; renk koruyan ayrı işlem gerekli")
     settings = {"version": 3, "part_seconds": max_seconds, "part_bytes": max_bytes,
                 "audio_stream_index": audio_index, "video_reencode_policy": policy, "video_crf": crf}
-    manifest = folder / "prepared.json"
+    manifest = artifact_path(folder, "prepared.json")
     if manifest.exists():
-        saved = json.loads(manifest.read_text(encoding="utf-8"))
+        saved = _read_manifest(manifest)
         if saved.get("source") != source or saved.get("settings") != settings:
             raise Blocked("Source or media settings changed after preparation; create a new job")
-        paths, details = [], []
-        for part in saved.get("parts", []):
-            p = folder / part["file"]
-            if p.name != part["file"] or not p.is_file() or p.stat().st_size != part["size"]:
-                raise Blocked("Prepared media missing or modified")
-            details.append(_validate_part(p))
-            paths.append(p)
-        if not paths:
-            raise Blocked("Prepared manifest contains no outputs")
+        paths = _prepared_paths(folder, saved)
+        details = [_validate_part(p) for p in paths]
         quality = quality_report(info, details, encode_video=encode_video, encode_audio=encode_audio)
         atomic_json(folder / "quality.json", quality)
         return paths, dict(info, quality=quality)
+    # A crash can occur after a part is moved but before the commit manifest is
+    # written. Never overwrite those uncommitted bytes on an automatic retry.
+    if any(folder.glob("vod-*.mp4")):
+        raise Blocked("Uncommitted VOD outputs exist; inspect them before retrying")
     count = max(1, math.ceil(info["duration"] / max_seconds), math.ceil(source["size"] / max_bytes))
     span = info["duration"] / count
     required = source["size"] * 1.15
@@ -327,10 +424,13 @@ def prepare(src, folder, cfg):
             raise Blocked("Prepared duration does not match the recording")
         result, rows = [], []
         for i, (p, detail) in enumerate(zip(generated, details), 1):
-            final = folder / f"vod-{i:02}.mp4"
+            final = artifact_path(folder, f"vod-{i:02}.mp4")
+            if final.exists():
+                raise Blocked("A VOD output appeared during preparation; it was not overwritten")
             p.replace(final)
             result.append(final)
-            rows.append({"file": final.name, "size": final.stat().st_size, "duration": detail["duration"]})
+            rows.append({"file": final.name, "size": final.stat().st_size, "duration": detail["duration"],
+                         "sha256": sha256(final)})
         atomic_json(folder / "quality.json", quality)
         atomic_json(manifest, {"source": source, "settings": settings, "parts": rows, "quality": quality})
         return result, dict(info, quality=quality)

@@ -11,11 +11,14 @@ import bisect
 import hashlib
 import json
 import math
+import os
 import re
+import tempfile
 from pathlib import Path
 
 from .errors import Blocked
-from .media import INPUT_OPTIONS, atomic_json, check_space, clean_text, identity, local_file, probe, run
+from .media import (INPUT_OPTIONS, artifact_path, atomic_json, check_space, clean_text,
+                    identity, local_file, probe, run, sha256)
 
 
 def _model(cfg):
@@ -296,14 +299,117 @@ def _ass_script(segments, clip, width, height):
     return "\n".join(header + _subtitle_events(segments, clip["start"], clip["end"])) + "\n"
 
 
+def _short_folder(folder):
+    folder = Path(folder)
+    if folder.is_symlink():
+        raise Blocked("Shorts directory must not be a symbolic link")
+    return folder.resolve()
+
+
+def _source_fingerprint(src):
+    source = identity(src)
+    checksum = sha256(src)
+    if identity(src) != source:
+        raise Blocked("Recording changed while computing its Shorts checksum")
+    return dict(source, sha256=checksum)
+
+
+def _checksum(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _short_manifest(folder, name):
+    if not isinstance(name, str) or re.fullmatch(r"short-(?:0[1-9]|10)\.mp4", name) is None:
+        raise Blocked("Short output name is invalid")
+    output = artifact_path(folder, name)
+    subtitle = artifact_path(folder, output.stem + ".ass")
+    manifest = artifact_path(folder, output.stem + ".json")
+    try:
+        if manifest.stat().st_size > 2 * 1024 * 1024:
+            raise ValueError
+        saved = json.loads(manifest.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict):
+            raise ValueError
+    except (OSError, ValueError, TypeError):
+        raise Blocked("Short commit manifest is missing or invalid; preserve the files and inspect this job") from None
+    signature = saved.get("signature")
+    if not isinstance(signature, dict) or signature.get("version") != 3:
+        raise Blocked("Legacy Short manifest lacks verified checksums; preserve the files and create a new reviewed job")
+    source = signature.get("source")
+    if (not isinstance(source, dict) or not isinstance(source.get("path"), str) or not source["path"]
+            or type(source.get("size")) is not int or source["size"] <= 0
+            or type(source.get("mtime_ns")) is not int or not _checksum(source.get("sha256"))):
+        raise Blocked("Short source checksum is missing or invalid")
+    try:
+        start, end = float(signature["start"]), float(signature["end"])
+        width, height = signature["width"], signature["height"]
+        audio = signature["audio_stream_index"]
+        if (not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end <= start + 180
+                or type(width) is not int or type(height) is not int
+                or not 180 <= width <= 2160 or not 320 <= height <= 3840
+                or width % 2 or height % 2 or width * 16 != height * 9
+                or type(audio) is not int or audio < 0):
+            raise ValueError
+    except (KeyError, ValueError, TypeError):
+        raise Blocked("Short commit settings are invalid") from None
+    rows = ((output, saved), (subtitle, saved.get("subtitle")))
+    for path, row in rows:
+        if (not isinstance(row, dict) or row.get("file") != path.name
+                or type(row.get("size")) is not int or row["size"] <= 0
+                or not _checksum(row.get("sha256"))):
+            raise Blocked("Short output checksum is missing or invalid; preserve the saved output")
+        if (not path.is_file() or path.stat().st_size != row["size"]
+                or sha256(path) != row["sha256"]):
+            raise Blocked("Short output checksum changed or output is missing; preserve the saved output")
+        artifact_path(folder, path.name)
+    if subtitle.stat().st_size > 2 * 1024 * 1024:
+        raise Blocked("Short subtitle file is too large")
+    try:
+        script = subtitle.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        raise Blocked("Short subtitle file is invalid") from None
+    if (not _checksum(signature.get("subtitle_sha256"))
+            or hashlib.sha256(script.encode("utf-8")).hexdigest() != signature["subtitle_sha256"]):
+        raise Blocked("Short subtitle checksum does not match the render settings")
+    return output, saved
+
+
+def verify_short_outputs(folder, names):
+    """Verify selected committed Short/ASS bytes before creating an upload client.
+
+    The manifest binds outputs to the original recording's SHA-256 fingerprint.
+    Verification does not reopen that recording, which may have been archived.
+    """
+    folder = _short_folder(folder)
+    if (not isinstance(names, (list, tuple)) or len(names) > 10
+            or any(not isinstance(name, str) for name in names) or len(names) != len(set(names))):
+        raise Blocked("Selected Shorts list is invalid")
+    return [_short_manifest(folder, name)[0] for name in names]
+
+
+def _commit_short_file(source, target):
+    # Both files live on the job's filesystem. A hard-link commit is atomic and
+    # refuses an existing destination on Windows and POSIX, unlike replace().
+    if source.is_symlink() or not source.is_file() or target.is_symlink():
+        raise Blocked("Short commit paths must be ordinary files")
+    try:
+        os.link(source, target)
+    except FileExistsError:
+        raise Blocked("A Short output appeared during commit; it was not overwritten") from None
+    source.unlink()
+
+
 def shorts(src, folder, segments, clips, cfg=None):
     """Render portrait drafts with the entire gameplay frame and burned captions.
 
     The ASS filename is simple and relative to cwd, so Windows drive colons,
     spaces, apostrophes and Unicode directories never enter the filter parser.
+    Final video, ASS and manifest files are never overwritten on retries.
     """
     cfg = cfg or {}
-    src, folder = local_file(src), Path(folder).resolve()
+    if Path(src).is_symlink():
+        raise Blocked("Shorts source must not be a symbolic link")
+    src, folder = local_file(src), _short_folder(folder)
     folder.mkdir(parents=True, exist_ok=True)
     if not clips:
         return []
@@ -317,47 +423,69 @@ def shorts(src, folder, segments, clips, cfg=None):
     if audio_index < 0 or (source_info["audio"] and audio_index >= source_info["audio_streams"]):
         raise Blocked("Selected Shorts audio track does not exist")
     threads = max(1, min(16, int(cfg.get("ffmpeg_threads", 2))))
-    result = []
-    for index, clip in enumerate(clips, 1):
-        start, end = float(clip["start"]), float(clip["end"])
-        if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end <= source_info["duration"] + 0.05 and end - start <= 180):
-            raise Blocked("Short clip times are outside the source or exceed three minutes")
-        output = folder / f"short-{index:02}.mp4"
-        subtitle = folder / f"short-{index:02}.ass"
-        manifest = folder / f"short-{index:02}.json"
-        script = _ass_script(segments, {"start": start, "end": end}, width, height)
-        signature = {"version": 2, "source": identity(src), "start": start, "end": end,
-                     "width": width, "height": height, "audio_stream_index": audio_index,
-                     "subtitle_sha256": hashlib.sha256(script.encode()).hexdigest()}
-        if output.exists() and manifest.exists():
-            saved = json.loads(manifest.read_text(encoding="utf-8"))
-            if saved.get("signature") != signature or saved.get("size") != output.stat().st_size:
-                raise Blocked("Short settings or bytes changed; create a new job for a new edit")
-            _validate_short(output, end - start, width, height)
+    source = _source_fingerprint(src)
+    result, pending = [], []
+    with tempfile.TemporaryDirectory(prefix="short-work-", dir=folder) as scratch_dir:
+        scratch = Path(scratch_dir)
+        for index, clip in enumerate(clips, 1):
+            start, end = float(clip["start"]), float(clip["end"])
+            if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end <= source_info["duration"] + 0.05 and end - start <= 180):
+                raise Blocked("Short clip times are outside the source or exceed three minutes")
+            output = artifact_path(folder, f"short-{index:02}.mp4")
+            subtitle = artifact_path(folder, f"short-{index:02}.ass")
+            manifest = artifact_path(folder, f"short-{index:02}.json")
+            script = _ass_script(segments, {"start": start, "end": end}, width, height)
+            signature = {"version": 3, "source": source, "start": start, "end": end,
+                         "width": width, "height": height, "audio_stream_index": audio_index,
+                         "subtitle_sha256": hashlib.sha256(script.encode("utf-8")).hexdigest()}
+            if manifest.exists():
+                _, saved = _short_manifest(folder, output.name)
+                if saved["signature"] != signature:
+                    raise Blocked("Short source or settings changed; create a new job for a new edit")
+                _validate_short(output, end - start, width, height)
+                result.append(output)
+                continue
+            if output.exists() or subtitle.exists():
+                raise Blocked("Uncommitted Short outputs exist; preserve them and inspect this job before retrying")
+            check_space(folder, int((end - start) * 12_300_000 / 8), cfg.get("minimum_free_gb", 5))
+            temporary = scratch / output.name
+            draft_subtitle = scratch / subtitle.name
+            draft_subtitle.write_text(script, encoding="utf-8-sig")
+            # Relative filename is generated here; no user path enters FFmpeg's filter parser.
+            filters = (
+                f"[0:v:0]split=2[bg0][fg0];"
+                f"[bg0]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
+                f"boxblur=12:1,eq=brightness=-0.18[bg];"
+                f"[fg0]scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2[fg];"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,ass=filename={subtitle.name}[out]"
+            )
+            run("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", start,
+                *INPUT_OPTIONS, "-i", src, "-t", end - start, "-filter_complex_threads", "1",
+                "-filter_complex", filters, "-map", "[out]", "-map", f"0:a:{audio_index}?",
+                "-map_metadata", "-1", "-map_chapters", "-1", "-c:v", "libx264", "-threads", threads,
+                "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", "-maxrate", "12M", "-bufsize", "24M",
+                "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", temporary,
+                cwd=scratch, timeout=float(cfg.get("media_timeout_seconds", 86_400)))
+            _validate_short(artifact_path(scratch, temporary.name), end - start, width, height)
+            saved = {"signature": signature, "file": output.name,
+                     "size": temporary.stat().st_size, "sha256": sha256(temporary),
+                     "subtitle": {"file": subtitle.name, "size": draft_subtitle.stat().st_size,
+                                  "sha256": sha256(draft_subtitle)}}
+            draft_manifest = scratch / manifest.name
+            atomic_json(draft_manifest, saved)
+            pending.append((temporary, draft_subtitle, draft_manifest, output, subtitle, manifest))
             result.append(output)
-            continue
-        check_space(folder, int((end - start) * 12_300_000 / 8), cfg.get("minimum_free_gb", 5))
-        subtitle.write_text(script, encoding="utf-8-sig")
-        # Relative filename is produced by this program, never user supplied.
-        filters = (
-            f"[0:v:0]split=2[bg0][fg0];"
-            f"[bg0]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
-            f"boxblur=12:1,eq=brightness=-0.18[bg];"
-            f"[fg0]scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2[fg];"
-            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,ass=filename={subtitle.name}[out]"
-        )
-        temporary = output.with_name(output.stem + ".tmp.mp4")
-        run("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", start,
-            *INPUT_OPTIONS, "-i", src, "-t", end - start, "-filter_complex_threads", "1",
-            "-filter_complex", filters, "-map", "[out]", "-map", f"0:a:{audio_index}?",
-            "-map_metadata", "-1", "-map_chapters", "-1", "-c:v", "libx264", "-threads", threads,
-            "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", "-maxrate", "12M", "-bufsize", "24M",
-            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", temporary,
-            cwd=folder, timeout=float(cfg.get("media_timeout_seconds", 86_400)))
-        _validate_short(temporary, end - start, width, height)
-        temporary.replace(output)
-        atomic_json(manifest, {"signature": signature, "size": output.stat().st_size})
-        result.append(output)
+        if _source_fingerprint(src) != source:
+            raise Blocked("Recording changed during Shorts rendering; no new finals were committed")
+        for temporary, draft_subtitle, draft_manifest, output, subtitle, manifest in pending:
+            for final in (output, subtitle, manifest):
+                if artifact_path(folder, final.name).exists():
+                    raise Blocked("A Short output appeared during rendering; it was not overwritten")
+            _commit_short_file(temporary, output)
+            _commit_short_file(draft_subtitle, subtitle)
+            # Last commit marker: interruption before this step leaves preserved
+            # orphan finals that the next attempt reports instead of overwriting.
+            _commit_short_file(draft_manifest, manifest)
     return result
 
 

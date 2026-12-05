@@ -229,6 +229,21 @@ class WorkerTests(unittest.TestCase):
         folder.mkdir(parents=True)
         for name in ("vod-01.mp4", "short-01.mp4", "short-02.mp4"):
             (folder / name).write_bytes(name.encode())
+        def output_record(path):
+            return {"file": path.name, "size": path.stat().st_size,
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        (folder / "prepared.json").write_text(json.dumps({"parts": [output_record(folder / "vod-01.mp4")]}), encoding="utf-8")
+        from vod.ai import _ass_script
+        script = _ass_script([], {"start": 0, "end": 1}, 180, 320)
+        for name in ("short-01", "short-02"):
+            subtitle = folder / (name + ".ass")
+            subtitle.write_text(script, encoding="utf-8-sig")
+            manifest = dict(output_record(folder / (name + ".mp4")), subtitle=output_record(subtitle),
+                            signature={"version": 3, "source": {"path": "source", "size": 1, "mtime_ns": 1,
+                                "sha256": hashlib.sha256(b"s").hexdigest()},
+                                "start": 0, "end": 1, "width": 180, "height": 320, "audio_stream_index": 0,
+                                "subtitle_sha256": hashlib.sha256(script.encode()).hexdigest()})
+            (folder / (name + ".json")).write_text(json.dumps(manifest), encoding="utf-8")
         result = {"media": ["vod-01.mp4"], "shorts": ["short-01.mp4", "short-02.mp4"],
                   "description": "Test açıklaması", "videos": [], "warnings": []}
         self.db.finish(jid, "prepared", result=result)

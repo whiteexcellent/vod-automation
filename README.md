@@ -1,16 +1,16 @@
-# VOD Automation Studio — 0.2.0 geliştirme sürümü
+# VOD Automation Studio — 0.3.0 geliştirme sürümü
 
-Kick'teki herkese açık FiveM RP VOD'larını takip eden, en yüksek kaynak kalitesinde alan, YouTube ve Shorts için hazırlayan hibrit sistem. Moderatörün bilgisayarında OBS kaydı bulunması gerekmez; yayıncı tarafındaki OBS ajanı ek kaynak olarak kullanılabilir.
+Kick kanal bağlantısından erişilebilen herkese açık FiveM RP VOD'larını bulup sıraya alan, en yüksek uygun kaynak biçiminde indiren, YouTube ve Shorts için hazırlayan hibrit sistem. Moderatörün bilgisayarında OBS kaydı bulunması gerekmez; yayıncı tarafındaki OBS ajanı ek kaynak olarak kullanılabilir.
 
-**Durum:** V1–V6 akışını kapsayan geliştirme sürümüdür. Güncel doğrulama sonuçları `docs/QA.md` dosyasındadır. Canlı Kick/YouTube hesabı ve gerçek OBS oturumu henüz bağlanmadı; otomasyon varsayılan olarak test modunda başlar.
+**Durum:** V1–V6 akışını kapsayan geliştirme sürümüdür. Güncel doğrulama sonuçları `docs/QA.md` dosyasındadır. Jantoo'nun herkese açık kanal listesi ve örnek VOD metadatası hesap bağlantısı olmadan doğrulandı; gerçek bir uzun VOD'un YouTube'a uçtan uca aktarımı henüz tamamlanmadı. YouTube hesabı ve isteğe bağlı gerçek OBS oturumu bağlı değildir. Otomasyon varsayılan olarak test modunda başlar.
 
 ## Bu sürümde neler var?
 
 | Alan | Uygulanan işlev |
 | --- | --- |
-| V1 — kaynak ve yükleme | Herkese açık Kick VOD bağlantısı, yeni VOD takibi, isteğe bağlı resmî Kick olayları/OBS ajanı, YouTube resumable upload |
-| V2 — süreklilik | SQLite kuyruk, gerçek işlem kilidi, yeniden başlatma kurtarması, tekrar deneme, SHA-256 ile ajan aktarımı, aynı yayını tekrar yüklemeyi önleyen kimlikler |
-| V3 — panel | Türkçe ekran, kuyruk/durum, arama ve filtre, video ve Shorts önizlemesi, inceleme, yeniden deneme, yüklemeye gönderme |
+| V1 — kaynak ve yükleme | Kick kanal bağlantısından mevcut arşiv ve yeni VOD keşfi, tek VOD ekleme, isteğe bağlı resmî Kick olayları/OBS ajanı, YouTube resumable upload |
+| V2 — süreklilik | SQLite kuyruk, kalıcı keşif listesi, işlem kilidi, yeniden başlatma kurtarması, disk alanı açılınca otomatik devam, tekrar deneme, SHA-256 doğrulaması, kaynak kimliğiyle yinelenme kontrolü |
+| V3 — panel | Kanal bağlantısı ve takip ayarları, bulunan VOD kataloğu, Türkçe kuyruk/durum ekranı, arama ve filtre, video/Shorts önizlemesi, inceleme, yeniden deneme, yüklemeye gönderme |
 | V4 — içerik hazırlama | Kaynak kalitesi/FPS koruması, kalite raporu, Kick başlığından metadata, Türkçe kapak, uzun VOD'u parçalara ayırma, bölüm zamanları |
 | V5 — aday seçimi | Yerel Whisper ile Türkçe konuşma çözümü, kelime zamanları ve açıklanabilir aday puanlama |
 | V6 — Shorts | Oyun karesini koruyan bulanık arka planlı dikey video, gömülü Türkçe altyazı, klip seçimi, isteğe bağlı otomatik yükleme |
@@ -19,15 +19,15 @@ V5, konuşma metnine dayalı bir ilk seçicidir. RP olay örgüsünü güvenilir
 
 ## Mimari
 
-Ana kaynak, `jantoo` kanalındaki herkese açık Kick VOD'larıdır. Panelden tek VOD bağlantısı eklenebilir. Yeni yayın takibi açıkken sunucu arşivi beş dakikada bir kontrol eder. İlk başarılı tarama mevcut arşivi başlangıç listesi olarak kaydeder; eski yayınların hepsini indirmez. Sonraki taramalarda yeni görülen VOD'lar kalıcı kuyruğa girer. Aynı video tekrar geldiğinde aynı iş bulunur.
+Ana giriş, panelde kaydedilen Kick kanal bağlantısıdır; bu kurulumun hedefi `https://kick.com/jantoo`dur. Takip açıkken sunucu varsayılan olarak beş dakikada bir arşivi kontrol eder. `kick_vod_import_existing=true` varsayılanıyla ilk başarılı taramada erişilebilen mevcut VOD'lar da keşif listesine alınır. Liste veritabanına kaydedilir ve her taramada en çok 10 aday iş kuyruğuna aktarılır; kalan adaylar yeniden başlatmada korunur. Sonraki taramalar yeni görülen VOD'ları ekler. Aynı video kimliği ikinci bir iş veya yükleme açmaz.
 
-Alım, güncel yt-dlp Kick adaptörüyle normal herkese açık HTTPS erişimi üzerinden yapılır. En yüksek çözünürlük/FPS seçilir; erişim gerektiren veya artık bulunmayan VOD açıklayıcı hatayla durur. İndirme ve hazırlanacak kopya için disk alanı önceden hesaplanır. Kısmi aktarım tekrar denemelerde korunur. Platform değişiklikleri adaptör güncellemesi gerektirebilir.
+Alım, güncel yt-dlp Kick adaptörüyle normal herkese açık HTTPS erişimi üzerinden yapılır. En yüksek uygun çözünürlük/FPS seçilir; erişim gerektiren veya artık bulunmayan VOD açıklayıcı hatayla durur. İndirme ve hazırlanacak kopya için disk alanı önceden hesaplanır. Alan yetmediğinde iş `waiting_space` durumunda bekler; yeterli alan bulunduğunda yeniden sıraya alınır. Disk bekleme ağ hatası deneme hakkını tüketmez. Kısmi aktarım ve hazırlanmış çıktılar devam denemesinde doğrulanarak kullanılır. Platform değişiklikleri adaptör güncellemesi gerektirebilir.
 
 Yayıncı isterse **OBS ajanı** da kullanılabilir. Kayıt bittiğinde dosyayı kalıcı yerel kuyruğuna alır, sunucudaki bitmiş Kick yayınıyla eşleştirir ve parçalı aktarımı başlatır. Sunucu boyut/SHA-256 doğrulamasından sonra dosyayı işleme kuyruğuna ekler. Bu yol için yayıncı bilgisayarında kurulum gerekir; moderatör tarafındaki VOD akışının koşulu değildir.
 
 İşleyici VOD, kapak, konuşma çözümü ve Shorts dosyalarını hazırlar. Test modu açıksa burada durur. Yükleme açıksa YouTube'a gönderir, ardından bağımsız durum kontrolü videonun işlenmesini takip eder. Uzun medya işlemi Kick sorgularını durdurmaz.
 
-Panelin kabul ettiği biçim `https://kick.com/KANAL/videos/VIDEO-KIMLIGI` şeklindedir. Canlı yayın sayfası, kanal ana sayfası veya rastgele m3u8 bağlantısı tek VOD girişine kabul edilmez. Kaynak kanal ayrıca metadata üzerinden doğrulanır. Yedek olarak yetkili doğrudan dosya bağlantısı ve yerel kayıt alımı da korunur.
+Panelin kanal alanı `https://kick.com/KANAL` biçimindeki ana kanal bağlantısını kabul eder. İsteğe bağlı tek VOD alanı ise `https://kick.com/KANAL/videos/VIDEO-KIMLIGI` biçimindeki tamamlanmış kaydı alır. Bu alanlar ayrı amaç taşır; rastgele m3u8 bağlantısı kabul edilmez. Kaynak kanal ayrıca metadata üzerinden doğrulanır. Yedek olarak yetkili doğrudan dosya bağlantısı ve yerel kayıt alımı da korunur.
 
 ## Windows'ta kurulum
 
@@ -60,9 +60,22 @@ Tek dosyayla hesap bağlantısız deneme:
 ## OBS olmadan moderatör akışı
 
 1. `START_PANEL.bat` ile sunucuyu çalıştırın ve panel anahtarıyla giriş yapın.
-2. `config.json` içinde `channel_slug=jantoo` ve `kick_vod_watch_enabled=true` bu bilgisayar için ayarlandı. Sunucu açıkken arşiv varsayılan olarak 300 saniyede bir taranır. İlk başarılı taramadan sonra görünen yeni yayınlar otomatik sıraya alınır.
-3. Eski bir yayını almak için Kick'te ilgili kaydı açıp VOD bağlantısını paneldeki alana yapıştırın.
-4. `dry_run=true` iken indirme ve hazırlama yapılır; YouTube'a gönderilmez. Hesap bağlandıktan sonra yükleme modu ayrıca açılır.
+2. Kanal alanına `https://kick.com/jantoo` yazın. Otomatik takibi açın; mevcut yayınları da almak için varsayılan mevcut arşiv seçimini açık bırakıp kaydedin. VOD bağlantılarını tek tek bulmak gerekmez.
+3. Kanal ayarları kaydedildiğinde açık takip için tarama istenir. Panelde bulunan VOD'ları, son kontrolü ve bağlı işlerin durumunu izleyin. Yeniden tarama düğmesi ayrıca bir kontrol isteği bırakır; HTTP isteği boyunca Kick yanıtı beklenmez.
+4. Yalnızca bundan sonraki VOD'ları istiyorsanız mevcut arşiv seçimini kapatın. Yeni bir kanalın ilk başarılı taraması bu modda başlangıç listesini kaydeder. Seçenek daha sonra açılırsa önceki başlangıç listesinde atlanan ve hâlâ erişilebilen kayıtlar da bir kez içeri alınır. Önceden oluşmuş işler iptal edilmez veya tekrar oluşturulmaz.
+5. `dry_run=true` iken indirme ve hazırlama yapılır; YouTube'a gönderilmez. Hesap bağlandıktan sonra yükleme modu ayrıca açılır. Belirli bir kayıt için tek VOD alanı kullanılabilir.
+
+Paneldeki kanal bağlantısı, takip açma/kapama ve mevcut arşiv seçimi `data/queue.sqlite` içindeki ayarlarda saklanır; yeniden başlatmada korunur. İlk değerler `config.json` içinden gelir. Panelden kayıt yapıldıktan sonra bu üç seçimde veritabanındaki değerler geçerlidir; sonradan yalnızca dosyadaki karşılığını değiştirmek panel seçimini değiştirmez. Tarama aralığı ve liste sınırı `config.json` ayarlarıdır; bunları değiştirdikten sonra sunucuyu yeniden başlatın.
+
+| Ayar | Varsayılan / kapsam |
+| --- | --- |
+| `kick_channel_url` | İlk kanal bağlantısı; panelden değiştirilebilir |
+| `kick_vod_watch_enabled` | Genel varsayılan kapalı; panelde açılır |
+| `kick_vod_import_existing` | `true`; erişilebilen mevcut kayıtları da keşfe alır |
+| `kick_vod_watch_seconds` | `300`; otomatik kontrol aralığı |
+| `kick_vod_scan_limit` | `200`; bir katalogda 1–500 uygun VOD |
+
+**Arşivin kapsamı:** Kullanılan sağlayıcı listesi tek isteğin döndürdüğü erişilebilir VOD'lardır. Katalogda `coverage=provider_listing` ve `history_complete=false` gösterilir. `truncated=true`, kendi liste veya ham satır sınırımıza ulaşıldığını bildirir; `false` olması yayıncının bütün geçmişinin bulunduğu anlamına gelmez. Süresi dolmuş, silinmiş, özel veya sağlayıcının döndürmediği eski kayıtlar geri getirilemez. Üst sınır en çok 500 uygun katalog kaydıdır; 10 sınırı ise her taramada iş kuyruğuna aktarılan aday sayısıdır.
 
 Komut satırı karşılıkları:
 
@@ -71,7 +84,7 @@ Komut satırı karşılıkları:
 .venv\Scripts\python.exe -m vod.app enqueue-vod "https://kick.com/jantoo/videos/VIDEO-KIMLIGI"
 ```
 
-`scan-vods` yalnızca sınırlı arşiv taraması yapar; ilk tarama eski videoları kuyruğa almaz. Yeni VOD indirme veya işleme işini çalışan sunucu yürütür. Sunucu kapalıyken arka planda tarama yapılmaz; Windows başlangıç servisi bu sürümde kurulmaz. Tarama son 10 uygun VOD ile sınırlıdır; uzun süre kapalı kalan sistemin daha eski eksikleri panelden eklenebilir.
+`scan-vods`, kaydedilmiş kanal ayarlarıyla bir tarama yapıp en çok 10 adayı kuyruğa aktarır; varsayılan mevcut arşiv seçimi ilk taramada da geçerlidir. Bu tek seferlik komut otomatik takip kapalıyken de açık bir tarama isteğidir. VOD indirme veya işleme işini çalışan sunucu ya da `once` yürütür. Sunucu kapalıyken arka planda periyodik tarama yapılmaz; Windows başlangıç servisi bu sürümde kurulmaz. Liste dışındaki erişilebilir bir VOD, bağlantısı biliniyorsa tek VOD alanından ayrıca eklenebilir.
 
 Kick geliştirici uygulaması bilgileri bu herkese açık VOD akışı için gerekli değildir. Resmî webhook ve OBS eşleştirmesi kullanılırsa aşağıdaki ek ayarlar gerekir.
 
@@ -81,7 +94,7 @@ Varsayılan `video_reencode_policy=preserve` ayarı H.264 uyumlu kaynağı yenid
 
 Kaynak görüntünün uyumluluk için yeniden kodlanması gerekiyorsa varsayılan akış durur. İnceleyerek `video_reencode_policy=compatible` seçilirse H.264 CRF 18/medium kullanılır; görüntünün yeniden kodlandığı raporda belirtilir. HDR kaynağa sessiz SDR dönüşümü uygulanmaz. Altyazılı dikey Shorts görsel değişiklik içerdiği için ayrı olarak yeniden kodlanır; uzun VOD'un kalite politikasıyla karıştırılmamalıdır.
 
-YouTube yüklenen dosyadan kendi görüntü sürümlerini oluşturur. API'nin genel işleme durumunun tamamlanması, oynatıcıda belirli bir çözünürlük/codec'in hazır olduğuna dair garanti değildir. Kaynakta kaybolmuş ayrıntı daha yüksek bit hızı veya yapay büyütmeyle geri gelmez. Ayrıntılı yaklaşım ve ölçülen örnek: [docs/QUALITY.md](docs/QUALITY.md).
+Bu yol, Kick'in sunduğu sıkıştırılmış görüntüye yerel hazırlıkta gereksiz bir kayıplı kodlama eklememeyi hedefler. Yayıncının OBS'deki orijinal kaydını geri oluşturmaz. YouTube yüklenen dosyadan kendi görüntü sürümlerini oluşturur. API'nin genel işleme durumunun tamamlanması, oynatıcıda belirli bir çözünürlük/codec'in hazır olduğuna dair garanti değildir. Kaynakta kaybolmuş ayrıntı daha yüksek bit hızı veya yapay büyütmeyle geri gelmez. Ayrıntılı yaklaşım ve ölçülen örnek: [docs/QUALITY.md](docs/QUALITY.md).
 
 ## İsteğe bağlı OBS / resmî API kurulumu
 
@@ -176,7 +189,7 @@ Tam otomatik klip yükleme için `upload_shorts=true` ve `shorts_require_review=
 
 Uçlar ve ayrıntılı akış: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-- Orijinal videolar, tamamlanan alımlar ve çıktılar otomatik silinmez. Disk dolduğunda iş engellenir; hata panelde görünür.
+- Orijinal videolar, tamamlanan alımlar ve çıktılar otomatik silinmez. Medya işi alan bekliyorsa panelde `waiting_space`, gereken/boş alan ve sonraki kontrol görünür. Sunucu disk alanını varsayılan olarak 60 saniyede bir kontrol eder; işi kendi yeniden kontrol zamanı geldiğinde ve gereken alan varsa sıraya alır. Bu bekleme ağ deneme sayısını tüketmez.
 - Düşük disk payını yalnızca küçük testlerde azaltın. Gerçek yayınlar için ayrı disk önerilir.
 - Ajan/sunucu normal kapanıp açılabilir. OS işlem kilidi iki işleyicinin aynı dosya üzerinde çalışmasını önler.
 - Sunucu kapanırken mevcut medya/yükleme işi bitene kadar bekleyebilir. Zorla kapanırsa sonraki başlatmada kuyruk kurtarılır; belirsiz dış işlem yeniden başlatılmaz.

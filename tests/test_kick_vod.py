@@ -1,16 +1,19 @@
 """Offline public-Kick adapter tests; never download a real recording."""
 
 import copy
+import errno
 import importlib.util
 import json
+import os
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
 from vod import kick_vod
-from vod.errors import Blocked, Retry
+from vod.errors import Blocked, Retry, WaitingForSpace
 
 VID = "01a1bc5a-50f0-7c46-bf5a-c23a3b1cacc1"
 VID2 = "01a1b1dc-5f60-733f-bd64-aad6a9a73787"
@@ -168,6 +171,18 @@ class KickVODTests(unittest.TestCase):
         with self.assertRaises(Blocked):
             kick_vod.download(self.cfg, self.job, self.folder)
 
+    def test_same_size_and_timestamp_cache_corruption_is_not_reused(self):
+        with patch.object(kick_vod, "_client", Factory()), patch.object(kick_vod, "probe", return_value=self.actual):
+            source, _ = kick_vod.download(self.cfg, self.job, self.folder)
+        stat = source.stat()
+        source.write_bytes(b"x" * stat.st_size)
+        os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        with patch.object(kick_vod, "_client") as client, patch.object(kick_vod, "probe") as probe:
+            with self.assertRaisesRegex(Blocked, "içeriği doğrulanamadı"):
+                kick_vod.download(self.cfg, self.job, self.folder)
+        client.assert_not_called()
+        probe.assert_not_called()
+
     def test_failed_download_keeps_partial_resume_state(self):
         def fail(target, options):
             target.with_name(target.name + ".part").write_bytes(b"partial")
@@ -186,6 +201,46 @@ class KickVODTests(unittest.TestCase):
         with patch.object(kick_vod, "_client", Factory(action=resume)), patch.object(kick_vod, "probe", return_value=self.actual):
             path, _ = kick_vod.download(self.cfg, self.job, self.folder)
         self.assertEqual(path.read_bytes(), b"complete-source")
+
+    def test_numeric_disk_full_errors_keep_partial_download_for_automatic_wait(self):
+        errors = [OSError(errno.ENOSPC, "SECRET source write failed")]
+        for code in (39, 112):
+            error = OSError("SECRET Windows write failed")
+            error.winerror = code
+            errors.append(error)
+        for error in errors:
+            def fail(target, options):
+                target.with_name(target.name + ".part").write_bytes(b"partial")
+                raise error
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(kick_vod, "_client", Factory(action=fail)):
+                with self.assertRaises(WaitingForSpace) as raised:
+                    kick_vod.download(self.cfg, self.job, folder)
+                self.assertGreater(raised.exception.required_bytes, raised.exception.free_bytes)
+                self.assertNotIn("SECRET", str(raised.exception))
+                self.assertEqual((Path(folder) / "kick-source.mp4.part").read_bytes(), b"partial")
+                self.assertFalse(json.loads((Path(folder) / "kick-source-state.json").read_text())["complete"])
+
+    @unittest.skipUnless(importlib.util.find_spec("yt_dlp"), "yt-dlp dependency not installed")
+    def test_wrapped_download_disk_full_is_recognized_but_text_and_other_io_errors_are_not(self):
+        from yt_dlp.utils import DownloadError, ExtractorError
+        full = OSError(errno.ENOSPC, "SECRET disk write")
+        nested = ExtractorError("download wrapper", cause=full)
+        cases = [
+            (DownloadError("SECRET download", exc_info=(type(full), full, None)), True),
+            (DownloadError("SECRET nested", exc_info=(type(nested), nested, None)), True),
+            (DownloadError("No space left on device"), False),
+            (OSError(errno.EACCES, "No space left on device"), False),
+        ]
+        for error, expected_wait in cases:
+            def fail(target, options):
+                raise error
+            with self.subTest(error=type(error).__name__, expected_wait=expected_wait), \
+                    tempfile.TemporaryDirectory() as folder, patch.object(kick_vod, "_client", Factory(action=fail)):
+                with self.assertRaises(Blocked) as raised:
+                    kick_vod.download(self.cfg, self.job, folder)
+                self.assertEqual(isinstance(raised.exception, WaitingForSpace), expected_wait)
+                self.assertNotIn("SECRET", str(raised.exception))
 
     def test_preflight_reserves_download_and_prepared_copy(self):
         fake, checks = Factory(), []
@@ -250,6 +305,65 @@ class KickVODTests(unittest.TestCase):
             kick_vod.recent(self.cfg)
         with self.assertRaises(ValueError):
             kick_vod.recent(self.cfg, limit=100)
+
+    def test_archive_collects_more_than_ten_sorts_and_reports_provider_coverage(self):
+        rows = []
+        for number in range(1, 41):
+            row = dict(metadata(), id=str(uuid.UUID(int=number)), timestamp=1700000000 + number,
+                       _type="url_transparent", url="https://kick.com/jantoo/videos/" + str(uuid.UUID(int=number)))
+            row.pop("formats")
+            rows.append(row)
+        fake = Factory({"_type": "playlist", "id": "jantoo", "entries": rows})
+        with patch.object(kick_vod, "_client", fake):
+            result = kick_vod.archive(self.cfg, limit=200)
+        self.assertEqual(len(result["items"]), 40)
+        self.assertEqual(result["items"][0]["id"], str(uuid.UUID(int=40)))
+        self.assertEqual(result["scanned_count"], 40)
+        self.assertFalse(result["truncated"])
+        self.assertTrue(result["provider_exhausted"])
+        self.assertFalse(result["history_complete"])
+        self.assertEqual(result["coverage"], "provider_listing")
+        self.assertEqual(fake.downloads, 0)
+
+    def test_archive_limit_is_reported_without_assuming_provider_sort_order(self):
+        first = dict(metadata(), _type="url", url=URL, timestamp=100)
+        newest = dict(first, id=VID2, url=URL.replace(VID, VID2), timestamp=200)
+        fake = Factory({"_type": "playlist", "id": "jantoo", "entries": [first, newest]})
+        with patch.object(kick_vod, "_client", fake):
+            result = kick_vod.archive(self.cfg, limit=1)
+        self.assertEqual(result["items"][0]["id"], VID2)
+        self.assertTrue(result["truncated"])
+        self.assertTrue(result["provider_exhausted"])
+        self.assertEqual(result["available_count"], 2)
+        self.assertEqual(result["scanned_count"], 2)
+
+    def test_archive_raw_budget_is_explicit_for_long_excluded_lists(self):
+        private = dict(metadata(), _type="url", url=URL, availability="subscriber_only")
+        rows = [private] * (kick_vod.MAX_ARCHIVE_ROWS + 1)
+        with patch.object(kick_vod, "_client", Factory({"_type": "playlist", "id": "jantoo", "entries": rows})):
+            result = kick_vod.archive(self.cfg, limit=200)
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["excluded_count"], kick_vod.MAX_ARCHIVE_ROWS)
+        self.assertTrue(result["truncated"])
+        self.assertFalse(result["provider_exhausted"])
+
+    def test_archive_rejects_duplicate_records_and_failures_after_partial_iteration(self):
+        row = dict(metadata(), _type="url", url=URL)
+        with patch.object(kick_vod, "_client", Factory({"_type": "playlist", "id": "jantoo", "entries": [row, row]})):
+            with self.assertRaises(Blocked):
+                kick_vod.archive(self.cfg)
+        class Partial:
+            def __deepcopy__(self, memo): return self
+            def __iter__(self):
+                yield row
+                raise TimeoutError("private media URL must not leak")
+        with patch.object(kick_vod, "_client", Factory({"_type": "playlist", "id": "jantoo", "entries": Partial()})):
+            with self.assertRaises(Retry):
+                kick_vod.archive(self.cfg)
+        for limit in (0, 501, True, "200"):
+            with patch.object(kick_vod, "_client") as factory, self.assertRaises(ValueError):
+                kick_vod.archive(self.cfg, limit=limit)
+            factory.assert_not_called()
 
     @unittest.skipUnless(importlib.util.find_spec("yt_dlp"), "yt-dlp not installed")
     def test_real_client_uses_only_plain_handler_and_an_empty_cookie_jar(self):

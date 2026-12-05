@@ -52,7 +52,7 @@ class DB:
             columns = {row[1] for row in c.execute("PRAGMA table_info(jobs)")}
             for name, spec in (("mode", "TEXT DEFAULT 'prepare'"),
                                ("stage", "TEXT DEFAULT 'queued'"),
-                               ("review", "TEXT"), ("source_signature", "TEXT")):
+                               ("review", "TEXT"), ("source_signature", "TEXT"), ("wait_info", "TEXT")):
                 if name not in columns:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {name} {spec}")
             c.execute("CREATE INDEX IF NOT EXISTS ready_jobs ON jobs(state,next_at,created)")
@@ -171,7 +171,7 @@ class DB:
 
     def finish(self, jid, state, error=None, result=None, delay=0, expected_states=None):
         with self.conn() as c:
-            sql = "UPDATE jobs SET state=?,error=?,result=COALESCE(?,result),next_at=?,updated=? WHERE id=?"
+            sql = "UPDATE jobs SET state=?,error=?,result=COALESCE(?,result),next_at=?,updated=?,wait_info=NULL WHERE id=?"
             params = (state, error, _json(result) if result is not None else None, time.time() + delay, time.time(), jid)
             if expected_states:
                 sql += " AND state IN (" + ",".join("?" for _ in expected_states) + ")"
@@ -181,6 +181,66 @@ class DB:
             c.execute("INSERT INTO job_logs(job_id,at,stage,message) VALUES(?,?,?,?)",
                       (jid, time.time(), state, (error or state)[:500]))
         return True
+
+    def wait_for_space(self, jid, required_bytes, free_bytes, *, reserve_bytes=0, retry_after=300):
+        """Storage waits preserve the current phase and never spend a network retry."""
+        for value in (required_bytes, free_bytes, reserve_bytes):
+            if type(value) is not int or value < 0:
+                raise ValueError("Storage quantities must be nonnegative integer bytes")
+        if type(retry_after) is not int or not 1 <= retry_after <= 86400:
+            raise ValueError("Storage retry interval is invalid")
+        now = time.time()
+        with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT state,wait_info FROM jobs WHERE id=?", (jid,)).fetchone()
+            if not row:
+                raise KeyError(jid)
+            if row["state"] != "running":
+                return False
+            old = json.loads(row["wait_info"] or "{}")
+            info = {"required_bytes": required_bytes, "free_bytes": free_bytes, "reserve_bytes": reserve_bytes,
+                    "retry_after": retry_after, "waiting_since": old.get("waiting_since", now)}
+            message = (f"Disk alanı bekleniyor: {required_bytes / 1e9:.2f} GB gerekli, "
+                       f"{free_bytes / 1e9:.2f} GB boş. Yeterli alan olduğunda otomatik devam edecek.")
+            c.execute("""UPDATE jobs SET state='waiting_space',stage='waiting_space',error=?,wait_info=?,
+                attempts=MAX(0,attempts-1),next_at=?,updated=? WHERE id=?""",
+                (message, _json(info), now + retry_after, now, jid))
+            c.execute("INSERT INTO job_logs(job_id,at,stage,message) VALUES(?,?,?,?)",
+                      (jid, now, "waiting_space", message))
+        return True
+
+    def resume_space(self, free_bytes, now=None):
+        """Requeue only due storage waits whose recorded free-space need is met."""
+        if type(free_bytes) is not int or free_bytes < 0:
+            raise ValueError("Free space must be nonnegative integer bytes")
+        now = time.time() if now is None else now
+        resumed = []
+        with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            rows = c.execute("SELECT id,wait_info FROM jobs WHERE state='waiting_space' AND next_at<=?", (now,)).fetchall()
+            for row in rows:
+                try:
+                    info = json.loads(row["wait_info"] or "{}")
+                    required, delay = info["required_bytes"], info.get("retry_after", 300)
+                    if type(required) is not int or required < 0 or type(delay) is not int or not 1 <= delay <= 86400:
+                        raise ValueError
+                except (ValueError, TypeError, KeyError):
+                    c.execute("UPDATE jobs SET state='blocked',error=?,updated=? WHERE id=?",
+                              ("Disk bekleme kaydı geçersiz; işi inceleyip yeniden deneyin", now, row["id"]))
+                    continue
+                if free_bytes >= required:
+                    c.execute("UPDATE jobs SET state='queued',stage='queued',error=NULL,next_at=0,updated=? WHERE id=?",
+                              (now, row["id"]))
+                    c.execute("INSERT INTO job_logs(job_id,at,stage,message) VALUES(?,?,?,?)",
+                              (row["id"], now, "queued", "Yeterli disk alanı bulundu; iş otomatik sıraya alındı"))
+                    resumed.append(row["id"])
+                else:
+                    info["free_bytes"] = free_bytes
+                    message = (f"Disk alanı bekleniyor: {required / 1e9:.2f} GB gerekli, "
+                               f"{free_bytes / 1e9:.2f} GB boş. Otomatik kontrol sürecek.")
+                    c.execute("UPDATE jobs SET wait_info=?,error=?,next_at=?,updated=? WHERE id=?",
+                              (_json(info), message, now + delay, now, row["id"]))
+        return resumed
 
     def progress(self, jid, stage, result=None, message=None):
         with self.conn() as c:
@@ -195,7 +255,7 @@ class DB:
         if not row:
             return None
         d = dict(row)
-        for key in ("result", "review"):
+        for key in ("result", "review", "wait_info"):
             d[key] = json.loads(d[key]) if d[key] else None
         if public:
             for key in ("source", "fingerprint", "source_signature"):
@@ -228,11 +288,11 @@ class DB:
             row = c.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
             if not row:
                 raise KeyError(jid)
-            allowed = ("prepared", "uploaded", "processing", "completed") if upload else ("blocked", "failed", "prepared")
+            allowed = ("prepared", "uploaded", "processing", "completed") if upload else ("blocked", "failed", "prepared", "waiting_space")
             if row["state"] not in allowed:
                 raise ValueError("İş bu durumda tekrar başlatılamaz")
             mode = "upload" if upload else row["mode"]
-            c.execute("UPDATE jobs SET state='queued',stage='queued',mode=?,attempts=0,next_at=0,error=NULL,updated=? WHERE id=?",
+            c.execute("UPDATE jobs SET state='queued',stage='queued',mode=?,attempts=0,next_at=0,error=NULL,wait_info=NULL,updated=? WHERE id=?",
                       (mode, time.time(), jid))
 
     def review(self, jid, title, description, approved_shorts):

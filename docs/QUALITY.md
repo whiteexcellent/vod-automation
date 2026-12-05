@@ -4,6 +4,8 @@
 
 Uzun VOD için varsayılan hedef, Kick'in sunduğu en yüksek kaliteli görüntü akışını korumaktır. Adaptör çözünürlük, FPS ve bildirilen bit hızı sırasıyla uygun biçimi seçer. İndirme sırasında yeniden kodlama, küçültme veya 60 FPS'ten 30 FPS'e dönüşüm yapılmaz. Uyumlu H.264 görüntü FFmpeg `-c:v copy` ile MP4 kapsayıcısına taşınır.
 
+Kanal bağlantısından otomatik bulunan VOD ile elle eklenen tek VOD aynı indirme ve kalite yolunu kullanır. Bu akış için OBS kaydı gerekmez. Alınan kaynak, Kick'in erişime sunduğu sıkıştırılmış sürümdür; yayıncının yerel kaydındaki ayrıntıyı, bit hızını veya renk bilgisini geri oluşturma garantisi yoktur. Yayıncıdan yerel kayıt alınabiliyorsa isteğe bağlı ajan yolu ayrıca kullanılabilir.
+
 FFmpeg'in akış kopyası, sıkıştırılmış görüntü paketlerini çözmeden ve yeniden kodlamadan taşır. Bu işlem yeni bir kayıplı kodlama aşaması eklemez. Kapsayıcı değiştiği için dosyanın bütününe ait hash veya toplam dosya boyutu aynı olmak zorunda değildir. Kaynak: [FFmpeg Streamcopy](https://ffmpeg.org/ffmpeg.html#Streamcopy).
 
 ## Gerçek Jantoo kaydında gözlenen kaynak
@@ -27,14 +29,22 @@ Bit hızı, tam dosyadan ölçülmüş ortalama değildir; manifest bilgisidir. 
 
 ## Uygulamadaki kontroller
 
-1. VOD'un hedef `jantoo` kanalına ait olduğu hem bağlantıdan hem adaptör metadatasından doğrulanır.
+1. VOD'un seçilmiş hedef kanala ait olduğu hem bağlantıdan hem adaptör metadatasından doğrulanır. Bu kurulumun hedefi `jantoo`dur; daha önce sıraya alınan bir iş kendi kaynak kanalına bağlı kalır.
 2. En yüksek kaynak biçimi seçilir. İndirme boyutu, süre, çözünürlük ve FPS kontrolleri yapılır; erişilemeyen medya parçaları sessizce atlanmaz.
 3. `video_reencode_policy=preserve` varsayılanı yeniden kodlama gereken kaynağı inceleme için durdurur. Otomatik daha düşük kaliteye geçmez.
 4. `compatible` açıkça seçildiğinde gerekli görüntü dönüşümü H.264 CRF 18/medium ile yapılır. Tüm çözünürlüklere dayatılan sabit 12 Mbps sınırı kaldırılmıştır. HDR kaynak otomatik SDR'ye dönüştürülmez.
 5. Hazırlanan her VOD parçasında çözünürlük ve nominal FPS kaynakla karşılaştırılır. Beklenmedik fark hata oluşturur.
 6. `quality.json` ve panel, kaynak ile çıktının çözünürlük/FPS/codec bilgilerini, biliniyorsa video bit hızını, görüntü ve ses için copy/encode yolunu gösterir. Bilinmeyen bit hızı uydurulmaz.
+7. Tamamlanmış kaynak dosyası yeniden kullanılacaksa kaynak/format kimliği, boyut ve zaman damgasına ek olarak SHA-256 doğrulanır. Aynı boyut ve tarihte kalmış bozulmuş içerik sessizce kullanılmaz.
+8. Hazırlanmış VOD ve seçilen Shorts dosyaları YouTube istemcisi oluşturulmadan önce manifest ve SHA-256 ile yeniden kontrol edilir. Shorts manifesti kaynak, video ve ASS altyazısını birbirine bağlar. Commit kaydı eksik final dosyalar ve eski hash'siz manifestler korunur; otomatik güvenilir kabul edilmez.
 
 MP4 için gerekirse yalnızca seçilen ses parçası dönüştürülebilir. Bu durum kalite raporunda `audio_mode` ile ayrılır. Dikey Shorts; kadraj, arka plan ve gömülü altyazı içerdiğinden ayrı bir yeniden kodlama işlemidir.
+
+## Disk alanı ve devam etme
+
+Kaynak ve hazırlanmış kopya için alan tahmini yapılır; bilinen kaynak tahmininin 2,3 katı ve yapılandırılmış boş alan payı dikkate alınır. Bu tahmin ek Shorts/AI çıktılarının her büyüklüğünü önceden kesin olarak bilmez; sonraki aşamalarda da alan kontrol edilir. Alan yetmezse medya işi `waiting_space` durumuna geçer. Sunucu yeterli alanı sonraki uygun kontrolde gördüğünde işi otomatik kuyruğa alır; bu bekleme ağ hatası deneme hakkını tüketmez.
+
+Alan baskısı nedeniyle otomatik daha düşük çözünürlüğe, FPS'e veya bit hızına geçilmez. Kısmi indirme ve hazırlanmış çıktılar korunur; yeniden kullanımları doğrulamalara bağlıdır. Tamamlanmış videoları otomatik silen bir temizlik politikası yoktur. Büyük yayınlar için yeterli alan yine işletim gereksinimidir.
 
 ## Nasıl test edildi?
 

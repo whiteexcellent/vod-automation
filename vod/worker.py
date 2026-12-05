@@ -1,17 +1,20 @@
 """Preparation and publishing stages, persisted independently of remote status checks."""
 
+import copy
+import errno
 import json
 import logging
 import random
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
 from .ai import candidates, chapters, shorts, transcribe
-from .errors import Blocked, Retry
-from .media import prepare, source_file, thumbnail
+from .errors import Blocked, Retry, WaitingForSpace
+from .media import artifact_path, prepare, source_file, storage_wait, thumbnail, verify_prepared_outputs
 from .youtube import YouTube
 
 log = logging.getLogger(__name__)
@@ -23,6 +26,7 @@ def result_of(job):
 
 
 def publish(job, cfg, db, folder, result):
+    cfg = copy.deepcopy(cfg)
     if cfg["dry_run"]:
         raise Blocked("Yükleme test modunda kapalı; önce dry_run ayarını değiştirin")
     if not result.get("media"):
@@ -33,19 +37,23 @@ def publish(job, cfg, db, folder, result):
     description = review.get("description", result.get("description", ""))
     result.setdefault("videos", [])
     result.setdefault("warnings", [])
-    files = [(name, cfg["privacy"], False) for name in result["media"]]
+    paths = verify_prepared_outputs(folder, result["media"])
+    files = [(path.name, cfg["privacy"], False) for path in paths]
     if cfg["upload_shorts"]:
         selected = (review.get("approved_shorts", []) if cfg.get("shorts_require_review", True)
                     else result.get("shorts", []))
-        files += [(name, cfg.get("shorts_privacy", "private"), True) for name in selected]
+        if selected:
+            from .ai import verify_short_outputs
+            short_paths = verify_short_outputs(folder, selected)
+            files += [(path.name, cfg.get("shorts_privacy", "private"), True) for path in short_paths]
     with db.conn() as c:
         c.execute("UPDATE jobs SET mode='upload' WHERE id=?", (job["id"],))
     yt = YouTube(cfg, db)
     try:
         vod_index = 0
         for name, privacy, is_short in files:
-            p = folder / name
-            if p.parent.resolve() != folder.resolve() or not p.is_file():
+            p = artifact_path(folder, name)
+            if not p.is_file():
                 raise Blocked("Hazırlanmış video dosyası eksik")
             if is_short:
                 video_title = title[:86] + " #Shorts"
@@ -71,7 +79,15 @@ def publish(job, cfg, db, folder, result):
 
 
 def process(job, cfg, db):
-    folder = Path(cfg["data_dir"]) / "jobs" / job["id"]
+    cfg = copy.deepcopy(cfg)
+    if job["kind"] == "kick_vod":
+        from .kick_vod import canonical_url
+        accepted_url = canonical_url(job["source"])
+        cfg["channel_slug"] = urlsplit(accepted_url).path.split("/")[1]
+    data_root = Path(cfg["data_dir"]).resolve()
+    folder = data_root / "jobs" / job["id"]
+    if folder.is_symlink() or not folder.resolve().is_relative_to(data_root):
+        raise Blocked("İş çıktı klasörü veri klasörünün dışına çıkamaz")
     folder.mkdir(parents=True, exist_ok=True)
     if job.get("mode") == "upload":
         return publish(job, cfg, db, folder, result_of(job))
@@ -115,6 +131,8 @@ def process(job, cfg, db):
         db.progress(job["id"], "transcript", message="Türkçe konuşma çözümleniyor")
         try:
             segments = transcribe(src, folder, cfg)
+        except WaitingForSpace:
+            raise
         except (Blocked, ImportError) as exc:
             warnings.append("Konuşma analizi tamamlanamadı: " + str(exc)[:200])
     description = "FiveM RP yayın arşivi"
@@ -153,6 +171,7 @@ def process(job, cfg, db):
 
 
 def once(cfg, db):
+    cfg = copy.deepcopy(cfg)
     job = db.claim()
     if not job:
         return False
@@ -160,6 +179,14 @@ def once(cfg, db):
         state, result = process(job, cfg, db)
         db.finish(job["id"], state, result=result,
                   delay=cfg["processing_poll_seconds"] if state == "uploaded" else 0)
+    except WaitingForSpace as exc:
+        # FFmpeg can report an actual write failure after its preflight passed.
+        # Its small new-headroom threshold must still retain configured reserve.
+        reserve = max(exc.reserve_bytes, int(float(cfg.get("minimum_free_gb", 5)) * 1e9))
+        required = (max(exc.required_bytes, reserve + 1024 * 1024)
+                    if reserve > exc.reserve_bytes else exc.required_bytes)
+        db.wait_for_space(job["id"], required, exc.free_bytes,
+                          reserve_bytes=reserve, retry_after=exc.retry_after)
     except Blocked as exc:
         db.finish(job["id"], "blocked", str(exc)[:500])
     except (Retry, requests.RequestException) as exc:
@@ -171,6 +198,11 @@ def once(cfg, db):
                         min(3600, 30 * 2 ** (job["attempts"] - 1)) + random.uniform(0, 10))
             db.finish(job["id"], "retry", message, delay=delay)
     except Exception as exc:
+        if isinstance(exc, OSError) and (exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in (39, 112)):
+            wait = storage_wait(cfg["data_dir"], cfg.get("minimum_free_gb", 5))
+            db.wait_for_space(job["id"], wait.required_bytes, wait.free_bytes,
+                              reserve_bytes=wait.reserve_bytes, retry_after=wait.retry_after)
+            return True
         # URLs/tokens and raw external payloads never enter UI/log messages.
         log.error("İş %s: %s", job["id"], type(exc).__name__)
         db.finish(job["id"], "blocked", type(exc).__name__ + "; yerel ayar/bağımlılık kontrolü gerekli")
@@ -178,6 +210,7 @@ def once(cfg, db):
 
 
 def monitor_processing(cfg, db):
+    cfg = copy.deepcopy(cfg)
     jobs = db.due_processing()
     if not jobs or cfg["dry_run"]:
         return

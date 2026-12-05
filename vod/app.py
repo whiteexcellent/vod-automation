@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from . import __version__
+from .channel import ChannelService, effective_config
 from .config import DEFAULTS, ROOT, ensure_admin_token, load
 from .db import DB
 from .errors import Blocked, Retry
@@ -33,6 +34,7 @@ JOB_ID = re.compile(r"^[a-f0-9]{24}$")
 
 def capabilities(cfg, db):
     from .vod_watch import status as watch_status
+    cfg = effective_config(cfg, db)
     disk = shutil.disk_usage(cfg["data_dir"])
     warnings = []
     if disk.free < cfg["minimum_free_gb"] * 1e9:
@@ -46,7 +48,7 @@ def capabilities(cfg, db):
           and type(cfg["youtube_made_for_kids"]) is bool)
     counts = db.counts()
     queue = {state: counts.get(state, 0) for state in
-             ("queued", "running", "retry", "prepared", "uploaded", "processing", "completed", "blocked", "failed")}
+             ("queued", "running", "retry", "waiting_space", "prepared", "uploaded", "processing", "completed", "blocked", "failed")}
     return {"version": __version__, "dry_run": cfg["dry_run"], "privacy": cfg["privacy"],
             "channel_slug": cfg["channel_slug"], "youtube_channel_id": cfg["youtube_channel_id"],
             "youtube_channel_handle": cfg.get("youtube_channel_handle", ""),
@@ -65,11 +67,13 @@ def capabilities(cfg, db):
             "shorts_privacy": cfg.get("shorts_privacy", "private"),
             "video_reencode_policy": cfg.get("video_reencode_policy", "preserve"),
             "kick_vod_watch_enabled": cfg.get("kick_vod_watch_enabled", False),
-            "kick_vod_watch": watch_status(cfg, db)}
+            "kick_vod_watch": watch_status(cfg, db),
+            "workers": db.setting("worker_health") or {}}
 
 
 def enqueue_kick_vod(cfg, db, value):
     from .kick_vod import canonical_url
+    cfg = effective_config(cfg, db)
     url = canonical_url(value)
     slug, _, video_id = urlsplit(url).path.strip("/").split("/")
     if cfg["channel_slug"] and slug.casefold() != cfg["channel_slug"].casefold():
@@ -99,8 +103,9 @@ def artifacts(cfg, job):
     return output
 
 
-def create_server(cfg, db, kick=None):
+def create_server(cfg, db, kick=None, channels=None):
     ensure_admin_token(cfg)
+    channels = channels or ChannelService(cfg, db)
     kick = kick or Kick(cfg, db)
     transfers = Transfers(cfg, db)
     signing_key = secrets.token_bytes(32)
@@ -196,6 +201,13 @@ def create_server(cfg, db, kick=None):
                     return
                 if path == "/api/status":
                     return self.reply(200, capabilities(cfg, db))
+                if path == "/api/channel":
+                    return self.reply(200, channels.status())
+                if path == "/api/channel/vods":
+                    listing = channels.catalog()
+                    if not listing.get("ok"):
+                        return self.reply(503, {"error": "Kaydedilmiş VOD listesi okunamadı; yeniden denenecek"})
+                    return self.reply(200, listing)
                 if path == "/api/jobs":
                     return self.reply(200, db.list())
                 if path == "/api/streams":
@@ -212,6 +224,9 @@ def create_server(cfg, db, kick=None):
                 self.reply(404, {"error": "Bulunamadı"})
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 pass
+            except Exception as exc:
+                log.error("HTTP okuma: %s", type(exc).__name__)
+                self.reply(503, {"error": "Yerel durum okunamadı; kısa süre sonra tekrar deneyin"})
 
         def media(self, path):
             parts = [unquote(p) for p in path.split("/")]
@@ -277,6 +292,7 @@ def create_server(cfg, db, kick=None):
                 pass
 
         def do_POST(self):
+            path = ""
             try:
                 path = urlsplit(self.path).path
                 if path == "/webhook/kick":
@@ -289,6 +305,10 @@ def create_server(cfg, db, kick=None):
                 if not self.origin_ok():
                     return self.reply(403, {"error": "Geçersiz kaynak"})
                 payload = self.json_body()
+                if path == "/api/channel":
+                    return self.reply(202, channels.save(payload))
+                if path == "/api/channel/scan":
+                    return self.reply(202, channels.request_scan())
                 if path == "/api/session":
                     value = f"{int(time.time()) + 8 * 3600}.{secrets.token_hex(16)}"
                     value += "." + hmac.new(signing_key, value.encode(), hashlib.sha256).hexdigest()
@@ -335,6 +355,10 @@ def create_server(cfg, db, kick=None):
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 pass
 
+            except Exception as exc:
+                log.error("HTTP yazma: %s", type(exc).__name__)
+                self.reply(503, {"error": "İşlem kaydedilemedi; kısa süre sonra tekrar deneyin"})
+
         def log_message(self, fmt, *args):
             # Request URL and bodies may contain secrets; never log them.
             log.debug("HTTP %s", self.command)
@@ -346,42 +370,111 @@ def create_server(cfg, db, kick=None):
     return Server((cfg["bind"], cfg["port"]), Handler)
 
 
+def _processing_loop(channels, db, stop, heartbeat):
+    """The caller holds WorkerLock until this single processing loop stops."""
+    recover_needed = False
+    while not stop.is_set():
+        try:
+            if recover_needed:
+                # A failed terminal DB write may have left the claim running.
+                # Do not strand it or start a second worker after an exception.
+                db.recover()
+                recover_needed = False
+            worked = once(channels.config(), db)
+            heartbeat("processing")
+            if not worked:
+                stop.wait(2)
+        except Exception as exc:
+            recover_needed = True
+            log.error("İş kuyruğu geçici olarak çalıştırılamadı: %s", type(exc).__name__)
+            heartbeat("processing", False, "İş kuyruğu yeniden denenecek")
+            stop.wait(5)
+
+
+def _poll_platforms(current, kick, db, heartbeat):
+    """A Kick outage must not prevent completed YouTube uploads being checked."""
+    if current["kick_client_id"] and current["kick_client_secret"] and current["broadcaster_id"]:
+        try:
+            kick.poll()
+            heartbeat("kick_api")
+        except Exception as exc:
+            log.warning("Kick API durum kontrolü: %s", type(exc).__name__)
+            heartbeat("kick_api", False, "Kick API bağlantısı yeniden kontrol edilecek")
+    try:
+        monitor_processing(current, db)
+        heartbeat("youtube_processing")
+    except Exception as exc:
+        log.warning("YouTube durum kontrolü: %s", type(exc).__name__)
+        heartbeat("youtube_processing", False, "YouTube işleme durumu yeniden kontrol edilecek")
+
+
 def serve(cfg, db, kick):
     with WorkerLock(cfg["data_dir"]):
         db.recover()
-        server = create_server(cfg, db, kick)
+        ensure_admin_token(cfg)
+        channels = ChannelService(cfg, db)
+        server = create_server(cfg, db, kick, channels=channels)
         stop = threading.Event()
+        health, health_times = {}, {}
+        health_lock = threading.Lock()
 
-        def processing_worker():
+        def heartbeat(name, ok=True, message=""):
+            with health_lock:
+                previous = health.get(name, {})
+                now = time.time()
+                if (previous.get("ok") == ok and previous.get("message") == message
+                        and now - health_times.get(name, 0) < 30):
+                    return
+                health[name] = {"ok": ok, "at": now, "message": message}
+                health_times[name] = now
+                try:
+                    db.setting("worker_health", dict(health))
+                except Exception as exc:
+                    log.warning("İşleyici durum kaydı: %s", type(exc).__name__)
+
+        def archive_worker():
+            heartbeat("archive")
             while not stop.is_set():
-                if not once(cfg, db):
-                    stop.wait(2)
+                try:
+                    result = channels.run_if_due()
+                    if result is not None:
+                        heartbeat("archive", result.get("ok", False),
+                                  result.get("message", "") if not result.get("ok") else "")
+                except Exception as exc:
+                    log.warning("Kick VOD taraması: %s", type(exc).__name__)
+                    heartbeat("archive", False, "Arşiv kontrolü yeniden denenecek")
+                    stop.wait(5)
+                channels.wake.wait(1)
+                channels.wake.clear()
 
         def source_worker():
-            last_vod_scan = 0.0
+            next_storage = next_platform = 0.0
             while not stop.is_set():
-                if (cfg.get("kick_vod_watch_enabled") and
-                        time.monotonic() - last_vod_scan >= cfg.get("kick_vod_watch_seconds", 300)):
-                    from .vod_watch import watch_once
+                now = time.monotonic()
+                if now >= next_storage:
                     try:
-                        watch_once(cfg, db)
+                        db.resume_space(shutil.disk_usage(cfg["data_dir"]).free)
+                        heartbeat("storage")
                     except Exception as exc:
-                        log.warning("Kick VOD taraması: %s", type(exc).__name__)
+                        log.warning("Disk kontrolü: %s", type(exc).__name__)
+                        heartbeat("storage", False, "Disk bekleyen işler yeniden kontrol edilecek")
                     finally:
-                        last_vod_scan = time.monotonic()
-                if cfg["kick_client_id"] and cfg["kick_client_secret"] and cfg["broadcaster_id"]:
+                        next_storage = time.monotonic() + cfg.get("storage_poll_seconds", 60)
+                if now >= next_platform:
                     try:
-                        kick.poll()
+                        current = channels.config()
+                        _poll_platforms(current, kick, db, heartbeat)
+                        heartbeat("platforms")
                     except Exception as exc:
-                        db.setting("kick_health", {"ok": False, "at": time.time(), "error": type(exc).__name__})
-                        log.warning("Kick bağlantısı: %s", type(exc).__name__)
-                try:
-                    monitor_processing(cfg, db)
-                except Exception as exc:
-                    log.warning("YouTube durum kontrolü: %s", type(exc).__name__)
-                stop.wait(cfg["poll_seconds"])
+                        log.warning("Platform durum kontrolü: %s", type(exc).__name__)
+                        heartbeat("platforms", False, "Platform bağlantısı yeniden kontrol edilecek")
+                    finally:
+                        next_platform = time.monotonic() + cfg["poll_seconds"]
+                stop.wait(min(1, cfg["poll_seconds"], cfg.get("storage_poll_seconds", 60)))
 
-        workers = [threading.Thread(target=processing_worker), threading.Thread(target=source_worker)]
+        workers = [threading.Thread(target=_processing_loop, args=(channels, db, stop, heartbeat), name="vod-processing"),
+                   threading.Thread(target=archive_worker, name="vod-archive"),
+                   threading.Thread(target=source_worker, name="vod-platforms")]
         for worker in workers:
             worker.start()
         print(f"VOD Studio: http://{cfg['bind']}:{server.server_port}")
@@ -392,6 +485,7 @@ def serve(cfg, db, kick):
             pass
         finally:
             stop.set()
+            channels.wake.set()
             server.server_close()
             # Hold process lock until work ceases; a second server must not
             # recover a job while its old worker is still writing/uploading.
@@ -440,12 +534,14 @@ def main():
     elif a.cmd == "subscribe":
         print(json.dumps(kick.subscribe(), ensure_ascii=True, indent=2))
     elif a.cmd == "scan-vods":
-        from .vod_watch import watch_once
-        print(json.dumps(watch_once(dict(cfg, kick_vod_watch_enabled=True), db), ensure_ascii=True, indent=2))
+        channels = ChannelService(cfg, db)
+        channels.request_scan()
+        print(json.dumps(channels.run_if_due(), ensure_ascii=True, indent=2))
     elif a.cmd == "once":
         with WorkerLock(cfg["data_dir"]):
             db.recover()
-            once(cfg, db)
+            db.resume_space(shutil.disk_usage(cfg["data_dir"]).free)
+            once(effective_config(cfg, db), db)
     elif a.cmd == "jobs":
         print(json.dumps(db.list(), ensure_ascii=True, indent=2))
     elif a.cmd == "doctor":

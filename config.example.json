@@ -1,5 +1,6 @@
 {
   "channel_slug": "",
+  "kick_channel_url": "",
   "broadcaster_id": 0,
   "dry_run": true,
   "privacy": "private",
@@ -22,6 +23,9 @@
   "kick_vod_timeout_seconds": 43200,
   "kick_vod_watch_enabled": false,
   "kick_vod_watch_seconds": 300,
+  "kick_vod_import_existing": true,
+  "kick_vod_scan_limit": 200,
+  "storage_poll_seconds": 60,
   "video_reencode_policy": "preserve",
   "video_crf": 18,
   "ai_enabled": false,
