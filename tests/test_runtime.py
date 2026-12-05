@@ -108,14 +108,17 @@ class RuntimeTests(unittest.TestCase):
                 self.assertIsNone(self.db.claim())
         self.assertEqual(self.db.get(jid)["attempts"], 0)
 
-    def test_corrupt_record_needs_explicit_unversioned_repair(self):
+    def test_corrupt_record_needs_paused_repair_before_explicit_resume(self):
         self.raw_setting("null")
-        with self.assertRaises(ValueError):
-            runtime.save(self.cfg, self.db, {"paused": False, "expected_revision": 0})
-        repaired = self.pause(False)
+        for payload in ({"paused": False, "expected_revision": 0}, {"paused": False}):
+            with self.assertRaises(ValueError):
+                runtime.save(self.cfg, self.db, payload)
+        repaired = runtime.save(self.cfg, self.db, {"paused": True, "expected_revision": 0})
         self.assertFalse(repaired["configuration_error"])
-        self.assertFalse(repaired["paused"])
+        self.assertTrue(repaired["paused"])
         self.assertEqual(repaired["revision"], 1)
+        resumed = runtime.save(self.cfg, self.db, {"paused": False, "expected_revision": 1})
+        self.assertFalse(resumed["paused"])
 
     def test_unreadable_database_fails_closed_without_exposing_internal_error(self):
         with patch.object(self.db, "conn", side_effect=OSError("PRIVATE DATABASE PATH")):

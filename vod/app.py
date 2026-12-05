@@ -632,7 +632,14 @@ def main():
     cfg = load(a.config)
     db, kick = DB(cfg["data_dir"]), None
     if a.cmd in ("pause", "resume"):
-        print(json.dumps(runtime.save(cfg, db, {"paused": a.cmd == "pause"}), ensure_ascii=True, indent=2))
+        change = {"paused": a.cmd == "pause"}
+        if a.cmd == "pause" and runtime.status(cfg, db)["configuration_error"]:
+            change["expected_revision"] = 0
+        try:
+            saved = runtime.save(cfg, db, change)
+        except ValueError as exc:
+            p.exit(2, str(exc) + "\n")
+        print(json.dumps(saved, ensure_ascii=True, indent=2))
         return
     # The server retains the original channel/broadcaster binding; its channel
     # service supplies fresh snapshots for each worker operation.

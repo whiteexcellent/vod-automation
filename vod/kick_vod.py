@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urldefrag, urlsplit
 
-from .errors import Blocked, Paused, Retry, SourceNotReady
+from .errors import Blocked, Paused, Retry, SourceNotReady, WaitingForSpace
 from .media import atomic_json, check_space, clean_text, probe, sha256, storage_wait
 from .runtime import require_active
 
@@ -306,9 +306,10 @@ def _disk_full(exc):
 
 
 def _error(exc):
-    # yt-dlp may wrap a callback exception; preserve a cooperative pause rather
-    # than converting it into a permanent block or a network retry.
-    pending, seen, not_ready = [exc], set(), None
+    # yt-dlp may wrap callback exceptions. Preserve typed control-flow causes;
+    # a pause outranks storage/source waits, which outrank a network retry.
+    pending, seen, deferred = [exc], set(), {}
+    priority = (WaitingForSpace, SourceNotReady, Retry)
     while pending and len(seen) < 32:
         current = pending.pop()
         if not isinstance(current, BaseException) or id(current) in seen:
@@ -316,14 +317,17 @@ def _error(exc):
         seen.add(id(current))
         if isinstance(current, Paused):
             return current
-        if isinstance(current, SourceNotReady):
-            not_ready = current
+        for kind in priority:
+            if isinstance(current, kind):
+                deferred.setdefault(kind, current)
+                break
         pending.extend(getattr(current, name, None) for name in ("__cause__", "__context__", "cause"))
         original = getattr(current, "exc_info", None)
         if isinstance(original, tuple) and len(original) == 3:
             pending.append(original[1])
-    if not_ready is not None:
-        return not_ready
+    for kind in priority:
+        if kind in deferred:
+            return deferred[kind]
     if isinstance(exc, (Blocked, Retry)):
         return exc
     message = str(exc).lower()

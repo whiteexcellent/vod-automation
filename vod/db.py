@@ -189,13 +189,25 @@ class DB:
         with self.conn() as c:
             c.execute("UPDATE jobs SET state='retry',next_at=0 WHERE state='running'")
 
-    def finish(self, jid, state, error=None, result=None, delay=0, expected_states=None):
+    def finish(self, jid, state, error=None, result=None, delay=0, expected_states=None, expected_snapshot=None):
+        """Commit a terminal/poll result only while its optional snapshot is current.
+
+        Polling runs independently of uploads. State alone is insufficient:
+        a requeued job can return to 'uploaded' with additional videos before
+        an older status response arrives. Compare the exact stored JSON too,
+        without assuming that existing/direct-SQL writers use our formatting.
+        """
         with self.conn() as c:
             sql = "UPDATE jobs SET state=?,error=?,result=COALESCE(?,result),next_at=?,updated=?,wait_info=NULL WHERE id=?"
             params = (state, error, _json(result) if result is not None else None, time.time() + delay, time.time(), jid)
             if expected_states:
                 sql += " AND state IN (" + ",".join("?" for _ in expected_states) + ")"
                 params += tuple(expected_states)
+            if expected_snapshot is not None:
+                if not isinstance(expected_snapshot, dict) or set(expected_snapshot) != {"state", "result", "review"}:
+                    raise ValueError("Invalid processing snapshot")
+                sql += " AND state IS ? AND result IS ? AND review IS ?"
+                params += tuple(expected_snapshot[key] for key in ("state", "result", "review"))
             if not c.execute(sql, params).rowcount:
                 return False
             c.execute("INSERT INTO job_logs(job_id,at,stage,message) VALUES(?,?,?,?)",
@@ -276,13 +288,16 @@ class DB:
             row = c.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
         if not row:
             return None
+        return self._decoded_job(row, public=public)
+
+    def _decoded_job(self, row, public=False):
         d = dict(row)
         for key in ("result", "review", "wait_info"):
             d[key] = json.loads(d[key]) if d[key] else None
         if public:
             for key in ("source", "fingerprint", "source_signature"):
                 d.pop(key, None)
-            d["metadata_locked"] = self.metadata_locked(jid)
+            d["metadata_locked"] = self.metadata_locked(d["id"])
         return d
 
     @staticmethod
@@ -325,9 +340,16 @@ class DB:
 
     def due_processing(self, limit=100):
         with self.conn() as c:
-            rows = c.execute("""SELECT id FROM jobs WHERE state IN ('uploaded','processing')
+            rows = c.execute("""SELECT * FROM jobs WHERE state IN ('uploaded','processing')
                 AND next_at<=? ORDER BY next_at,created LIMIT ?""", (time.time(), limit)).fetchall()
-        return [self.get(r["id"], public=True) for r in rows]
+        jobs = []
+        for row in rows:
+            job = self._decoded_job(row, public=True)
+            # Internal only: get()/list() and their public API payloads never
+            # expose this token. Snapshot and decoded result share one SQL read.
+            job["_processing_snapshot"] = {key: row[key] for key in ("state", "result", "review")}
+            jobs.append(job)
+        return jobs
 
     def logs(self, jid):
         with self.conn() as c:
@@ -364,8 +386,12 @@ class DB:
             raise ValueError("Kapak için kayıtlı bir görsel kimliği gerekli")
         if title is not _UNSET:
             title = " ".join(title.split()).strip()
-            if not 1 <= len(title) <= 100 or "<" in title or ">" in title:
-                raise ValueError("Başlık 1–100 karakter olmalı")
+            if not 1 <= len(title) <= 100 or "<" in title or ">" in title or any(ord(char) < 32 for char in title):
+                raise ValueError("Başlık 1–100 karakter olmalı; açı parantezi veya kontrol karakteri içeremez")
+            try:
+                title.encode("utf-8")
+            except UnicodeError:
+                raise ValueError("Başlık metni geçersiz") from None
         if description is not _UNSET and len(description.encode("utf-8")) > 4900:
             raise ValueError("Açıklama çok uzun")
         with self.conn() as c:

@@ -1,8 +1,8 @@
-# VOD Automation Studio — 0.5.0 geliştirme sürümü
+# VOD Automation Studio — 0.5.1 geliştirme sürümü
 
 Kick kanal bağlantısından erişilebilen herkese açık FiveM RP VOD'larını bulup sıraya alan, tamamlanan kaydı en yüksek uygun kaynak biçiminde indiren ve seçilen başlık/kapakla YouTube'a **Gizli (`private`)** yükleyen hibrit sistem. Bu kurulumun kaynağı `https://kick.com/jantoo`, hedefi `https://www.youtube.com/@imjanto`dur. Moderatörün bilgisayarında OBS kaydı bulunması gerekmez; yayıncı tarafındaki OBS ajanı ek kaynak olarak kullanılabilir. Shorts hazırlama ve yükleme ayrıca açılabilen işlevlerdir.
 
-**Durum:** V1–V6 akışını kapsayan geliştirme sürümüdür. Değişiklikler Windows reposuna birleştirildi; tam çevrimdışı kontrol 332 başarılı Python testi, 54 panel mantık kontrolü ve 59 Chrome senaryosuyla geçti. Windows izinlerine bağlı 3 sembolik bağlantı testi atlandı; bunlar Linux kontrolünde geçti. Güncel kanıt ve sınırlar [docs/QA.md](docs/QA.md) içindedir. Gerçek uzun VOD'un YouTube'a uçtan uca aktarımı, YouTube hesap bağlantısı ve isteğe bağlı gerçek OBS oturumu henüz doğrulanmadı.
+**Durum:** V1–V6 akışını kapsayan geliştirme sürümüdür. 0.5.1, üç bağımsız incelemenin ve medya dosyası denetiminin doğruladığı yedi hatayı düzeltir: eski yükleme sonucu, indirici hata türleri, kaydedilmemiş inceleme, kanal sürüm çakışması, bozuk duraklatma kaydı, geçersiz başlık ve kapak dosyası bağlantıları. Bulgular [docs/AUDIT-0.5.1.md](docs/AUDIT-0.5.1.md), güncel Windows/Linux sonuçları ve atlamalar [docs/QA.md](docs/QA.md) içindedir. Gerçek uzun VOD'un YouTube'a uçtan uca aktarımı, YouTube hesap bağlantısı ve isteğe bağlı gerçek OBS oturumu henüz doğrulanmadı.
 
 **6 Aralık 2026 çalışma kararı:** Kısıtlı internet ve disk nedeniyle gerçek kanal taraması, VOD indirme, yükleme ve model indirme denemeleri ertelendi. Yerel kurulumda servis durduruldu ve duraklatma kaydedildi; son doğrulamada 19 alan bekleyen iş korunuyordu. Pazartesi veya başka bir tarihte otomatik devam kuralı yoktur. `config.jantoo.example.json` duraklatılmış başlar. Daha sonraki kısa/düşük çözünürlüklü denemelerin planı [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) içindedir; üretim kalitesi ayarları korunur.
 
@@ -100,7 +100,7 @@ Paneldeki **YouTube yükleme tercihleri** alanında varsayılan başlık şablon
 
 Kapak için üretilen görsel veya kullanıcının seçtiği tek kareli JPEG/PNG kullanılabilir. **Bu uygulamanın sınırı 2 MiB'dır**; dosya gerçekten JPEG/PNG olmalı, bir kenarı 8192 pikseli ve toplamı 16 milyon pikseli aşmamalıdır. Bu sınırlar uygulamaya aittir; güncel YouTube API sınırıyla aynı olduğu varsayılmaz. Geçerli özel görselin baytları korunur, sessizce küçültülmez. Dosyayı seçmek yerel varlığı hazırlar; varsayılan olarak kullanılabilmesi için **Tercihleri kaydet** adımı tamamlanır.
 
-İlk yüklemeden önce bir işin inceleme alanında başlığı ve kapağı ayrıca değiştirilebilir. Yükleme başladığında o işin tercihleri sabitlenir; yeniden deneme başka bir başlık/kapakla yeni video oluşturmaz. Özel kapak aktarımı başarısız olursa mevcut YouTube video kimliği korunarak kapak aşaması tekrar denenir. Panel, daha önce YouTube'a gönderilmiş başlık/açıklamayı uzaktan düzenleyen bir editör değildir.
+İlk yüklemeden önce bir işin inceleme alanında başlığı ve kapağı ayrıca değiştirilebilir. Kaydedilmemiş inceleme değişikliği varken yeniden deneme veya yüklemeye gönderme kapalıdır; önce inceleme kaydedilir. Yükleme başladığında o işin tercihleri sabitlenir; yeniden deneme başka bir başlık/kapakla yeni video oluşturmaz. Özel kapak aktarımı başarısız olursa mevcut YouTube video kimliği korunarak kapak aşaması tekrar denenir. Panel, daha önce YouTube'a gönderilmiş başlık/açıklamayı uzaktan düzenleyen bir editör değildir.
 
 VOD ve etkinleştirilmiş Shorts yüklemeleri API'ye açıkça `privacyStatus=private` gönderir. Panelde görünen **Gizli (private)** hedefi otomatik herkese açık yayına çevrilmez. YouTube hesabı, kanal doğrulaması, özel kapak/uzun video uygunluğu ve gelecekteki etkinleştirme sırası: [docs/YOUTUBE_SETUP.md](docs/YOUTUBE_SETUP.md).
 
@@ -108,7 +108,7 @@ VOD ve etkinleştirilmiş Shorts yüklemeleri API'ye açıkça `privacyStatus=pr
 
 Paneldeki **İşlemleri duraklat** düğmesi genel durumu veritabanına kaydeder. Uygulamanın yeniden başlaması bu seçimi kaldırmaz. **İnternet işlemlerini aç** düğmesi açıkça kullanılana kadar yeni kanal sorguları, indirmeler, YouTube kontrolleri/yüklemeleri, OAuth yetkilendirmesi ve ajan aktarımları bekler. Yerel kuyruk/katalog görüntüleme, başlık/kapak tercihleri, iş incelemesi ve kanal ayarlarını kaydetme kullanılabilir.
 
-Duraklatma iş birliğine dayalıdır: başlamış bir HTTP çağrısı veya FFmpeg aşaması ilk uygun kontrol noktasına kadar sürebilir. Mevcut parça ve doğrulanmış çıktılar korunur. Duraklatma hata denemesi sayılmaz; bekleyen tarama isteği kaybolmaz. Ayar bozuksa işlemler güvenli biçimde kapalı tutulur. Zamanla otomatik devam yoktur.
+Duraklatma iş birliğine dayalıdır: başlamış bir HTTP çağrısı veya FFmpeg aşaması ilk uygun kontrol noktasına kadar sürebilir. Mevcut parça ve doğrulanmış çıktılar korunur. Duraklatma hata denemesi sayılmaz; bekleyen tarama isteği kaybolmaz. Ayar bozuksa işlemler güvenli biçimde kapalı tutulur. Panelde **Duraklatma ayarını onar** seçimi geçerli bir duraklatılmış kayıt oluşturur; internet işlemlerini açmak daha sonraki ayrı devam eylemidir. Zamanla otomatik devam yoktur.
 
 | Seçim | Etkisi |
 | --- | --- |

@@ -1,4 +1,4 @@
-# Geliştirme kararı ve devam kaydı — 0.5.0
+# Geliştirme kararı ve devam kaydı — 0.5.1
 
 Tarih: 6 Aralık 2026, Europe/Istanbul.
 
@@ -7,6 +7,16 @@ Tarih: 6 Aralık 2026, Europe/Istanbul.
 Kullanıcının disk alanı sınırlı; yüksek hızlı bağlantısı pazartesiye kadar olmayacak. Gerçek denemeleri şu anda yapmak istemiyor. Sonraki gerçek denemeler kısa ve düşük çözünürlüklü örneklerle yapılmalı. Bu istek mevcut tam yayınların kalite ayarını düşürme veya pazartesi kendiliğinden çalıştırma izni değildir.
 
 Gerçek Kick liste/metadata sorgusu, VOD indirme, YouTube yükleme, model indirme veya yeni paket/tarayıcı kurulumu bu geliştirme turunun kapsamı dışındadır. İzin verilen geliştirme doğrulaması: SQLite, loopback HTTP, sahte platform/model yanıtları ve küçük yerel FFmpeg örnekleri. `automation_paused=true` ve `dry_run=true` korunur; otomatik pazartesi devamı veya başka bir takvim görevi yoktur.
+
+## 0.5.1 bağımsız eleştirmen denetimi
+
+Denetim temiz Windows kaydı `2c22682a7e6ce84b78b65df9c8ea37224e317b8b` ve onunla doğrulanmış 65 kaynak dosyası üzerinden başladı. Üç ayrı incelemeci yayınlama/durum geçişlerini, VOD alımı/kuyruğunu ve panel/API akışlarını ele aldı. Medya dosyası denetimi ve değişikliklerin karşı incelemesi ayrıca yapıldı.
+
+Yedi somut başlangıç hatası tekrar üretildi ve düzeltildi: eski durum sorgusunun yeni Shorts sonucunu ezmesi, indiricinin disk/geçici hata türlerini kaybetmesi, kaydedilmemiş incelemeyle yeniden deneme, eski kanal sekmesinin yeni ayarı ezmesi, bozuk runtime kaydının yanlış görünmesi ve onarım eksikliği, geçersiz başlığın geç kabulü, kapak oluştururken mevcut dosya bağlantısını izleme. Karşı inceleme yeni reset eyleminde oturum kapanınca busy durumunun takılı kalmasını da yakaladı; teslimden önce düzeltildi. Gerçek platformlara bağlanmadan kanıt üretildi.
+
+Kaynak/test değişiklikleri Windows reposuna mevcut içerikle eşleşen yamalarla uygulandı. Ayrıntılı bulgular [AUDIT-0.5.1.md](AUDIT-0.5.1.md), son bütünleşik doğrulama [QA.md](QA.md), ham sonuçlar `QA_REPORT.json` ve `QA_REPORT-0.5.1-cloud.json` içindedir. 0.5.0 sonucu `QA-0.5.0.md` / `QA_REPORT-0.5.0.json` olarak korunur; aşağıdaki önceki geliştirme kayıtları yeni test sonucu sayılmaz.
+
+0.5.1 kaynaklarıyla gerçek yerel durum yeniden okundu: `paused=true`, `revision=1`, `configuration_error=false`, `dry_run=true`, `privacy=private`, kalite politikası `preserve`, 19 `waiting_space` işi ve kapalı 8787 portu. OAuth istemci/token dosyası, hedef kanal kimliği ve kitle seçimi henüz yapılandırılmadı. Bu okuma yeni indirme veya yükleme başlatmadı.
 
 ## Yayıncının 0.5 için netleştirdiği akış
 
@@ -42,7 +52,7 @@ Ardından bir dosya yazma isteği ve salt okuma denemeleri MCP zaman aşımı d�
 
 Bağlantı kesintisinden sonra son doğrulanmış 0.3 kaynak paketi ayrı bir çalışma kopyasına alındı. Duraklatma, panel, ağ kontrol noktaları, döküm bütünlüğü ve çevrimdışı test değişiklikleri korunmuş uygulama sözleşmeleriyle yeniden oluşturuldu. 0.5 adayı bu kaynak üzerinde yayıncının başlık/kapak ve gizli yükleme gereksinimlerini ekler. Bazı dosyalar önceki kayıtlarla byte düzeyinde aynı değildir; bu kopya Windows çalışma ağacının birebir yedeği diye sunulmaz.
 
-Kaynak kopyasının kontrolleri ile Windows kurulumunun doğrulanması ayrı sonuçlardır. 0.5 kaynakları artık Windows reposuna birleştirilmiştir. Linux'ta 335 testin 330'u, Windows'ta 335 testin 332'si geçti; ortama bağlı atlamalar ayrı raporlandı. Windows'ta ayrıca 54 panel mantık kontrolü ve 59 gerçek Chrome senaryosu geçti. Güncel kanıt [QA.md](QA.md), Windows ham sonucu `QA_REPORT.json`, Linux ham sonucu `QA_REPORT-0.5-cloud.json` içindedir; 0.3/0.4 raporları geçmiş kanıttır.
+Kaynak kopyasının kontrolleri ile Windows kurulumunun doğrulanması ayrı sonuçlardır. Önceki 0.5.0 birleştirmesinde Linux'ta 335 testin 330'u, Windows'ta 335 testin 332'si geçti; ortama bağlı atlamalar ayrı raporlandı. O sürümde ayrıca 54 panel mantık kontrolü ve 59 gerçek Chrome senaryosu geçti. Bu geçmiş kanıt [QA-0.5.0.md](QA-0.5.0.md), `QA_REPORT-0.5.0.json` ve `QA_REPORT-0.5-cloud.json` içindedir. 0.5.1'in son sonucu güncel [QA.md](QA.md) içindedir.
 
 ## Kalıcı duraklatmanın davranışı
 
@@ -65,7 +75,7 @@ Bir işi duraklatmak hata denemesi tüketmez. Depolama beklemesi, yükleme aşam
 
 Bu listenin varlığı gerçek denemeyi başlatmaz. Takvim görevi veya otomatik pazartesi devamı oluşturulmadı.
 
-## Tamamlanan yerel birleştirme ve kalan işler
+## Önceki yerel birleştirme ve kalan gerçek işler
 
 Windows kaynakları karşılaştırıldı ve birleştirildi. Kurulu bağımlılıklarla `tools/verify.py --offline --browser` çıkış kodu 0 ile tamamlandı; yeni paket, model veya tarayıcı indirilmedi. Python testleri ve Chrome kontrolünde beklenmeyen dış ağ girişimi yoktur. Gerçek kuyruk son yerel uygulama okumasında hâlâ 19 `waiting_space` işinden oluşmaktadır; `paused=true`, `revision=1`, `dry_run=true`, `privacy=private` ve `video_reencode_policy=preserve` korunmuştur. Ana servis başlatılmadı; 8787 portu kapalıdır.
 

@@ -422,7 +422,7 @@ def monitor_processing(cfg, db):
                 if any(s in ("rejected", "missing") for s in states):
                     state, error = "blocked", "YouTube videoyu işleyemedi veya video bulunamadı; Studio'yu kontrol edin"
                 db.finish(job["id"], state, error=error, result=result, delay=cfg["processing_poll_seconds"],
-                          expected_states=("uploaded", "processing"))
+                          expected_states=("uploaded", "processing"), expected_snapshot=job["_processing_snapshot"])
             except Paused:
                 return
             except (Retry, requests.RequestException) as exc:
@@ -433,8 +433,10 @@ def monitor_processing(cfg, db):
                 else:
                     delay = cfg["processing_poll_seconds"]
                 db.finish(job["id"], "processing", "YouTube işlem durumu yeniden kontrol edilecek",
-                          result=result, delay=delay, expected_states=("uploaded", "processing"))
+                          result=result, delay=delay, expected_states=("uploaded", "processing"),
+                          expected_snapshot=job["_processing_snapshot"])
             except Blocked as exc:
-                db.finish(job["id"], "blocked", str(exc), result=result, expected_states=("uploaded", "processing"))
+                db.finish(job["id"], "blocked", str(exc), result=result, expected_states=("uploaded", "processing"),
+                          expected_snapshot=job["_processing_snapshot"])
     finally:
         yt.close()

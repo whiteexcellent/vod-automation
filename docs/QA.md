@@ -1,95 +1,101 @@
-# Doğrulama raporu — VOD Automation Studio 0.5.0
+# Doğrulama raporu — VOD Automation Studio 0.5.1
 
-Tarih: **6 Aralık 2026**, Europe/Istanbul. Bulut kontrolü **01:50:38**'de (`2026-12-05T22:50:38.963365+00:00`), Windows kontrolü **01:51:55**'te (`2026-12-05T22:51:55Z`) başladı.
+Tarih: **6 Aralık 2026**, Europe/Istanbul. Son Linux kontrolü **02:19:14**'te, Windows kontrolü **02:19:22**'de başladı. UTC başlangıçları ham JSON raporlarında saklanır.
 
-## Sonuç ve kurulum durumu
+## Sonuç
 
-0.5 adayı; tamamlanan herkese açık Kick VOD'unu otomatik keşfetme, seçilen başlık/kapakla YouTube'a **Gizli (`private`)** yükleme ve kesintilerde aynı video kimliğiyle devam etme gereksinimleri için genişletildi. Hedef kaynak `jantoo`, hedef YouTube kanalı `@imjanto`dur. Hesabın gerçekten bağlandığı veya uzun VOD aktarımının doğrulandığı iddia edilmez.
+Üç bağımsız eleştirmen ve medya dosyası incelemesi, temiz 0.5.0 kaydı `2c22682a7e6ce84b78b65df9c8ea37224e317b8b` üzerinde **7 somut hata** doğruladı. Bu hatalar düzeltildi ve etkilerini tekrar üreten regresyonlar eklendi. Karşı incelemenin yeni reset eyleminde yakaladığı oturum kilidi sorunu da teslimden önce kapatıldı. Etki, öncelik ve düzeltmeler [AUDIT-0.5.1.md](AUDIT-0.5.1.md) içindedir.
 
-Windows çalışma alanı bağlantısı geri geldi ve kaynak/panel değişiklikleri yerel repoya birleştirildi. **Windows'ta tam `tools/verify.py --offline --browser` kontrolü çıkış kodu 0 ile geçti:** 332 başarılı Python testi, 54 panel mantık kontrolü ve 59 Chrome senaryosu. Masaüstü/mobil görüntüler elle incelendi. Görsel incelemede saptanan eski duraklatma başarı mesajı düzeltildikten sonra etkilenen 54 mantık ve 59 Chrome kontrolü yeniden geçti. Çevrimdışı sonuçlar gerçek platform doğrulamasından ayrıdır.
+**Windows'taki `tools/verify.py --offline --browser` komutu çıkış kodu 0 ile tamamlandı.** Linux'taki son `tools/verify.py --offline` kontrolü de çıkış kodu 0 verdi. Tam kontrolün ardından yalnızca rapor ve geliştirme belgeleri düzenlendi; doğrulanmış uygulama/test kaynakları değiştirilmedi.
 
-Kullanıcının internet/disk sınırı devam ediyor. Gerçek Kick/YouTube/model denemeleri ertelenmiştir; yeni paket, model veya tarayıcı kurulumu yapılmadı. Pazartesi veya başka bir tarihte otomatik devam kuralı yoktur.
-
-## Bulut ortamındaki tamamlanan çevrimdışı kontrol
-
-Ortam: Linux, Python **3.13.5**; kurulu yerel bağımlılıklar. Birleşik kontrol `tools/verify.py --offline`, Python alt kontrolü `tools/offline_check.py`, panel kontrolü `node tests/test_panel.mjs --logic-only` kullanır.
-
-| Kontrol | Gerçek sonuç | Kapsam |
+| Kontrol | Windows | Linux |
 | --- | --- | --- |
-| Python test paketi | **335 test; 330 başarılı, 5 atlandı; 0 hata, 0 başarısızlık** | SQLite, loopback HTTP, kontrollü servis/model yanıtları ve küçük yerel medya örnekleri |
-| Panel mantığı | **54 kontrol başarılı** | Kanal, kuyruk, duraklatma, yayın tercihleri, kapak, iş incelemesi ve eşzamanlı yanıtlar |
-| Beklenmeyen dış ağ girişimi | **0** | Python test süreci ve korumalı alt süreçleri |
-| Ağ korumasının kendi olumsuz denemeleri | **6 beklenen engelleme; başarılı** | DNS, TCP, UDP, izinsiz süreç, Python başlangıç korumasını aşma ve korumalı alt süreçte dış DNS |
-| Bulutta gerçek tarayıcı görünümü | **Çalıştırılmadı** | Panel sonucu `logic-only` kapsamındadır |
-| Native Windows tam kontrolü | **Geçti; aşağıda ayrı raporlandı** | Kurulu Chrome ile çevrimdışı kontrol |
+| Python paketi | **349 test; 344 başarılı, 5 atlandı** | **349 test; 344 başarılı, 5 atlandı** |
+| Python başarısızlık / hata | **0 / 0** | **0 / 0** |
+| Panel mantığı | **54 kontrol + 4 denetim regresyon grubu başarılı** | **54 kontrol + 4 denetim regresyon grubu başarılı** |
+| Gerçek Chrome | **59 senaryo grubu başarılı** | Çalıştırılmadı |
+| Beklenmeyen dış ağ girişimi | **Python 0; Chrome 0** | **Python 0** |
+| Ağ korumasının kendi denemeleri | **6 beklenen engelleme; başarılı** | **6 beklenen engelleme; başarılı** |
 
-Python kontrol adımı 13,745 saniye, panel mantığı 0,117 saniye sürdü. Atlanan testler başarılı sayılmadı: **üçü Google OAuth SDK**, **ikisi yt-dlp** bağımlılığının bu ortamda bulunmamasından kaynaklandı. Bu beş kontrol Windows'taki kurulu bağımlılıklarla çalıştı; native atlamalar aşağıda belirtilen farklı üç dosya sistemi kontrolüdür.
+Aynı sayıdaki atlamalar farklı testlerdir; başarılı test sayısına katılmadı. Windows'un atladığı dosya sistemi kontrolleri Linux'ta, Linux'un atladığı SDK/adaptör kontrolleri Windows'ta çalıştı. Sonuçlar toplanıp iki katı kadar farklı test varmış gibi sunulmaz.
 
-Ham kanıt: [QA_REPORT-0.5-cloud.json](QA_REPORT-0.5-cloud.json). Önceki sürüm kanıtları [QA-0.4.0.md](QA-0.4.0.md), [QA_REPORT-0.4.0.json](QA_REPORT-0.4.0.json) ve [QA-0.3.0.md](QA-0.3.0.md) içinde korunur; yeni sürüm için yeniden yapılmış test sayılmaz.
+## Ortamlar ve kanıt
 
-## Yeni gereksinimlerin çevrimdışı doğrulaması
+Windows: Windows 11 build 26300, Python 3.12.10 ve önceden kurulu Chrome. Python kontrol adımı 95,094 saniye (paketin kendi süresi 91,408 saniye), panel mantığı 0,422 saniye, Chrome kontrolü 37,375 saniye sürdü.
 
-### Tamamlanan VOD'u otomatik alma
+Linux: Python 3.13.5 ve mevcut yerel bağımlılıklar. Python kontrol adımı 14,058 saniye (paketin kendi süresi 13,543 saniye), panel mantığı 0,155 saniye sürdü. Bu ortamda tarayıcı kurulmadı veya çalıştırılmadı.
 
-Kontrollü sağlayıcı yanıtlarıyla canlı veya henüz tamamlanmamış VOD'un medya indirmeden bekletildiği doğrulandı. `waiting_source` beklemesi deneme hakkını tüketmez; hazırlanan sonuç ve iş modu korunur, yeniden kontrol süresi sınırlandırılır. Yayın bitiş olayı VOD dosyası sağlamaz; doğrulanmış olay keşif için tarama isteği bırakır. Duraklatma veya geçersiz imza yeni keşfi başlatamaz.
+Ham kanıt: Windows [QA_REPORT.json](QA_REPORT.json), Linux [QA_REPORT-0.5.1-cloud.json](QA_REPORT-0.5.1-cloud.json). Önceki 0.5.0 raporu [QA-0.5.0.md](QA-0.5.0.md) ve [QA_REPORT-0.5.0.json](QA_REPORT-0.5.0.json) olarak korunur; önceki 0.3/0.4 sonuçları da geçmiş kanıttır.
 
-Mevcut katalog, kayıp yanıt sonrası yinelenme kontrolü, yeniden başlatmada adayların korunması ve sınırlı kuyruk aktarımı regresyon kapsamındadır. Sağlayıcının döndürdüğü liste bütün geçmişin bulunduğu anlamına gelmez; silinmiş, özel, süresi dolmuş veya listelenmeyen kayıtların geri getirildiği iddia edilmez.
+Windows komutunun çıktısını bekleyen bir bağlantı isteği zaman aşımına uğradı. Test tekrar başlatılmadı. Sonradan diskteki 0.5.1 raporu ve aynı komut oturumunun **çıkış kodu 0** sonucu okundu; raporun üç kontrolü de başarılıydı. Bu iletişim gecikmesi test başarısızlığı diye sayılmadı ve sonuç alınmadan başarı iddia edilmedi.
 
-### Seçilen başlık ve kapak
+## 0.5.1'de eklenen hata kanıtları
 
-Kalıcı yayın tercihi; `{source_title}`, `{channel}`, `{date}` şablonları, Türkiye tarih hesabı, Unicode başlık ve 100 karakterlik son başlık sınırıyla kontrol edildi. İş bazındaki değişiklikler atlanan alanları silmez; yalnızca kapak değişikliği seçilmiş veya şablondan gelecek başlığı korur. Kaynak metadata yenilenmesi kullanıcının tercihini ezmez.
+Python paketi 335'ten 349 teste çıktı. Yeni 14 regresyon, aşağıdaki somut riskleri geçici verilerle ele alır:
 
-Özel JPEG/PNG'nin baytları ve algılanan dosya türü korunur. **2 MiB uygulama sınırı**, piksel/kenar sınırları, hareketli/bozuk/uyumsuz görseller, değiştirilmiş varlık, yol dışına çıkma ve sembolik bağlantı durumları kontrol edildi. Bu sınır Google API'nin üst sınırı olarak sunulmaz. Bozuk dosya sessizce başka görselle değiştirilmez.
-
-İlk yükleme sırasında başlık/kapak seçimi sabitlenir; kayıtlı yükleme oturumu farklı metadata ile kullanılmaz. İlk yüklemeden sonra başlık/kapak düzenlemesi kilitlenirken izin verilen Shorts seçimi korunur. Paneldeki kayıp kayıt yanıtı, eski sürüm ve eşzamanlı alan değişikliği durumları ayrıca kontrol edildi.
-
-### Gizli YouTube yüklemesi ve yeniden deneme
-
-Kontrollü YouTube yanıtlarıyla VOD ve etkinleştirilmiş Shorts için açık `private` hedefi doğrulandı. Uzak video `public`/`unlisted` görünürse veya görünürlük bilgisi eksikse özel yükleme akışı tamamlanmış sayılmaz. İşleme başarılı görünse bile eksik VOD parçası veya doğrulanmamış kapak `completed` durumunu engeller.
-
-Kapak hatası ve yeniden başlatma sonrası mevcut video kimliği ve sabitlenmiş tercihler korunur; tekrar deneme aynı VOD'u ikinci kez yüklemez. Kalıcı kapak hatası işi engellerken uzak video kaydını kaybetmez. Gerçek görsel türünden MIME belirlenir ve kapak yanıtının onayı aranır.
-
-Kayıp son yanıt, parçalı yükleme devamı, değişmiş kaynak, yanlış kanal, belirlenmemiş izleyici kitlesi, belirsiz/süresi dolmuş oturum ve eski eksik kayıtlar regresyon kapsamındadır. Gerçek OAuth SDK'ya bağlı üç kontrol bulutta atlandığından gerçek hesap yetkilendirmesi bu sonuçlarla kanıtlanmış değildir. Kurulum sırası ve resmî gereksinimler: [YOUTUBE_SETUP.md](YOUTUBE_SETUP.md).
-
-### Kalıcı duraklatma ve kaynak bütünlüğü
-
-Duraklatma yeniden başlatmada korunur; bozuk/bilinmeyen durum yeni işlemleri açmaz. Yerel başlık/kapak tercihleri ve inceleme, otomasyon duraklatılmışken kullanılabilir. OAuth, tarama, medya ve yükleme aşamalarındaki kontrol noktaları korunur. Duraklatma deneme bütçesi tüketmez; eski panel yanıtı daha yeni kararı geri çeviremez.
-
-Kaynak/çıktı özetleri, konuşma dökümü ve Shorts önbelleği bütünlüğü, disk bekleme, yükleme kimlikleri ve kesintiden kurtarma mevcut regresyon paketiyle birlikte çalıştırıldı. Üretim kalite politikası `preserve` olarak kalır; düşük kalite örneği gerçek iş kuyruğuna eklenmez. Gerçek Kick görüntüsü veya YouTube'un oluşturduğu görüntü sürümleri bu turda karşılaştırılmadı.
-
-## Native Windows sonucu
-
-Ortam: **Windows 11, build 26300; Python 3.12.10; kurulu Google Chrome**. Komut `tools/verify.py --offline --browser`, çıkış kodu **0**. Python kontrol süreci 75,859 saniye (test paketinin kendi süresi 72,143 saniye), panel mantığı 0,25 saniye, Chrome kontrolü 28,469 saniye sürdü.
-
-| Kanıt | Durum |
+| Alan | Kanıtlanan davranış |
 | --- | --- |
-| Kaynak/panel birleşimi | **Uygulandı**; özel kullanıcı ayarları ve gerçek işler korundu |
-| Python test paketi | **335 test; 332 başarılı, 3 atlandı** |
-| Panel mantığı | **54 kontrol başarılı** |
-| Gerçek Chrome senaryoları | **59 senaryo başarılı**; yerel yapay kayıtlar ve çevrimdışı sınır |
-| Ağ sınırı | **Python: 0 beklenmeyen dış ağ girişimi; Chrome: 0 engellenen dış istek** |
-| Python ağ korumasının kendi denemeleri | **6 beklenen engelleme; başarılı** |
-| Ekran görüntüleri | **Masaüstü/mobil elle incelendi; son mesaj düzeltmesi ayrıca kontrol edildi** |
-| Son native sürüm | **0.5.0** |
-| Son kuyruk okuması | **19 `waiting_space` işi korunuyor** |
-| Duraklatma ve deneme modu | **`paused=true`, `revision=1`, `dry_run=true`** |
-| Görünürlük ve kalite | **`privacy=private`, kalite politikası `preserve`** |
+| Eski YouTube durum sorgusu | Aynı iş arada yeni Shorts yükleyip tekrar `uploaded` olduğunda eski başarı/geçici hata/engellenme yanıtı yeni sonucu ezemez. Ham JSON karşılaştırması biçim farklarıyla da çalışır; iç kontrol alanı public iş yanıtına çıkmaz. |
+| İndirici hata sarmalaması | İlerleme sırasında disk bekleme `waiting_space` olarak ve tüketilmemiş deneme hakkıyla korunur. Geçici süre sınırı yeniden deneme yolunda kalır; kontrol istisnalarının önceliği korunur. |
+| İnceleme API'si | NUL, BEL ve geçersiz UTF-8 surrogate içeren başlık HTTP 400 alır; eski başlık ve inceleme kaydı değişmez. |
+| Kanal sürümü | Eski form yeni kanal ayarını veya kapatılmış takibi tekrar yazamaz. Çakışma sırasında kullanıcı taslağı saklanır. |
+| Runtime onarımı | Bozuk kayıt yalnızca sürüm 0'a bağlı açık duraklatma isteğiyle onarılır. Onarım sonrası da duraklatılmış kalır; normal devam eylemi ayrıdır. CLI `pause` ve `resume` sözleşmesi aynı şekilde korunur. |
+| Üretilen kapak | Mevcut hedef bağlantı reddedilir; eski öngörülebilir geçici bağlantı açılmaz. Kodlama hatası eski kapağı değiştirmez ve yarım geçici dosyayı temizler. |
+
+Panelin dört yeni denetim grubu ana kontrol komutunun içindedir:
+
+1. Kanalın başlangıç sürümünü koruma, çakışmada taslağı saklama ve açıkça kaydedilmiş ayara dönme.
+2. Kaydedilmemiş veya kaydı başarısız olmuş incelemeyle yeniden denemeyi engelleme; ancak başarılı kayıttan sonra kuyruğa alma.
+3. Bozuk runtime durumunu gösterme, eski aktif yanıtları reddetme, duraklatılmış onarım ve ayrı devam eylemi.
+4. Kanal reset/kayıt/tarama isteği sürerken gerçek panel çıkışı ve yeniden bağlantı: eski yanıt yeni oturumun verisini veya busy durumunu değiştiremez.
+
+Bu gruplar gerçek panel JavaScript işlevlerini kontrollü DOM ve fetch yanıtlarıyla çalıştırır. Chrome senaryoları yerel test sunucusunda gerçek tarayıcı davranışını kontrol eder; kanal çakışması/reset, başarısız inceleme sonrası retry ve runtime onarım/devam adımları mevcut senaryo gruplarına eklendi. Sonuçtaki 59 grup etiketi, tek tek bütün assertion sayısı değildir.
+
+## Ortama bağlı atlamalar
+
+Windows hesabı sembolik bağlantı oluşturamadığı için şu beş test atlandı:
+
+- `test_symbolic_link_outputs_are_rejected_when_supported`
+- `test_generated_cover_rejects_link_without_overwriting_target`
+- `test_predictable_old_temporary_link_is_never_followed`
+- `test_reset_never_touches_renamed_final_or_outside_file`
+- `test_symbolic_cover_files_and_directories_are_not_followed_or_overwritten`
+
+Bu beşi Linux'ta başarılıdır. Linux'ta atlanan beş kontrolün üçü Google OAuth SDK, ikisi yt-dlp bağımlılığının bu ortamda bulunmamasındandır; Windows'ta kurulu bağımlılıklarla başarılıdır. Gerçek hesap girişine veya platform erişimine ihtiyaç duyan test yapılmış sayılmaz.
+
+## Görsel kontrol
+
+Windows'ta `data/panel-qa-wPgapY/publishing-paused.png` ve `mobile.png` görüntüleri elle incelendi. Başlık/kapak alanları, kaydedilmiş tercih ve duraklatma metni okunabilir; incelenen ekranlarda yatay taşma gözlenmedi. Siyah kapaklar, 52/53 gibi arşiv sayıları ve örnek yayın başlıkları test verisidir.
+
+Mobil görüntüdeki “İşlemler açık” durumu yalnızca ayrı Chrome test verisine aittir. Gerçek uygulama duraklatılmış kaldı. Bu görüntüler kaynak ZIP'ine eklenmedi; yerel QA klasöründe tutulur.
+
+## Gerçek Windows kurulumunun salt okunur kontrolü
+
+| Alan | Okunan durum |
+| --- | --- |
+| Proje | `C:\Users\zulak\Downloads\vod-automation` |
+| Sürüm | **0.5.1** |
+| Kick / YouTube hedefi | **jantoo / @imjanto** |
+| Gerçek kuyruk | **19 `waiting_space` işi** |
+| Genel duraklatma | **`paused=true`, `revision=1`, `configuration_error=false`** |
+| Deneme modu | **`dry_run=true`** |
+| Görünürlük hedefi | **`private`** |
+| Kaynak kalite politikası | **`preserve`** |
 | Ana servis | **8787 portu kapalı** |
-| YouTube hesap kurulumu | **OAuth, istemci dosyası, kanal kimliği ve izleyici kitlesi seçimi henüz yapılandırılmadı** |
-| Kaynak kayıt kimliği | Teslim mesajında ve kaynak paketinin `RELEASE_MANIFEST.json` dosyasında belirtilir |
+| YouTube kurulum durumu | **İstemci/token dosyası, hedef kanal kimliği ve izleyici kitlesi seçimi eksik** |
 
-Windows'ta atlanan üç test, hesabın sembolik bağlantı oluşturma iznine bağlıdır: `test_symbolic_link_outputs_are_rejected_when_supported`, `test_reset_never_touches_renamed_final_or_outside_file` ve `test_symbolic_cover_files_and_directories_are_not_followed_or_overwritten`. Bu üç kontrol bulutta çalıştı. İki ortamın sonuçları ayrı tutulur; atlamalar başarılı test olarak sayılmaz.
+Özel yapılandırmalar, OAuth dosyaları, sanal ortam ve gerçek kuyruk kaynak yamalarıyla değiştirilmedi. Regresyonlar geçici veritabanı, kontrollü sağlayıcı yanıtları, loopback HTTP ve küçük yerel medya örneklerini kullandı. Gerçek kuyruğa düşük kaliteli örnek eklenmedi. Pazartesi veya başka bir tarihte otomatik devam görevi oluşturulmadı.
 
-İlk Chrome kontrolünün `data/panel-qa-GD0R7H/publishing-paused.png` ve `mobile.png` görüntüleri incelendi. Başlık/kapak alanları masaüstü ve mobilde okunabilir; yatay taşma gözlenmedi. Devam sonrasında kalan eski kanal başarı mesajı düzeltildi. Yalnızca değişen panel için `node tests/test_panel.mjs --logic-only` ve `node tests/test_panel.mjs` yeniden çalıştırıldı: **54/54 ve 59/59 başarılı, dış istek 0, çıkış kodu 0**. Son `data/panel-qa-wd8jC7/mobile.png` görüntüsünde eski duraklatma mesajının kalktığı elle de doğrulandı. Bu takip kontrolü `QA_REPORT.json` içindeki `followup_checks` alanında saklanır; Python paketi UI metin düzeltmesi nedeniyle gereksiz yere tekrarlanmadı.
+## Açık kalan işler ve sınırlar
 
-Görüntülerdeki siyah küçük kapaklar ve kuyruk satırları test verisidir; gerçek yayın/YouTube sonucunu göstermez. Gerçek uygulamanın ayrı yerel okuması, 19 alan bekleyen işin duraklatılmış halde korunduğunu gösterir; test verileri gerçek kuyruğa eklenmedi.
+Bu kontrol gerçek Kick liste/metadata/VOD çağrısı, Google OAuth, YouTube yüklemesi, Whisper model indirmesi veya gerçek OBS oturumu içermedi. Yeni paket, model veya tarayıcı kurulmadı.
 
-## Kontrolün sınırları ve bekleyen gerçek çalışmalar
+İlk gerçek kullanım öncesinde yayıncının hesap bağlantısı, doğru kanal kimliği, izleyici kitlesi seçimi ve son başlık/kapak tercihi tamamlanmalıdır. Kullanıcı hazır olduğunda ayrı veri alanında 30–60 saniyelik, 360p/480p seçeneği ve toplam bayt üst sınırı bulunan küçük gerçek deneme modu hazırlanmalıdır; bu mod henüz uygulanmadı.
 
-Çevrimdışı koruma Python socket/DNS çağrıları ve izin verilen alt süreçleri kapsar; işletim sistemi güvenlik duvarı değildir. Beklenmeyen dış erişim, uygulama hatayı yakalasa bile kontrolü başarısız yapar. Yerel HTTP ve yapay FFmpeg girişleri kullanılabilir. Duraklatma iş birliğine dayalıdır; başlamış çağrı ilk uygun kontrol noktasına kadar sürebilir.
+Windows başlangıç servisi ve otomatik medya temizleme de henüz yoktur. Silinmiş/özel/süresi dolmuş VOD'a erişim ve bütün tarihsel arşivin eksiksiz bulunması garanti edilmez. Sonucu belirsiz YouTube yüklemesinde tekrar video açmak yerine uzlaştırma istemek bilinçli bir davranıştır.
 
-Bu turda gerçek Kick liste/metadata/VOD çağrısı, YouTube OAuth/yüklemesi, Whisper model denemesi veya gerçek OBS oturumu yapılmadı. API genel işleme başarısı, oynatıcıdaki belirli çözünürlüğün hazır olduğunu veya telif/reklam uygunluğunu kanıtlamaz. Üretilen Shorts'un RP bağlamını doğru seçtiği gerçek içerikle değerlendirilmelidir.
+Kaynak kalite politikasının korunması, gerçek Kick ve YouTube görüntülerinin karşılaştırıldığı anlamına gelmez. Uzun süreli bağlantı kesintisi, büyük VOD aktarımı, platformların görüntü işlemesi ve RP bağlamına uygun Shorts seçimi gerçek içerikle ayrıca değerlendirilmelidir.
 
-Kullanıcı hazır olduğunda ayrı veri alanında kısa, 360p/480p ve toplam bayt sınırı olan gerçek örnek modu hazırlanmalıdır; bu mod henüz uygulanmadı. Sonrasında yetkili kanal bağlantısı, seçilen başlık/kapakla küçük bir private yükleme, görüntü karşılaştırması ve uzun süreli aktarım ölçümü ayrıca yapılır. Bu liste otomasyonu açmaz ve takvim görevi oluşturmaz.
+Ağ koruması Python socket/DNS ve izin verilen alt süreçler ile test tarayıcısının isteklerini kapsar; işletim sistemi güvenlik duvarı değildir. Genel duraklatma kontrol noktalarında uygulanır; başlamış çağrının anında kesildiği veya sıfır bayt aktardığı söylenmez.
 
-Çalışma kısıtları ve devam sırası: [DEVELOPMENT.md](DEVELOPMENT.md). Kaynak kalitesinin korunması ve sınırları: [QUALITY.md](QUALITY.md).
+Devam kararı [DEVELOPMENT.md](DEVELOPMENT.md), kalite yaklaşımı [QUALITY.md](QUALITY.md), hesap kurulum rehberi [YOUTUBE_SETUP.md](YOUTUBE_SETUP.md) içindedir. Son yerel Git kaydı teslim mesajında ve kaynak paketinin `RELEASE_MANIFEST.json` dosyasında belirtilir.

@@ -9,7 +9,7 @@ from .errors import Paused
 
 SETTINGS = "runtime_control"
 PAUSED_MESSAGE = "İşlemler duraklatıldı. Kanal taraması, indirme ve yükleme için önce devam ettirin."
-INVALID_MESSAGE = "Duraklatma ayarı okunamıyor; işlemler kapalı tutuluyor. Çalışma ayarını yeniden kaydedin."
+INVALID_MESSAGE = "Duraklatma ayarı okunamıyor; işlemler kapalı tutuluyor. Önce duraklatma ayarını onarın; devam etmek ayrı bir seçimdir."
 _MISSING = object()
 
 
@@ -81,8 +81,10 @@ def save(cfg, db, payload):
     with db.conn() as connection:
         connection.execute("BEGIN IMMEDIATE")
         previous = _state(connection, cfg)
-        if "expected_revision" in payload and (previous["configuration_error"]
-                                                or payload["expected_revision"] != previous["revision"]):
+        if previous["configuration_error"] and not (payload["paused"] is True
+                                                     and payload.get("expected_revision") == 0):
+            raise ValueError("Geçersiz çalışma ayarı önce duraklatılmış olarak onarılmalı")
+        if "expected_revision" in payload and payload["expected_revision"] != previous["revision"]:
             raise ValueError("Çalışma ayarları değişti; sayfayı yenileyip tekrar kaydedin")
         current = {"paused": payload["paused"], "revision": previous["revision"] + 1,
                    "updated_at": time.time()}

@@ -489,7 +489,11 @@ def _fit_title(draw, title):
 def thumbnail(src, out, title):
     """Pick among three frames, then add a legible Turkish title."""
     from PIL import Image, ImageDraw, ImageStat
-    src, out = local_file(src), Path(out).resolve()
+    src, raw_out = local_file(src), Path(out)
+    parent = raw_out.parent
+    if parent.is_symlink() or (hasattr(parent, "is_junction") and parent.is_junction()):
+        raise Blocked("Thumbnail output directory must not be a link")
+    out = artifact_path(parent, raw_out.name)
     out.parent.mkdir(parents=True, exist_ok=True)
     duration = probe(src)["duration"]
     selected = None
@@ -515,8 +519,21 @@ def thumbnail(src, out, title):
     font, lines = _fit_title(draw, title)
     for i, line in enumerate(lines):
         draw.text((42, 553 + i * 66), line, font=font, fill="white", stroke_width=0)
-    tmp = out.with_name(out.stem + ".tmp.jpg")
-    selected.save(tmp, format="JPEG", quality=86, optimize=True)
-    if tmp.stat().st_size >= 2_000_000:
-        selected.save(tmp, format="JPEG", quality=70, optimize=True)
-    tmp.replace(out)
+    fd, temporary = tempfile.mkstemp(prefix=out.stem + ".", suffix=".tmp.jpg", dir=out.parent)
+    tmp = Path(temporary)
+    try:
+        # Write only through the freshly created descriptor. A leftover named
+        # thumbnail.tmp.jpg may be a link and is never opened or replaced.
+        with os.fdopen(fd, "w+b") as handle:
+            selected.save(handle, format="JPEG", quality=86, optimize=True)
+            if handle.tell() >= 2_000_000:
+                handle.seek(0)
+                handle.truncate()
+                selected.save(handle, format="JPEG", quality=70, optimize=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if artifact_path(out.parent, out.name) != out:
+            raise Blocked("Thumbnail output directory changed during preparation")
+        tmp.replace(out)
+    finally:
+        tmp.unlink(missing_ok=True)

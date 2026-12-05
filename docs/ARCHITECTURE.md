@@ -20,7 +20,7 @@
 
 ## Durumlar
 
-Genel duraklatma bir iş durumu değildir. `runtime_control`, `{paused,revision,updated_at}` kaydıyla tüm işçilerin ortak kontrolüdür. SQLite'taki kaydın bulunmaması halinde `automation_paused` dosya ayarı başlangıç değeridir. JSON `null`, bozuk şekil/değer veya okunamayan kayıt işlemleri kapalı tutar. Durumu açıkça yeniden kaydetmek bozuk kaydı onarabilir; eski `expected_revision` ile gelen değişiklik reddedilir.
+Genel duraklatma bir iş durumu değildir. `runtime_control`, `{paused,revision,updated_at}` kaydıyla tüm işçilerin ortak kontrolüdür. SQLite'taki kaydın bulunmaması halinde `automation_paused` dosya ayarı başlangıç değeridir. JSON `null`, bozuk şekil/değer veya okunamayan kayıt işlemleri kapalı tutar. Bozuk kayıt yalnızca `paused=true, expected_revision=0` ile onarılır ve geçerli, duraklatılmış sürüm 1 yazılır. Devam etmek ayrı bir normal güncellemedir; `resume` bozuk kaydı onarıp aynı anda işlemleri açamaz. Panel yapılandırma hatasını sıfır sürümü nedeniyle elemez; eski aktif yanıtların geri gelmesini de engeller.
 
 İş alma ve disk beklemeden kuyruğa döndürme, kendi veritabanı işlemleri içinde duraklatmayı yeniden kontrol eder. İşlenirken gelen `Paused`, işi tekrar sıraya bırakır ve harcanmış denemeyi iade eder; hazırlanmış sonuçlar ile yükleme modu korunur. Duraklatma kontrol noktalarında gerçekleşir. Başlamış HTTP isteği, FFmpeg veya model çağrısı bitene kadar sürebilir. Otomatik zamanlı devam yoktur.
 
@@ -30,13 +30,13 @@ Kaynak açıkça canlı, yaklaşan veya arşivlenmekte olan yayınsa `SourceNotR
 
 Alan yetersizliği ayrı bir `running → waiting_space → queued` geçişidir. `wait_info`, gereken ve görülen boş baytı, ayrılan payı ve sonraki kontrol bilgisini saklar. İşin hazırlık/yükleme modu ve kalıcı çıktıları korunur; alan bekleyen deneme, ağ hata bütçesini azaltmamak için deneme sayacından düşülür. Depolama işçisi varsayılan 60 saniyelik aralıklarla yalnızca yeniden kontrol zamanı gelmiş işleri inceler. Gereken boş alan sağlandığında işi kuyruğa döndürür; medya aşaması kendi alan tahminini tekrar hesaplar. İş için varsayılan bekleme aralığı 300 saniyedir. Dosyalar otomatik silinmez.
 
-YouTube durum kontrolü, eski bir yanıtın yeniden kuyruğa alınmış işi ezmemesi için yalnızca hâlâ `uploaded/processing` durumundaki satırı günceller. Paneldeki 200 kayıt sınırı, sunucunun eski yüklemeleri izlemesini sınırlamaz.
+YouTube durum kontrolü başlangıçta işin ham `state/result/review` değerlerini aynı satırdan alır. Sonuç, geçici hata veya engellenme yazılırken bu üç değer aynı SQL güncellemesinde karşılaştırılır. Böylece iş arada kuyruğa alınıp yeni Shorts yüklenerek tekrar `uploaded` durumuna dönmüş olsa bile eski sorgu yeni sonucu ezemez. Değişmiş satıra yazma reddedilirse günlük veya sonraki kontrol zamanı da değiştirilmez. İç karşılaştırma verisi public iş yanıtına eklenmez. Paneldeki 200 kayıt sınırı, sunucunun eski yüklemeleri izlemesini sınırlamaz.
 
 ## Kanal bağlantısı ve arşiv keşfi
 
 Birincil giriş `https://kick.com/KANAL` veya `https://kick.com/KANAL/videos` bağlantısıdır. Kanal alanı tam VOD bağlantısından ayrıdır. OBS kaydı ve Kick geliştirici hesabı herkese açık arşiv keşfinin koşulu değildir. Özel/abonelik gerektiren kayıtlar ve canlı yayınlar uygun VOD adayları sayılmaz.
 
-`channel_control` ayarı kanal URL'sini, takibin açık/kapalı oluşunu, `import_existing` seçimini ve ayar sürümünü saklar. İlk değerler dosya yapılandırmasından alınır; panelde kaydedilmiş değerler yeniden başlatmada önceliklidir. API kayıt sırasında `config.json` dosyasını yeniden yazmaz. `kick_vod_scan_limit` ve `kick_vod_watch_seconds` dosya yapılandırmasında kalır.
+`channel_control` ayarı kanal URL'sini, takibin açık/kapalı oluşunu, `import_existing` seçimini ve ayar sürümünü saklar. İlk değerler dosya yapılandırmasından alınır; panelde kaydedilmiş değerler yeniden başlatmada önceliklidir. Kanal formu düzenleme başlangıcındaki sürümü koruyup `expected_revision` gönderir; arka plan yenilemesi taslağın sürümünü ilerletmez. Çakışma taslağı silmez; kullanıcı açıkça kaydedilene dönebilir. API kayıt sırasında `config.json` dosyasını yeniden yazmaz. `kick_vod_scan_limit` ve `kick_vod_watch_seconds` dosya yapılandırmasında kalır.
 
 Kanal kaydı veya açık tarama isteği yalnızca kalıcı bir istek oluşturur; HTTP isteği ağ taramasını beklemez. Arşiv işçisi etkin ayarların kopyasıyla çalışır. Tarama sürerken gelen yeni bir ayar/istek eski taramanın tamamlanmasıyla onaylanmış sayılmaz; sonraki kontrol için korunur. Uzun indirme, YouTube yükleme veya medya kodlama arşiv işçisini durdurmaz. Takibi kapatmak gelecekteki periyodik keşfi durdurur; daha önce oluşturulan işleri iptal etmez. Açık tek seferlik tarama, takip kapalıyken de istenebilir.
 
@@ -123,7 +123,7 @@ Kick VOD adaptörü çözünürlük, FPS ve bit hızına göre en yüksek uygun 
 
 ## Kurulumda kalan doğrulama
 
-0.5.0 kaynakları Windows reposuyla birleştirilmiş ve kurulu bağımlılıklarla tam çevrimdışı Python/Chrome kontrolünden geçmiştir. Güncel sonuçlar ve ortam atlamaları `QA.md` içindedir. 0.3/0.4 raporları geçmiş kanıt olarak korunur.
+0.5.1, bağımsız denetimin doğruladığı yedi hatayı düzeltir; ayrıntılar `AUDIT-0.5.1.md` içindedir. Güncel Windows ve Linux sonuçları, ortam atlamaları ve kontrolün sınırları `QA.md` içinde tutulur. 0.3/0.4/0.5.0 raporları geçmiş kanıt olarak korunur.
 
 Gerçek OAuth ve doğru kanal, küçük private video, YouTube işlenme durumu, gerçek RP sesinde aday kalitesi ve disk/aktarım hızına göre uzun süreli uçtan uca deneme hâlâ gerekir. OBS yolu seçilirse gerçek OBS WebSocket oturumu ayrıca doğrulanmalıdır. Herkese açık Jantoo listesi ve VOD metadatası önceki 0.3 çalışmasında alınmıştı; 0.5 çalışmasında yeni platform sorgusu yapılmadı. Gerçek kuyruk duraklatılmıştır; tam VOD'un indirme–hazırlama–YouTube aktarımı henüz tamamlanmadı.
 
