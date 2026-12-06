@@ -1,10 +1,10 @@
-# VOD Automation Studio — 0.5.1 geliştirme sürümü
+# VOD Automation Studio — 0.6.0 geliştirme sürümü
 
 Kick kanal bağlantısından erişilebilen herkese açık FiveM RP VOD'larını bulup sıraya alan, tamamlanan kaydı en yüksek uygun kaynak biçiminde indiren ve seçilen başlık/kapakla YouTube'a **Gizli (`private`)** yükleyen hibrit sistem. Bu kurulumun kaynağı `https://kick.com/jantoo`, hedefi `https://www.youtube.com/@imjanto`dur. Moderatörün bilgisayarında OBS kaydı bulunması gerekmez; yayıncı tarafındaki OBS ajanı ek kaynak olarak kullanılabilir. Shorts hazırlama ve yükleme ayrıca açılabilen işlevlerdir.
 
-**Durum:** V1–V6 akışını kapsayan geliştirme sürümüdür. 0.5.1, üç bağımsız incelemenin ve medya dosyası denetiminin doğruladığı yedi hatayı düzeltir: eski yükleme sonucu, indirici hata türleri, kaydedilmemiş inceleme, kanal sürüm çakışması, bozuk duraklatma kaydı, geçersiz başlık ve kapak dosyası bağlantıları. Bulgular [docs/AUDIT-0.5.1.md](docs/AUDIT-0.5.1.md), güncel Windows/Linux sonuçları ve atlamalar [docs/QA.md](docs/QA.md) içindedir. Gerçek uzun VOD'un YouTube'a uçtan uca aktarımı, YouTube hesap bağlantısı ve isteğe bağlı gerçek OBS oturumu henüz doğrulanmadı.
+**Durum:** 0.6.0, V1–V6 akışına ayrı küçük deneme profili, yerel kurulum kontrolleri, depolama envanteri ve kontrollü çıktı temizleme, isteğe bağlı Windows oturum açılışı desteği ekler. Güncel doğrulama sonuçları ve sınırları [docs/QA.md](docs/QA.md) içindedir; önceki hata denetimi [docs/AUDIT-0.5.1.md](docs/AUDIT-0.5.1.md) olarak korunur. Çevrimdışı kontroller gerçek Kick uyumluluğunu, Google hesap bağlantısını veya uzun VOD'un YouTube'a uçtan uca aktarımını doğrulamaz.
 
-**6 Aralık 2026 çalışma kararı:** Kısıtlı internet ve disk nedeniyle gerçek kanal taraması, VOD indirme, yükleme ve model indirme denemeleri ertelendi. Yerel kurulumda servis durduruldu ve duraklatma kaydedildi; son doğrulamada 19 alan bekleyen iş korunuyordu. Pazartesi veya başka bir tarihte otomatik devam kuralı yoktur. `config.jantoo.example.json` duraklatılmış başlar. Daha sonraki kısa/düşük çözünürlüklü denemelerin planı [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) içindedir; üretim kalitesi ayarları korunur.
+**6 Aralık 2026 çalışma kararı:** Kısıtlı internet ve disk nedeniyle gerçek kanal taraması, VOD indirme, yükleme ve model indirme denemeleri ertelendi. Ana servis durdurulmuş, `paused=true` ve `dry_run=true` durumundadır; 19 `waiting_space` işi korunur. Bu turda gerçek medya temizlenmez ve Windows başlangıç kaydı kurulmaz. Pazartesi veya başka bir tarihte otomatik devam kuralı yoktur. Küçük örnek özelliği uygulanmıştır; ilk gerçek kullanım kullanıcı hazır olduğunda [deneme rehberine](docs/SAMPLES.md) göre yapılır. Üretimin `preserve` kalite politikası korunur.
 
 ## Bu sürümde neler var?
 
@@ -16,6 +16,9 @@ Kick kanal bağlantısından erişilebilen herkese açık FiveM RP VOD'larını 
 | V4 — içerik hazırlama | Kaynak kalitesi/FPS koruması, kalite raporu, başlık şablonundan metadata, Türkçe üretilen kapak veya seçilen JPEG/PNG, uzun VOD'u parçalara ayırma, bölüm zamanları |
 | V5 — aday seçimi | Yerel Whisper ile Türkçe konuşma çözümü, kelime zamanları ve açıklanabilir aday puanlama |
 | V6 — Shorts | Oyun karesini koruyan bulanık arka planlı dikey video, gömülü Türkçe altyazı, klip seçimi, isteğe bağlı otomatik yükleme |
+| Küçük deneme | Ayrı, başlangıçta duraklatılmış profil; 30–60 saniye, 360p/480p tavanı, 1–64 MiB HTTP gövde bütçesi ve süre sınırı |
+| Bakım | Yerel kurulum kontrolü, disk envanteri, önceden incelenen temizleme planı ve varsayılan kapalı saklama politikası |
+| Windows oturum açılışı | Mevcut kullanıcı için açık tercihle kurulan gizli başlatıcı; kalıcı duraklatmayı korur |
 
 V5, konuşma metnine dayalı bir ilk seçicidir. RP olay örgüsünü güvenilir şekilde anlayan görsel/anlamsal bir editör veya telif denetleyicisi değildir. Gerçek yayın örnekleriyle kalite ayarı gerekir. Tamamen otomatik Shorts seçimi açılabilir; buna rağmen seçicinin kalitesi içerik üzerinden değerlendirilmelidir.
 
@@ -61,6 +64,54 @@ Hazır bir yerel dosyayla ileride yapılabilecek hesap bağlantısız deneme; mo
 
 `once`, aynı veri klasöründe çalışan `serve` varken ikinci bir işleyici açamaz. Sunucu zaten çalışıyorsa yalnızca `enqueue` yeterlidir. Genel duraklatma açıkken iş kuyruğa alınabilir, fakat işlenmez. Mevcut gerçek kuyruğu deneme amacıyla devam ettirmeyin.
 
+## Ayrı küçük deneme ve yerel kurulum kontrolü
+
+`START_SAMPLE_PANEL.bat`, yoksa `config.sample.json` oluşturur ve ayrı deneme panelini açar. Mevcut dosyanın üzerine yazmaz. Varsayılan adres `http://127.0.0.1:8788/maintenance`, veri alanı `data-samples`, giriş anahtarı `data-samples\admin-token.txt` olur. Ana panel zaten 8788 kullanıyorsa deneme portu 8789 seçilir. Özel üretim veri yolu kullanılıyorsa deneme dizini onun yanındaki `-samples` son ekli dizindir.
+
+| Profil | Başlangıç ve iş kapsamı |
+| --- | --- |
+| `config.json` — üretim | Tam VOD kuyruğu ve `preserve` kalite yolu; mevcut 19 iş duraklatılmış kalır |
+| `config.sample.json` — küçük deneme | Ayrı veritabanı ve duraklatma kaydı; `paused=true`, `dry_run=true`; arşiv, tam VOD, AI, OBS ve YouTube işçileri açılmaz |
+
+Deneme panelinde önce bağlantıyı ve sınırları kaydedip planı inceleyin. İleride gerçek örnek için **Yalnızca deneme internetini aç**, ardından **Bu küçük örneği indir** seçilir. Ana panelin devam düğmesini kullanmak gerçek kuyruğu da serbest bırakabilir. Bir deneme planı bir kez çalışır; hata veya duraklatma sonrasında otomatik yeniden deneme yoktur.
+
+Örnek modu yalnızca tamamlanmış, şifresiz, H.264/AAC ses ve görüntüyü birlikte taşıyan MPEG-TS HLS kaynağının desteklenen alt kümesini alır. Sağlayıcıda uygun düşük çözünürlük bulunmazsa durur; yüksek kaliteli tam VOD'u indirip küçültmez. Varsayılan 24 MiB sınır, tüketilen HTTP yanıt gövdelerini ve ayrılan küçük POST gövdesini kapsar. Başlıklar, DNS/TCP/TLS yükü ve işletim sistemi tamponları hariçtir; internet sağlayıcısının trafik kotası değildir. Ayrıntılar, desteklenmeyen kaynaklar ve CLI akışı: [docs/SAMPLES.md](docs/SAMPLES.md).
+
+`--config` bütün komutlarda alt komuttan **önce** gelir. Aşağıdaki yerel kontroller OAuth veya platform isteği başlatmaz; ilk kullanımda seçilen profilin yerel veritabanını oluşturabilir:
+
+```bat
+.venv\Scripts\python.exe -m vod.app --config config.json preflight
+.venv\Scripts\python.exe -m vod.app --config config.json init-sample
+.venv\Scripts\python.exe -m vod.app --config config.sample.json preflight
+```
+
+`init-sample` yalnızca ilk oluşturma içindir; dosya zaten varsa tekrar çalıştırmak yerine mevcut deneme profilini kullanın. `/maintenance` sayfasındaki kurulum listesi kurulu araçları ve yerel hesap ayarlarını gösterir. “Yerel hazır” sonucu Google oturumunun, hedef kanal erişiminin veya Kick bağlantısının canlı doğrulaması değildir.
+
+## Disk envanteri ve kontrollü temizleme
+
+Ana panelin `/maintenance` sayfasında disk kullanımı, alan bekleyen işler ve saklama politikası görülür. Otomatik temizleme başlangıçta kapalıdır; açıldığında da genel duraklatma veya `dry_run` açıkken çalışmaz. Manuel kullanımda önce plan incelenir, sonra o plana açık onay verilir. Manuel onay duraklatılmışken de dosya silebilir; envanter veya plan görüntülemek silme yapmaz.
+
+Yalnızca tamamlanmış işlerin manifest, boyut ve SHA-256 kayıtlarıyla doğrulanmış türetilmiş VOD/Shorts kopyaları aday olabilir. Bütün ilgili videolar için son kaydedilmiş YouTube durumu `processed` ve `private` olmalıdır; bu kontrol yeni YouTube sorgusu yapmaz ve uzak tarafta sonradan yapılan değişiklikleri bilemez. Kaynak kayıtlar, indirilen kaynaklar, kısmi indirmeler, veritabanı, yetkilendirme dosyaları, kapaklar ve manifestler korunur. Alan bekleyen mevcut işler temizleme adayı değildir.
+
+```bat
+.venv\Scripts\python.exe -m vod.app --config config.json storage inventory
+.venv\Scripts\python.exe -m vod.app --config config.json storage settings
+.venv\Scripts\python.exe -m vod.app --config config.json storage plan
+```
+
+İleride incelenmiş bir planı uygulamak için `storage apply --token PLAN_TOKEN --confirm` gerekir. Sunucu kapalıyken CLI kendi işleyici kilidini alır; sunucu çalışıyorsa paneli kullanın. Saklama ayarları, kalan dosyalar ve kesinti sınırları: [docs/STORAGE.md](docs/STORAGE.md). Bu geliştirme turunda gerçek dosyalara temizleme uygulanmaz.
+
+## Windows oturum açılışında başlatma
+
+Bu özellik mevcut kullanıcının Windows oturumu açıldığında panel sürecini gizli başlatır. **Windows hizmeti veya kullanıcı girişinden önce çalışan bir açılış görevi değildir.** Yönetici yetkisi ya da kayıtlı parola gerekmez. Önce yerel başlatma planı ve durum görülebilir:
+
+```bat
+.venv\Scripts\python.exe -m vod.app --config config.json startup plan
+.venv\Scripts\python.exe -m vod.app --config config.json startup status
+```
+
+Kullanıcı ileride etkinleştirmek isterse `startup install`, kaldırmak isterse `startup remove` kullanır; panelde de ayrı onay vardır. Kurulum yalnızca bu proje ve yapılandırmaya ait HKCU Run kaydını ekler; uygulamayı hemen çalıştırmaz, duraklatmayı kaldırmaz veya kuyruğu değiştirmez. Mevcut `.venv` ve mutlak proje/yapılandırma yolları kullanılır; çakışan kayıtların üzerine yazılmaz. Günlükler ve sınırlı yeniden başlatma davranışı: [docs/WINDOWS_STARTUP.md](docs/WINDOWS_STARTUP.md). Bu turda başlangıç kaydı kurulmaz.
+
 ## OBS olmadan moderatör akışı
 
 Bu akış kullanıcı gerçek çalışmaya hazır olduğunda etkinleştirilir. Şimdilik `automation_paused=true` ve `dry_run=true` korunur; kanal/başlık/kapak tercihleri yerel panelde hazırlanabilir.
@@ -90,7 +141,7 @@ Komut satırı karşılıkları:
 .venv\Scripts\python.exe -m vod.app enqueue-vod "https://kick.com/jantoo/videos/VIDEO-KIMLIGI"
 ```
 
-`scan-vods`, kaydedilmiş kanal ayarlarıyla bir tarama yapıp en çok 10 adayı kuyruğa aktarır; varsayılan mevcut arşiv seçimi ilk taramada da geçerlidir. Bu tek seferlik komut otomatik takip kapalıyken de açık bir tarama isteğidir. VOD indirme veya işleme işini çalışan sunucu ya da `once` yürütür. Sunucu kapalıyken arka planda periyodik tarama yapılmaz; Windows başlangıç servisi bu sürümde kurulmaz. Liste dışındaki erişilebilir bir VOD, bağlantısı biliniyorsa tek VOD alanından ayrıca eklenebilir.
+`scan-vods`, kaydedilmiş kanal ayarlarıyla bir tarama yapıp en çok 10 adayı kuyruğa aktarır; varsayılan mevcut arşiv seçimi ilk taramada da geçerlidir. Bu tek seferlik komut otomatik takip kapalıyken de açık bir tarama isteğidir. VOD indirme veya işleme işini çalışan sunucu ya da `once` yürütür. Sunucu kapalıyken arka planda periyodik tarama yapılmaz. İsteğe bağlı Windows oturum açılışı kaydı sunucuyu başlatabilir; genel duraklatmayı kaldırmaz. Liste dışındaki erişilebilir bir VOD, bağlantısı biliniyorsa tek VOD alanından ayrıca eklenebilir.
 
 Kick geliştirici uygulaması bilgileri bu herkese açık VOD akışı için gerekli değildir. Resmî webhook ve OBS eşleştirmesi kullanılırsa aşağıdaki ek ayarlar gerekir.
 
@@ -223,7 +274,7 @@ Tam otomatik klip yükleme için `upload_shorts=true` ve `shorts_require_review=
 
 Uçlar ve ayrıntılı akış: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-- Orijinal videolar, tamamlanan alımlar ve çıktılar otomatik silinmez. Medya işi alan bekliyorsa panelde `waiting_space`, gereken/boş alan ve sonraki kontrol görünür. Sunucu disk alanını varsayılan olarak 60 saniyede bir kontrol eder; işi kendi yeniden kontrol zamanı geldiğinde ve gereken alan varsa sıraya alır. Bu bekleme ağ deneme sayısını tüketmez.
+- Orijinal videolar ve tamamlanan alımlar korunur; türetilmiş çıktılar yalnızca yukarıdaki açık temizleme/saklama koşullarıyla kaldırılır. Medya işi alan bekliyorsa panelde `waiting_space`, gereken/boş alan ve sonraki kontrol görünür. Sunucu disk alanını varsayılan olarak 60 saniyede bir kontrol eder; işi kendi yeniden kontrol zamanı geldiğinde ve gereken alan varsa sıraya alır. Bu bekleme ağ deneme sayısını tüketmez.
 - Düşük disk payını yalnızca küçük testlerde azaltın. Gerçek yayınlar için ayrı disk önerilir.
 - Ajan/sunucu normal kapanıp açılabilir. OS işlem kilidi iki işleyicinin aynı dosya üzerinde çalışmasını önler.
 - Sunucu kapanırken mevcut medya/yükleme işi bitene kadar bekleyebilir. Zorla kapanırsa sonraki başlatmada kuyruk kurtarılır; belirsiz dış işlem yeniden başlatılmaz.
@@ -245,6 +296,6 @@ Kurulu bağımlılıklarla küçük çevrimdışı kontrol:
 .venv\Scripts\python.exe tools\verify.py --offline
 ```
 
-Playwright ve Chrome/Chromium zaten kuruluysa `--browser` eklenir. Tarayıcı testi ayrı yerel test API'si ve yapay kayıtlar kullanır; dış istekleri kapatır. Windows'ta kurulu Google Chrome, diğer sistemlerde mevcut Playwright Chromium kullanılır. 0.5.0 için Windows birleşik kontrolü tamamlandı; Python ve Chrome kontrollerinde beklenmeyen dış ağ girişimi olmadı. Önceki sürümlerin raporları tarihli olarak saklanır. Bu kontrol komutları paket veya tarayıcı indirmez.
+Playwright ve Chrome/Chromium zaten kuruluysa `--browser` eklenir. Tarayıcı testi ayrı yerel test API'si ve yapay kayıtlar kullanır; dış istekleri kapatır. Windows'ta kurulu Google Chrome, diğer sistemlerde mevcut Playwright Chromium kullanılır. Sürümün gerçek sonuçları ve platform atlamaları güncel QA raporunda, önceki sürümlerin sonuçları tarihli raporlarda tutulur. Bu kontrol komutları paket veya tarayıcı indirmez.
 
 Test raporu ve doğrulanmamış noktalar: [docs/QA.md](docs/QA.md).

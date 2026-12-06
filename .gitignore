@@ -1,11 +1,13 @@
 data/
 data-agent/
+data-samples/
 .venv/
 __pycache__/
 *.pyc
 config.json
 config.agent.json
 config.server.json
+config.sample.json
 client_secret*.json
 token*.json
 .env

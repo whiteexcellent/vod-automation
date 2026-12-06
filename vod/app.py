@@ -25,6 +25,8 @@ from .db import DB
 from .errors import Blocked, Paused, Retry
 from .kick import Kick
 from .locking import WorkerLock
+from .maintenance import SampleService, readiness
+from .profiles import create_sample_config, ensure_database_profile, require_production, require_sample, sample_only
 from .transfers import Transfers
 from .worker import monitor_processing, once
 from .youtube import SCOPES, authorize
@@ -94,6 +96,7 @@ def capabilities(cfg, db):
     queue = {state: counts.get(state, 0) for state in
              ("queued", "running", "retry", "waiting_space", "prepared", "uploaded", "processing", "completed", "blocked", "failed")}
     return {"version": __version__, "dry_run": cfg["dry_run"], "privacy": "private",
+            "execution_profile": cfg.get("execution_profile", "production"), "maintenance_url": "/maintenance",
             "runtime": runtime.status(cfg, db),
             "channel_slug": cfg["channel_slug"], "youtube_channel_id": cfg["youtube_channel_id"],
             "youtube_channel_handle": cfg.get("youtube_channel_handle", ""),
@@ -117,6 +120,7 @@ def capabilities(cfg, db):
 
 
 def enqueue_kick_vod(cfg, db, value):
+    require_production(cfg)
     from .kick_vod import canonical_url
     cfg = effective_config(cfg, db)
     url = canonical_url(value)
@@ -148,12 +152,14 @@ def artifacts(cfg, job):
     return output
 
 
-def create_server(cfg, db, kick=None, channels=None):
+def create_server(cfg, db, kick=None, channels=None, worker_lock=None):
+    ensure_database_profile(cfg, db)
     ensure_admin_token(cfg)
     channels = channels or ChannelService(cfg, db)
     kick = kick or Kick(cfg, db)
     transfers = Transfers(cfg, db)
     signing_key = secrets.token_bytes(32)
+    sample_service = SampleService(cfg, db)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "VODStudio"
@@ -237,7 +243,13 @@ def create_server(cfg, db, kick=None, channels=None):
                 if path == "/health":
                     return self.reply(200, {"ok": True})
                 if path == "/":
+                    if sample_only(cfg):
+                        return self.reply(302, {}, extra={"Location": "/maintenance"})
                     return self.reply(200, Path(__file__).with_name("panel.html").read_text(encoding="utf-8"), "text/html; charset=utf-8")
+                if path == "/maintenance":
+                    return self.reply(200, Path(__file__).with_name("maintenance.html").read_text(encoding="utf-8"), "text/html; charset=utf-8")
+                if path == "/guide/youtube":
+                    return self.reply(200, (ROOT / "docs" / "YOUTUBE_SETUP.md").read_text(encoding="utf-8"), "text/plain; charset=utf-8")
                 if path.startswith("/media/"):
                     if not self.session() and not self.bearer():
                         return self.reply(401, {"error": "Önizleme için giriş yapın"})
@@ -246,6 +258,23 @@ def create_server(cfg, db, kick=None, channels=None):
                     return
                 if path == "/api/status":
                     return self.reply(200, capabilities(cfg, db))
+                if path == "/api/readiness":
+                    return self.reply(200, readiness(cfg, db))
+                if path == "/api/startup":
+                    from . import startup
+                    return self.reply(200, startup.status(cfg.get("_config_path")))
+                if path == "/api/storage":
+                    from . import storage
+                    return self.reply(200, storage.inventory(cfg, db))
+                if path == "/api/storage/settings":
+                    from . import storage
+                    return self.reply(200, storage.settings(db))
+                if path == "/api/samples":
+                    return self.reply(200, sample_service.status())
+                sample_match = re.fullmatch(r"/api/samples/([a-f0-9]{32})", path)
+                if sample_match:
+                    from . import samples
+                    return self.reply(200, samples.get_sample(cfg, sample_match[1]))
                 if path == "/api/runtime":
                     return self.reply(200, runtime.status(cfg, db))
                 if path == "/api/publishing":
@@ -291,14 +320,22 @@ def create_server(cfg, db, kick=None, channels=None):
                 if self.command != "HEAD":
                     self.wfile.write(p.read_bytes())
                 return
-            if len(parts) != 4 or not JOB_ID.fullmatch(parts[2]):
-                return self.reply(404, {})
-            job = db.get(parts[2], public=True)
-            allowed = {a["name"] for a in artifacts(cfg, job)} if job else set()
-            name = parts[3]
-            if name not in allowed or "/" in name or "\\" in name:
-                return self.reply(404, {})
-            p = Path(cfg["data_dir"]) / "jobs" / parts[2] / name
+            if len(parts) == 5 and parts[2] == "samples" and parts[4] == "sample.mp4":
+                from . import samples
+                try:
+                    p = samples.sample_file(cfg, parts[3])
+                except (Blocked, ValueError, OSError, KeyError):
+                    return self.reply(404, {})
+                name = "sample.mp4"
+            else:
+                if len(parts) != 4 or not JOB_ID.fullmatch(parts[2]):
+                    return self.reply(404, {})
+                job = db.get(parts[2], public=True)
+                allowed = {a["name"] for a in artifacts(cfg, job)} if job else set()
+                name = parts[3]
+                if name not in allowed or "/" in name or "\\" in name:
+                    return self.reply(404, {})
+                p = Path(cfg["data_dir"]) / "jobs" / parts[2] / name
             size = p.stat().st_size
             begin, end, status = 0, size - 1, 200
             extra = {"Accept-Ranges": "bytes"}
@@ -337,6 +374,8 @@ def create_server(cfg, db, kick=None, channels=None):
                     return
                 if not self.origin_ok():
                     return self.reply(403, {"error": "Geçersiz kaynak"})
+                if sample_only(cfg):
+                    return self.reply(409, {"error": "Küçük deneme profilinde kayıt aktarımı kapalıdır", "code": "sample_only"})
                 if not path.startswith("/api/transfers/"):
                     return self.reply(404, {})
                 if runtime.is_paused(cfg, db):
@@ -360,6 +399,7 @@ def create_server(cfg, db, kick=None, channels=None):
             try:
                 path = urlsplit(self.path).path
                 if path == "/webhook/kick":
+                    require_production(cfg)
                     if runtime.is_paused(cfg, db):
                         return self.reply(503, {"error": "İşlemler duraklatıldı", "code": "automation_paused"},
                                           extra={"Retry-After": "300"})
@@ -374,6 +414,10 @@ def create_server(cfg, db, kick=None, channels=None):
                     return
                 if not self.origin_ok():
                     return self.reply(403, {"error": "Geçersiz kaynak"})
+                if sample_only(cfg) and (path.startswith("/api/transfers") or path.startswith("/api/jobs/")
+                        or path.startswith("/api/publishing") or path in
+                        ("/api/kick-vod", "/api/vod", "/api/channel", "/api/channel/scan")):
+                    require_production(cfg)
                 if path.startswith("/api/transfers") and not path.endswith("/reset") and runtime.is_paused(cfg, db):
                     return self.reply(503, {"error": "İşlemler duraklatıldı", "code": "automation_paused"},
                                       extra={"Retry-After": "300"})
@@ -383,9 +427,41 @@ def create_server(cfg, db, kick=None, channels=None):
                     cover = publishing.store_cover(cfg, self.body(publishing.MAX_COVER_BYTES))
                     return self.reply(201, cover)
                 payload = self.json_body()
+                if path == "/api/samples":
+                    from . import samples
+                    require_sample(cfg)
+                    return self.reply(201, samples.create_plan(cfg, payload))
+                sample_match = re.fullmatch(r"/api/samples/([a-f0-9]{32})/run", path)
+                if sample_match:
+                    if payload:
+                        raise ValueError("Kaydedilmiş deneme planını çalıştırmak için boş bir istek gönderin")
+                    return self.reply(202, sample_service.start(sample_match[1]))
+                if path == "/api/storage/settings":
+                    from . import storage
+                    require_production(cfg)
+                    return self.reply(200, storage.save_settings(db, payload))
+                if path == "/api/storage/plan":
+                    from . import storage
+                    require_production(cfg)
+                    if set(payload) - {"job_ids"}:
+                        raise ValueError("Temizleme planında bilinmeyen alan")
+                    return self.reply(200, storage.plan(cfg, db, job_ids=payload.get("job_ids")))
+                if path == "/api/storage/cleanup":
+                    from . import storage
+                    require_production(cfg)
+                    if set(payload) != {"plan_token", "confirm"} or payload["confirm"] is not True:
+                        raise ValueError("Listelenmiş dosyaların temizlenmesi için açık plan onayı gerekli")
+                    return self.reply(200, storage.cleanup(cfg, db, payload["plan_token"], worker_lock=worker_lock))
+                if path == "/api/startup":
+                    from . import startup
+                    if set(payload) != {"action"} or payload["action"] not in ("install", "remove"):
+                        raise ValueError("Geçerli bir başlangıç işlemi gerekli")
+                    action = startup.install if payload["action"] == "install" else startup.remove
+                    return self.reply(200, action(cfg.get("_config_path")))
                 if path == "/api/publishing":
                     return self.reply(200, publishing.save(channels.config(), db, payload))
                 if path == "/api/runtime":
+                    ensure_database_profile(cfg, db)
                     saved = runtime.save(cfg, db, payload)
                     channels.wake.set()
                     return self.reply(200, saved)
@@ -461,6 +537,10 @@ def create_server(cfg, db, kick=None, channels=None):
         daemon_threads = True
         allow_reuse_address = True
 
+        def server_close(self):
+            sample_service.close()
+            super().server_close()
+
     return Server((cfg["bind"], cfg["port"]), Handler)
 
 
@@ -475,6 +555,7 @@ def _processing_loop(channels, db, stop, heartbeat):
                 db.recover()
                 recover_needed = False
             current = channels.config()
+            require_production(current)
             worked = once(current, db)
             heartbeat("processing", True, "Duraklatıldı" if runtime.is_paused(current, db) else "")
             if not worked:
@@ -488,7 +569,7 @@ def _processing_loop(channels, db, stop, heartbeat):
 
 def _poll_platforms(current, kick, db, heartbeat):
     """A Kick outage must not prevent completed YouTube uploads being checked."""
-    if runtime.is_paused(current, db):
+    if sample_only(current) or runtime.is_paused(current, db):
         heartbeat("platforms", True, "Duraklatıldı")
         return
     if current["kick_client_id"] and current["kick_client_secret"] and current["broadcaster_id"]:
@@ -511,11 +592,12 @@ def _poll_platforms(current, kick, db, heartbeat):
 
 
 def serve(cfg, db, kick):
-    with WorkerLock(cfg["data_dir"]):
-        db.recover()
+    with WorkerLock(cfg["data_dir"]) as worker_lock:
+        if not sample_only(cfg):
+            db.recover()
         ensure_admin_token(cfg)
         channels = ChannelService(cfg, db)
-        server = create_server(cfg, db, kick, channels=channels)
+        server = create_server(cfg, db, kick, channels=channels, worker_lock=worker_lock)
         stop = threading.Event()
         health, health_times = {}, {}
         health_lock = threading.Lock()
@@ -577,9 +659,21 @@ def serve(cfg, db, kick):
                         next_platform = time.monotonic() + cfg["poll_seconds"]
                 stop.wait(min(1, cfg["poll_seconds"], cfg.get("storage_poll_seconds", 60)))
 
-        workers = [threading.Thread(target=_processing_loop, args=(channels, db, stop, heartbeat), name="vod-processing"),
+        def retention_worker():
+            from . import storage
+            while not stop.is_set():
+                try:
+                    result = storage.auto_cleanup(cfg, db, worker_lock=worker_lock)
+                    heartbeat("retention", True, "Otomatik temizlik kapalı veya bekliyor" if result.get("skipped") is True else "")
+                except Exception as exc:
+                    log.warning("Depolama bakımı: %s", type(exc).__name__)
+                    heartbeat("retention", False, "Temizleme yapılamadı; dosyaları ve planı kontrol edin")
+                stop.wait(300)
+
+        workers = [] if sample_only(cfg) else [threading.Thread(target=_processing_loop, args=(channels, db, stop, heartbeat), name="vod-processing"),
                    threading.Thread(target=archive_worker, name="vod-archive"),
-                   threading.Thread(target=source_worker, name="vod-platforms")]
+                   threading.Thread(target=source_worker, name="vod-platforms"),
+                   threading.Thread(target=retention_worker, name="vod-retention")]
         for worker in workers:
             worker.start()
         print(f"VOD Studio: http://{cfg['bind']}:{server.server_port}")
@@ -602,8 +696,29 @@ def main():
     p = argparse.ArgumentParser(description="VOD Automation Studio")
     p.add_argument("--config")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("serve", "authorize", "subscribe", "once", "jobs", "doctor", "init", "agent-jobs", "scan-vods", "pause", "resume"):
+    for name in ("serve", "authorize", "subscribe", "once", "jobs", "doctor", "preflight", "init", "init-sample", "agent-jobs", "scan-vods", "pause", "resume"):
         sub.add_parser(name)
+    boot = sub.add_parser("startup")
+    boot.add_argument("action", choices=("plan", "status", "install", "remove"))
+    sample = sub.add_parser("sample")
+    sample.add_argument("action", choices=("plan", "run", "list", "show"))
+    sample.add_argument("--id")
+    sample.add_argument("--url")
+    sample.add_argument("--start", type=float, default=0)
+    sample.add_argument("--seconds", type=int, default=30)
+    sample.add_argument("--height", type=int, choices=(360, 480), default=360)
+    sample.add_argument("--mib", type=int, default=24)
+    sample.add_argument("--timeout", type=int, default=180)
+    storage_parser = sub.add_parser("storage")
+    storage_parser.add_argument("action", choices=("inventory", "plan", "apply", "settings"))
+    storage_parser.add_argument("--token")
+    storage_parser.add_argument("--confirm", action="store_true")
+    policy_toggle = storage_parser.add_mutually_exclusive_group()
+    policy_toggle.add_argument("--enable", action="store_true")
+    policy_toggle.add_argument("--disable", action="store_true")
+    storage_parser.add_argument("--min-age-days", type=int)
+    storage_parser.add_argument("--keep-latest", type=int)
+    storage_parser.add_argument("--max-delete-gib", type=int)
     e = sub.add_parser("enqueue")
     e.add_argument("path")
     e.add_argument("--title", default="FiveM RP")
@@ -623,6 +738,14 @@ def main():
     ar.add_argument("id")
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if a.cmd == "startup":
+        from . import startup
+        try:
+            outcome = getattr(startup, a.action)(a.config)
+        except (ValueError, OSError, RuntimeError) as exc:
+            p.exit(2, str(exc)[:250] + "\n")
+        print(json.dumps(outcome, ensure_ascii=True, indent=2))
+        return
     if a.cmd == "init":
         path = Path(a.config or ROOT / "config.json")
         with path.open("x", encoding="utf-8") as f:
@@ -630,7 +753,77 @@ def main():
         print("Yapılandırma oluşturuldu: " + str(path))
         return
     cfg = load(a.config)
-    db, kick = DB(cfg["data_dir"]), None
+    if a.cmd == "init-sample":
+        try:
+            print(json.dumps(create_sample_config(cfg), ensure_ascii=True, indent=2))
+        except (Blocked, ValueError, OSError) as exc:
+            p.exit(2, str(exc)[:250] + "\n")
+        return
+    try:
+        db, kick = DB(cfg["data_dir"]), None
+        ensure_database_profile(cfg, db)
+    except (Blocked, ValueError, OSError) as exc:
+        p.exit(2, str(exc)[:250] + "\n")
+    if sample_only(cfg) and a.cmd not in ("serve", "sample", "pause", "resume", "doctor", "preflight", "jobs"):
+        p.exit(2, "Küçük deneme profilinde üretim kuyruğu, keşif ve yükleme komutları kapalıdır.\n")
+    if a.cmd == "preflight":
+        print(json.dumps(readiness(cfg, db), ensure_ascii=True, indent=2))
+        return
+    if a.cmd == "sample":
+        from . import samples
+        try:
+            require_sample(cfg)
+            if a.action == "list":
+                outcome = samples.list_samples(cfg)
+            elif a.action == "show":
+                if not a.id:
+                    raise ValueError("Deneme kimliği için --id gerekli")
+                outcome = samples.get_sample(cfg, a.id)
+            else:
+                if a.id and a.url:
+                    raise ValueError("Kaydedilmiş --id veya yeni --url kullanın; ikisini birlikte kullanmayın")
+                if not a.id and not a.url:
+                    raise ValueError("Kick VOD bağlantısı için --url veya kaydedilmiş --id gerekli")
+                request = a.id or {"source": a.url, "start_seconds": a.start, "duration_seconds": a.seconds,
+                                   "max_height": a.height, "max_download_bytes": a.mib * 1024 * 1024,
+                                   "timeout_seconds": a.timeout}
+                if a.action == "plan":
+                    if a.id:
+                        raise ValueError("Yeni deneme planı için --url kullanın")
+                    outcome = samples.create_plan(cfg, request)
+                else:
+                    with WorkerLock(cfg["data_dir"]):
+                        outcome = samples.run(cfg, request, db=db)
+            print(json.dumps(outcome, ensure_ascii=True, indent=2))
+            if a.action == "run" and outcome.get("status") != "ready":
+                p.exit(2, "Deneme tamamlanamadı; yukarıdaki durum ve açıklamayı kontrol edin.\n")
+        except (Blocked, ValueError, OSError, RuntimeError, KeyError) as exc:
+            p.exit(2, str(exc)[:250] + "\n")
+        return
+    if a.cmd == "storage":
+        from . import storage
+        try:
+            if a.action == "inventory":
+                outcome = storage.inventory(cfg, db)
+            elif a.action == "plan":
+                outcome = storage.plan(cfg, db)
+            elif a.action == "apply":
+                if not a.confirm or not a.token:
+                    raise ValueError("Temizleme için planın --token değeri ve --confirm gerekli")
+                outcome = storage.cleanup(cfg, db, a.token)
+            else:
+                current = storage.settings(db)
+                changes = {key: value for key, value in
+                           (("min_age_days", a.min_age_days), ("keep_latest", a.keep_latest),
+                            ("max_delete_bytes", a.max_delete_gib * 1024**3 if a.max_delete_gib is not None else None))
+                           if value is not None}
+                if a.enable or a.disable:
+                    changes["enabled"] = a.enable
+                outcome = storage.save_settings(db, dict(changes, expected_revision=current["revision"])) if changes else current
+            print(json.dumps(outcome, ensure_ascii=True, indent=2))
+        except (Blocked, ValueError, OSError, RuntimeError, KeyError) as exc:
+            p.exit(2, str(exc)[:250] + "\n")
+        return
     if a.cmd in ("pause", "resume"):
         change = {"paused": a.cmd == "pause"}
         if a.cmd == "pause" and runtime.status(cfg, db)["configuration_error"]:

@@ -5,6 +5,7 @@ import json
 import math
 import re
 import sqlite3
+import stat
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -32,6 +33,7 @@ class DB:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "queue.sqlite"
+        self._check_database_files()
         with self.conn() as c:
             c.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -65,6 +67,7 @@ class DB:
 
     @contextmanager
     def conn(self):
+        self._check_database_files()
         c = sqlite3.connect(self.path, timeout=30)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA busy_timeout=30000")
@@ -76,6 +79,22 @@ class DB:
             raise
         finally:
             c.close()
+
+    def _check_database_files(self):
+        """Never let a profile reach another database through a file alias."""
+        root = self.root.lstat()
+        if (not stat.S_ISDIR(root.st_mode) or stat.S_ISLNK(root.st_mode)
+                or getattr(root, "st_file_attributes", 0) & 0x400):
+            raise Blocked("Veri klasörü normal bir klasör olmalı; dosya bağlantısı kullanılamaz")
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = self.root / ("queue.sqlite" + suffix)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400):
+                raise Blocked("Veritabanı ve yan dosyaları bağlantı olamaz; ayrı gerçek dosyalar gerekli")
 
     def event(self, event_id, payload):
         b = payload["broadcaster"]
@@ -119,6 +138,9 @@ class DB:
         title = " ".join(title.split()).replace("<", "").replace(">", "")[:100] or "FiveM RP"
         with self.conn() as c:
             c.execute("BEGIN IMMEDIATE")
+            if kind == "file":
+                from .storage import assert_source_allowed
+                assert_source_allowed(c, self.root, source)
             existing = c.execute("""SELECT j.* FROM jobs j WHERE j.fingerprint=? OR j.stream_id=?
                 OR j.id IN (SELECT job_id FROM sources WHERE fingerprint=?)""", (fp, stream_id, fp)).fetchone()
             if existing:
@@ -298,6 +320,8 @@ class DB:
             for key in ("source", "fingerprint", "source_signature"):
                 d.pop(key, None)
             d["metadata_locked"] = self.metadata_locked(d["id"])
+            from .storage import retirement
+            d["local_retirement"] = retirement(self, d["id"])
         return d
 
     @staticmethod
@@ -359,6 +383,8 @@ class DB:
     def retry(self, jid, upload=False):
         with self.conn() as c:
             c.execute("BEGIN IMMEDIATE")
+            from .storage import assert_retry_allowed
+            assert_retry_allowed(c, jid)
             row = c.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
             if not row:
                 raise KeyError(jid)
@@ -399,6 +425,8 @@ class DB:
             row = c.execute("SELECT state,result,review,title FROM jobs WHERE id=?", (jid,)).fetchone()
             if not row:
                 raise KeyError(jid)
+            from .storage import assert_retry_allowed
+            assert_retry_allowed(c, jid)
             if row["state"] not in ("queued", "retry", "waiting_space", "blocked", "failed", "prepared", "uploaded", "processing", "completed"):
                 raise ValueError("İş şu anda düzenlenemez")
             result = json.loads(row["result"] or "{}")

@@ -26,12 +26,16 @@ def main():
     checks = [(python_check, "python")]
     if shutil.which("node"):
         checks.append((["node", "tests/test_panel.mjs", "--logic-only"], "panel_logic"))
+        checks.append((["node", "tests/test_maintenance.mjs", "--logic-only"], "maintenance_logic"))
         if args.browser:
             checks.append((["node", "tests/test_panel.mjs"], "panel_browser"))
+            checks.append((["node", "tests/test_maintenance.mjs"], "maintenance_browser"))
     report = {"version": __version__, "checked_at_utc": datetime.now(timezone.utc).isoformat(),
               "platform": platform.platform(), "python": sys.version.split()[0], "checks": [],
               "offline_mode": args.offline, "network_policy": "loopback_only" if args.offline else "not_enforced",
               "not_verified": ["Real OBS", "Real Kick webhook credentials and delivery", "Full-length public Kick VOD download",
+                               "Live bounded Kick sample compatibility", "Real Windows logon and registry activation",
+                               "Real production file cleanup",
                                "Real YouTube OAuth and upload", "Real Whisper transcription quality",
                                "Long-duration production load"]}
     if sys.platform != "win32":
@@ -51,7 +55,7 @@ def main():
         except (OSError, subprocess.TimeoutExpired) as exc:
             check = {"name": name, "command": command, "exit_code": 1,
                      "stdout": "", "stderr": type(exc).__name__ + ": verification did not complete"}
-        if args.offline and name in ("python", "panel_browser"):
+        if args.offline and name in ("python", "panel_browser", "maintenance_browser"):
             try:
                 summary = json.loads(check["stdout"])
                 guard = summary["network_guard"]
@@ -72,16 +76,17 @@ def main():
                     raise ValueError("Offline guard did not confirm a clean run")
             except (KeyError, TypeError, ValueError):
                 check["exit_code"] = 1
-                check["stderr"] += "\nOffline guard report missing, invalid, or contained blocked external activity."
+                check["stderr"] += "\nOffline verification failed: inspect the test results and network guard report."
         check["duration_seconds"] = round(time.monotonic() - start, 3)
         report["checks"].append(check)
         print(name + ": " + ("PASS" if check["exit_code"] == 0 else "FAIL"))
         print((check["stdout"] + check["stderr"])[-2000:])
     if not shutil.which("node"):
-        report["not_verified"].append("Panel logic: Node.js unavailable")
+        report["not_verified"].append("Panel and maintenance logic: Node.js unavailable")
         if args.browser:
-            report["checks"].append({"name": "panel_browser", "exit_code": 1,
-                                     "stdout": "", "stderr": "Node.js is required for --browser"})
+            for name in ("panel_browser", "maintenance_browser"):
+                report["checks"].append({"name": name, "exit_code": 1,
+                                         "stdout": "", "stderr": "Node.js is required for --browser"})
     target = ROOT / "docs" / "QA_REPORT.json"
     target.parent.mkdir(exist_ok=True)
     target.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

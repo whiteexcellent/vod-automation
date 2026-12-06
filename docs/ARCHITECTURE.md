@@ -1,8 +1,13 @@
-# Teknik yapı
+# Teknik yapı — 0.6.0
 
 ## Bileşenler
 
 - `runtime.py`: kalıcı genel duraklatma, sürümlü güncelleme, bozuk kayıtta kapalı kalma ve yeni işlem/ağ aşamalarında kontrol.
+- `profiles.py`: ayrı küçük deneme yapılandırması, veri alanı rolü ve üretim komutlarının deneme profilinde engellenmesi.
+- `samples.py`: sınırlı anonim HTTPS/HLS okuması, tek kullanımlık plan, HTTP gövde/süre/disk bütçesi ve yerel düşük çözünürlüklü önizleme.
+- `storage.py`: sınırlı envanter, sürüme bağlı temizleme planı, yalnızca doğrulanmış türetilmiş dosyaları kaldırma ve kalıcı emeklilik kaydı.
+- `startup.py`, `tools/startup_runner.py`: kullanıcıya ait Windows oturum açılışı kaydı, gizli başlatıcı, sınırlı çökme gözetimi ve dönen günlükler.
+- `maintenance.py`, `maintenance.html`: yerel hazırlık listesi, tek açık deneme, depolama ve başlangıç yönetim ekranı.
 - `publishing.py`: kalıcı başlık/kapak tercihleri, sınırlı başlık şablonları, değişmez JPEG/PNG varlıkları ve işe bağlı yayın planı.
 - `channel.py`: kanal URL doğrulaması, SQLite'ta kalıcı takip tercihleri, sürümlü tarama isteği ve etkin yapılandırma kopyası.
 - `kick_vod.py`: hedef kanalın herkese açık VOD listesi/bağlantıları, yt-dlp Kick adaptörü, normal HTTPS, en yüksek uygun kaynak seçimi, kısmi aktarım, SHA-256 ve disk kontrolü.
@@ -28,7 +33,7 @@ Genel duraklatma bir iş durumu değildir. `runtime_control`, `{paused,revision,
 
 Kaynak açıkça canlı, yaklaşan veya arşivlenmekte olan yayınsa `SourceNotReady`, `state=retry`, `stage=waiting_source` ve sınırlı `next_at` ile bekletir. Bu bekleme hata denemesini tüketmez. Kaynağı kapalı/silinmiş veya yanlış kanala ait bir VOD bu bekleme yoluna çevrilmez. Doğrulanmış yayın bitiş webhook'u yalnızca etkin ve eşleşen kanal için kalıcı tarama isteği bırakır; tekrarlanan/eski bitiş zamanı yeni istek oluşturmaz. Webhook HTTP çağrısı içinde VOD indirilmez.
 
-Alan yetersizliği ayrı bir `running → waiting_space → queued` geçişidir. `wait_info`, gereken ve görülen boş baytı, ayrılan payı ve sonraki kontrol bilgisini saklar. İşin hazırlık/yükleme modu ve kalıcı çıktıları korunur; alan bekleyen deneme, ağ hata bütçesini azaltmamak için deneme sayacından düşülür. Depolama işçisi varsayılan 60 saniyelik aralıklarla yalnızca yeniden kontrol zamanı gelmiş işleri inceler. Gereken boş alan sağlandığında işi kuyruğa döndürür; medya aşaması kendi alan tahminini tekrar hesaplar. İş için varsayılan bekleme aralığı 300 saniyedir. Dosyalar otomatik silinmez.
+Alan yetersizliği ayrı bir `running → waiting_space → queued` geçişidir. `wait_info`, gereken ve görülen boş baytı, ayrılan payı ve sonraki kontrol bilgisini saklar. İşin hazırlık/yükleme modu ve kalıcı çıktıları korunur; alan bekleyen deneme, ağ hata bütçesini azaltmamak için deneme sayacından düşülür. Depolama işçisi varsayılan 60 saniyelik aralıklarla yalnızca yeniden kontrol zamanı gelmiş işleri inceler. Gereken boş alan sağlandığında işi kuyruğa döndürür; medya aşaması kendi alan tahminini tekrar hesaplar. İş için varsayılan bekleme aralığı 300 saniyedir. Bu kontrol dosya silmez; ayrı saklama politikası başlangıçta kapalıdır ve alan bekleyen işleri korur.
 
 YouTube durum kontrolü başlangıçta işin ham `state/result/review` değerlerini aynı satırdan alır. Sonuç, geçici hata veya engellenme yazılırken bu üç değer aynı SQL güncellemesinde karşılaştırılır. Böylece iş arada kuyruğa alınıp yeni Shorts yüklenerek tekrar `uploaded` durumuna dönmüş olsa bile eski sorgu yeni sonucu ezemez. Değişmiş satıra yazma reddedilirse günlük veya sonraki kontrol zamanı da değiştirilmez. İç karşılaştırma verisi public iş yanıtına eklenmez. Paneldeki 200 kayıt sınırı, sunucunun eski yüklemeleri izlemesini sınırlamaz.
 
@@ -59,11 +64,25 @@ Doğrulanmış katalog ve en çok 500 bekleyen aday, iş kuyruğuna yazmadan ön
 | Yöntem / yol | Yetki | İşlev |
 | --- | --- | --- |
 | `GET /` | Açık | Panel giriş ekranı |
+| `GET /maintenance` | Açık | Bakım/deneme ekranı; verileri okumak ve işlem yapmak ayrıca admin yetkisi gerektirir |
+| `GET /guide/youtube` | Açık | Yerel hesap kurulum rehberi |
 | `GET /health` | Açık | Asgari canlılık yanıtı |
 | `POST /webhook/kick` | Kick RSA imzası | Ham gövde/zaman/kimlik doğrulaması |
 | `POST /api/session` | Admin Bearer | Önizleme için imzalı HttpOnly çerez |
 | `POST /api/session/logout` | Admin Bearer | Önizleme çerezini kaldır |
 | `GET /api/status` | Admin Bearer | Gizli bilgi içermeyen yetenek/ayar durumu |
+| `GET /api/readiness` | Admin Bearer | Yerel araç/hesap ayarları ve son kayıtlı kanal doğrulaması; dış istek yapmaz |
+| `GET /api/startup` | Admin Bearer | Bu proje/yapılandırmanın Windows oturum açılışı durumu |
+| `POST /api/startup` | Admin Bearer | `{action:"install"\|"remove"}`; yalnızca ilgili başlangıç kaydını değiştirir |
+| `GET /api/samples` | Admin Bearer | Yerel deneme listesi, çalışan deneme ve durum |
+| `POST /api/samples` | Admin Bearer, deneme profili | Kaynak/sınırlar için yerel plan oluştur; 201 |
+| `GET /api/samples/{id}` | Admin Bearer | 32 karakterlik deneme kimliğiyle yerel durum |
+| `POST /api/samples/{id}/run` | Admin Bearer, deneme profili | Boş JSON nesnesi; yalnızca planlanmış örneği bir kez çalıştır; 202 |
+| `GET/HEAD /media/samples/{id}/sample.mp4` | Admin Bearer veya önizleme çerezi | Hazır örneği boyut/SHA-256 ile doğrula; Range desteği |
+| `GET /api/storage` | Admin Bearer | Sınırlı disk envanteri ve uygunluk/koruma nedenleri |
+| `GET/POST /api/storage/settings` | Admin Bearer; yazma üretim profili | Saklama ayarlarını oku veya `expected_revision` ile kaydet |
+| `POST /api/storage/plan` | Admin Bearer, üretim profili | İsteğe bağlı `job_ids` için incelenecek plan oluştur; dosya silmez |
+| `POST /api/storage/cleanup` | Admin Bearer, üretim profili | `{plan_token,confirm:true}` ile kayıtlı planı uygula |
 | `GET /api/runtime` | Admin Bearer | Kalıcı genel duraklatma ve ayar sürümü |
 | `POST /api/runtime` | Admin Bearer | `{paused,expected_revision?}` kaydet; iş çalıştırmadan arşiv işçisini uyandır |
 | `GET /api/channel` | Admin Bearer | Kayıtlı kanal tercihleri, sürüm, tarama durumu ve sonraki kontrol |
@@ -91,6 +110,20 @@ Doğrulanmış katalog ve en çok 500 bekleyen aday, iş kuyruğuna yazmadan ön
 
 Panel anahtarı, ajan anahtarı ve OAuth token farklı amaçlara sahiptir. Panelin loopback'ten gelmesi tek başına yetki sağlamaz. Önizleme URL'sine kalıcı anahtar eklenmez. Session çerezi yalnızca medya yolunda kullanılır; mutasyonlar Bearer gerektirir. API açık bir CORS politikası yayımlamaz ve başka origin'den gelen mutasyonları reddeder.
 
+## Ayrı küçük deneme profili
+
+`init-sample`, üretim yapılandırmasının yanına `config.sample.json` yazar; var olan yapılandırma veya veri alanını devralmaz. Yeni profil `execution_profile=sample`, `automation_paused=true` ve `dry_run=true` ile başlar. Veri alanı üretimin yanındaki ayrı `-samples` dizinidir; port varsayılan 8788, üretim bu portu kullanıyorsa 8789 olur. `START_SAMPLE_PANEL.bat` bu profili açar. CLI'da global `--config`, alt komuttan önce gelir.
+
+Başlangıçta ve devam/deneme girişlerinde veri alanı rolü doğrulanır. `execution.profile` kaydı kanonik deneme ve üretim yollarına bağlıdır; ilk bağlama yalnızca üretim tabloları ve ayarlar boşken yapılır. Üretim profili deneme rolü taşıyan DB'yi, deneme profili üretim verisi içeren DB'yi reddeder. Aynı veya iç içe veri yolları, doğrudan bağlı veri dizini, DB ve SQLite yan dosyalarında symlink/reparse, normal dosya olmayan nesne veya birden fazla hardlink kontrol edilir. Bunlar yanlış profil ve temel dosya alias hatalarını engeller; yerel dosyaları değiştirebilen saldırgana karşı ayrı bir işletim sistemi güvenlik sınırı değildir.
+
+Deneme sunucusu üretim kuyruğu kurtarmasını, arşiv, medya/yükleme, platform ve otomatik saklama işçilerini başlatmaz. Üretim kuyruk/kanal/aktarım/yükleme yazma uçları kapalıdır. Kendi devam eylemi yalnızca kendi DB'sindeki duraklatmayı kaldırır. `SampleService`, açık istek üzerine tek bir kapanışı beklenen iş parçacığı başlatır; kapanışta `stop_event` kontrolüyle durur. CLI deneme çalıştırıcısı aynı veri alanının `WorkerLock` kilidini alır; açık deneme paneliyle eş zamanlı çalıştırılmaz.
+
+Her plan 30–60 saniye, 360p veya 480p tavanı, 1–64 MiB toplam HTTP gövdesi ve 30–300 saniye toplam süre sınırına sahiptir. `http_body_bytes`, bütün tüketilen yanıt gövdeleri ile gönderilmek üzere ayrılan küçük POST gövdesini toplar; protokol yükü ve OS/TLS tamponları bu sayıdan ayrıdır. Yalnızca tamamlanmış, desteklenen MPEG-TS HLS alt kümesi alınır; düşük kaynak bulunamazsa HD indirme veya tam VOD geri dönüşü yoktur. FFmpeg yalnızca yerel dosyalarla örneğe özel düşük bitrate/30 fps çıktı üretir; üretimin `preserve` ayarı değişmez.
+
+Planlar tek kullanımlıktır. Başarısız, duraklatılmış veya kesilmiş plan otomatik devam etmez. Bir sabitlenmiş dizin kapsamı çalışma ve kesinti kurtarması boyunca dosya kimliklerini denetler; değişmiş dizin zinciri üzerinden temizlik veya manifest yazılmaz. Manifest yalnızca güvenli istek, sayaçlar ve çıktı kanıtını tutar. Ayrıntılı ağ/dosya sınırları ve kullanıcı komutları: [SAMPLES.md](SAMPLES.md).
+
+`preflight` ve `/api/readiness`, kurulu araçları, yerel OAuth dosyalarının biçimini ve son kayıtlı kanal doğrulamasını gösterir. Yeni OAuth oturumu, token yenileme, Kick/YouTube sorgusu veya indirme başlatmaz; `live_test_performed=false` döner. CLI ilk kullanımında seçilen yerel DB'yi oluşturabilir.
+
 ## Gizli yayınlama ve metadata bütünlüğü
 
 `publishing_control` profili `title_template`, `thumbnail_mode`, `thumbnail_asset`, `revision`, `updated_at` alanlarını saklar. Varsayılan şablon `{source_title}`, kapak otomatik, görünürlük daima `private` olur. Şablon yalnızca `{source_title}`, `{channel}`, `{date}` alanlarını ve kaçırılmış süslü parantezleri kabul eder. Son başlık en çok 100 Unicode karakterdir; tarih Türkiye saatine göre hesaplanır.
@@ -111,11 +144,21 @@ YouTube başlangıç kaydı oluşturulduktan sonra yerel kontrol isteğin henüz
 
 Yetkili doğrudan dosya yedeği `source.partial` dosyasını duraklatmada korur ancak bu yol byte-range indirme devamı uygulamaz; sonraki denemede baştan indirir. Kick VOD adaptörünün kendi parça devamı ayrı bir yoldur. Bu fark disk ve veri bütçesi hesabında dikkate alınmalıdır.
 
-Her veri klasöründe bir sunucu ve tek medya işleyicisi desteklenir; arşiv, medya ve platform/depolama kontrolleri ayrı iş parçacıklarında yürür. `vod-watch.lock` ayrıca aynı veri klasöründe çakışan arşiv taramalarını engeller. SQLite WAL, tek sunucu/tek etkin yayıncı hedefi içindir. Ajan, sunucu alımı ve medya çıktıları ayrı alan tüketir. Veritabanı kanal tercihlerini ve keşif kayıtlarını da içerir; token dosyaları ve medya ile birlikte yedeklenmelidir. Çıktıların otomatik temizlenmesi uygulanmadı.
+Her üretim veri klasöründe bir sunucu ve tek medya işleyicisi desteklenir; arşiv, medya, platform/depolama kontrolü ve saklama bakımı ayrı iş parçacıklarında yürür. `vod-watch.lock` ayrıca aynı veri klasöründe çakışan arşiv taramalarını engeller. SQLite WAL, tek sunucu/tek etkin yayıncı hedefi içindir. Ajan, sunucu alımı ve medya çıktıları ayrı alan tüketir. Veritabanı kanal tercihlerini ve keşif kayıtlarını da içerir; token dosyaları ve medya ile birlikte yedeklenmelidir.
+
+Saklama politikası ilk kurulumda kapalıdır; otomatik bakım genel duraklatma veya `dry_run` açıkken çalışmaz. Manuel temizlik, incelenmiş ve süresi geçmemiş plan ile açık onay ister; bu ayrı eylem duraklatılmışken de uygulanabilir. Adaylar yalnızca `completed` işlerin manifestlerinde kayıtlı türetilmiş VOD ve onaylı Shorts dosyalarıdır. Bütün uzak video kimlikleri, yerel yükleme kayıtları, son kaydedilmiş `processed`/`private` yanıtları, VOD kapak onayı, boyutlar ve SHA-256 değerleri uyuşmalıdır. Temizleme yeni uzak durum sorgusu yapmaz; son kayıttan sonraki YouTube değişikliklerini bilemez. Kaynaklar, alımlar, DB/kimlik dosyaları, kapaklar, altyazılar ve manifestler korunur.
+
+Sunucu temizlemeye tuttuğu gerçek `WorkerLock` nesnesini verir; CLI kendi kilidini alır. Dosya değişikliğinden önce kalıcı emeklilik niyeti yazılır. Son iş/ayar/kaynak kontrolleri SQLite yazma işlemi içindedir; yeniden deneme, inceleme ve yeni dosya kaynağı ekleme aynı korumaya uyar. Windows'ta hash alınan dosyanın yazma/silme paylaşımını reddeden handle'ı silmeye kadar tutulur. POSIX'te sabitlenmiş dizinler ve tek dosyalı özel karantina kullanılır. Kesinti kısmi sonuç bırakabilir; kalan karantina otomatik silinmez. Sınırlar ve uzlaştırma: [STORAGE.md](STORAGE.md).
 
 Aktarım dosyası `fsync` edildikten sonra DB offset yazılır. Bu arada kesinti olursa sonraki sorgu gerçek dosya boyutunu temel alır. Son dosya adına taşıma ile iş kaydı arasındaki kesinti de yeniden `complete` çağrısıyla uzlaştırılır. Tamamlanan bir transferin reset edilmesine izin verilmez.
 
 Upload yanıtlarıyla tam bir dağıtık işlem garantisi verilemez. Belirsiz final/oturum durumunda yeni YouTube videosu açmak yerine uzlaştırma istenir. Bu, kopya video riskini azaltır fakat bazı hatalarda müdahale gerektirir.
+
+## Windows oturum açılışı
+
+`startup plan/status/install/remove`, uygulama yapılandırmasını/DB'yi açmadan yönetilir. Yalnızca mevcut kullanıcının HKCU Run alanında kanonik proje/yapılandırma kimliğine ait kayıt kullanılır; başka kayıtların üzerine yazılmaz veya silinmez. Kurulum süreci hemen çalıştırmaz. Oturum açılışında mevcut `.venv` içindeki `pythonw.exe` başlatıcıyı, başlatıcı da sabit argümanlarla `python.exe -m vod.app --config ... serve` sürecini gizli açar; shell kullanılmaz. Kalıcı duraklatma aynen geçerlidir.
+
+Bu mekanizma Windows hizmeti, oturum öncesi açılış veya takvim görevi değildir. Kayıt bulunması Task Manager/politika tarafından çalışmasına izin verildiğini kanıtlamaz. Günlükler sınırlı döndürülür; beklenmeyen çıkışlarda 10/30/60 saniyelik en fazla üç tekrar vardır, normal çıkış ve durdurma kodları yeniden başlatılmaz. Ayrıntılar ve yerel yol sınırları: [WINDOWS_STARTUP.md](WINDOWS_STARTUP.md). Bu geliştirme turunda gerçek kullanıcıya başlangıç kaydı kurulmaz.
 
 ## Kalite yolu
 
@@ -123,9 +166,9 @@ Kick VOD adaptörü çözünürlük, FPS ve bit hızına göre en yüksek uygun 
 
 ## Kurulumda kalan doğrulama
 
-0.5.1, bağımsız denetimin doğruladığı yedi hatayı düzeltir; ayrıntılar `AUDIT-0.5.1.md` içindedir. Güncel Windows ve Linux sonuçları, ortam atlamaları ve kontrolün sınırları `QA.md` içinde tutulur. 0.3/0.4/0.5.0 raporları geçmiş kanıt olarak korunur.
+0.6.0'ın Windows/Linux sonuçları, ortam atlamaları ve kontrolün sınırları [QA.md](QA.md) içinde tutulur. Önceki denetim [AUDIT-0.5.1.md](AUDIT-0.5.1.md) ve tarihli raporlar geçmiş kanıt olarak korunur. Test sayısının tamamlanması canlı sağlayıcı uyumluluğu veya bütün olası hataların giderildiği anlamına gelmez.
 
-Gerçek OAuth ve doğru kanal, küçük private video, YouTube işlenme durumu, gerçek RP sesinde aday kalitesi ve disk/aktarım hızına göre uzun süreli uçtan uca deneme hâlâ gerekir. OBS yolu seçilirse gerçek OBS WebSocket oturumu ayrıca doğrulanmalıdır. Herkese açık Jantoo listesi ve VOD metadatası önceki 0.3 çalışmasında alınmıştı; 0.5 çalışmasında yeni platform sorgusu yapılmadı. Gerçek kuyruk duraklatılmıştır; tam VOD'un indirme–hazırlama–YouTube aktarımı henüz tamamlanmadı.
+Kullanıcı hazır olduğunda ilk gerçek düşük çözünürlüklü örnek, Google OAuth/doğru kanal, ayrıca seçilmiş küçük private yükleme, YouTube işlenme durumu ve uzun süreli uçtan uca aktarım sınanmalıdır. Örnek modu kendi başına YouTube'a yüklemez. Gerçek RP aday kalitesi ve seçilirse OBS WebSocket oturumu ayrıca değerlendirilir. Windows başlangıcı gerçek oturum açılışında, temizleme ise ancak ayrı açık seçimle doğrulanabilir. Mevcut ana servis durdurulmuş, 19 alan bekleyen iş duraklatılmıştır; bu tur gerçek platform isteği, medya temizliği veya başlangıç kurulumu yapmaz.
 
 ## Birincil teknik kaynaklar
 

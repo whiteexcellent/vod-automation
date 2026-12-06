@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULTS = {
+    "execution_profile": "production", "production_data_dir": "",
     "channel_slug": "", "kick_channel_url": "", "broadcaster_id": 0,
     "dry_run": True, "automation_paused": False, "privacy": "private", "data_dir": "data",
     "recordings_dir": "", "kick_client_id": "", "kick_client_secret": "",
@@ -42,7 +43,24 @@ DEFAULTS = {
 SECRET_KEYS = ("kick_client_secret", "admin_token", "agent_token", "obs_password")
 
 
+def validate_profile(cfg):
+    if cfg.get("execution_profile", "production") not in ("production", "sample"):
+        raise ValueError("execution_profile must be production or sample")
+    if cfg.get("execution_profile") == "sample":
+        production = cfg.get("production_data_dir")
+        if not isinstance(production, str) or not production:
+            raise ValueError("Sample profile requires the separate production_data_dir")
+        own, other = Path(cfg["data_dir"]).resolve(), Path(production).resolve()
+        if own == other or own.is_relative_to(other) or other.is_relative_to(own):
+            raise ValueError("Sample and production data directories must be separate")
+        if cfg.get("dry_run") is not True or any(cfg.get(k) is not False for k in
+                ("kick_vod_watch_enabled", "ai_enabled", "shorts_enabled", "upload_shorts", "obs_enabled")):
+            raise ValueError("Sample profile cannot enable production workers, AI, OBS or uploads")
+    return cfg
+
+
 def validate(cfg):
+    validate_profile(cfg)
     if not isinstance(cfg.get("channel_slug"), str):
         raise ValueError("channel_slug must be text")
     if cfg.get("kick_channel_url"):
@@ -100,9 +118,10 @@ def load(path=None):
         cfg.update(json.loads(p.read_text(encoding="utf-8-sig")))
     for key in SECRET_KEYS:
         cfg[key] = os.environ.get("VOD_" + key.upper(), cfg[key])
-    for key in ("data_dir", "youtube_client_secrets", "youtube_token", "recordings_dir"):
+    for key in ("data_dir", "production_data_dir", "youtube_client_secrets", "youtube_token", "recordings_dir"):
         if cfg[key]:
             cfg[key] = str((ROOT / cfg[key]).resolve())
+    cfg["_config_path"] = str(p.resolve())
     return validate(cfg)
 
 

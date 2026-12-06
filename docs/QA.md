@@ -1,101 +1,132 @@
-# Doğrulama raporu — VOD Automation Studio 0.5.1
+# Doğrulama kaydı — 0.6.0
 
-Tarih: **6 Aralık 2026**, Europe/Istanbul. Son Linux kontrolü **02:19:14**'te, Windows kontrolü **02:19:22**'de başladı. UTC başlangıçları ham JSON raporlarında saklanır.
+Tarih: 6 Aralık 2026. Bu kayıt, kullanıcının internet ve disk sınırı altında **çevrimdışı geliştirme doğrulamasını** gösterir. Gerçek Kick VOD aktarımı veya YouTube hesabına yükleme yapılmış sayılmaz.
 
-## Sonuç
+**Son Windows ve Linux kontrolleri çıkış kodu 0 ile tamamlandı.** Windows komutu `.venv\Scripts\python.exe -u -X utf8 tools\verify.py --offline --browser`; Linux komutu `/usr/bin/python3 -X utf8 tools/verify.py --offline` idi. Son uygulama/test değişiklikleri bu kontrollerden önce yapıldı. Sonrasında rapor, kaynak paketleme ve Git işlemleri tamamlandı.
 
-Üç bağımsız eleştirmen ve medya dosyası incelemesi, temiz 0.5.0 kaydı `2c22682a7e6ce84b78b65df9c8ea37224e317b8b` üzerinde **7 somut hata** doğruladı. Bu hatalar düzeltildi ve etkilerini tekrar üreten regresyonlar eklendi. Karşı incelemenin yeni reset eyleminde yakaladığı oturum kilidi sorunu da teslimden önce kapatıldı. Etki, öncelik ve düzeltmeler [AUDIT-0.5.1.md](AUDIT-0.5.1.md) içindedir.
-
-**Windows'taki `tools/verify.py --offline --browser` komutu çıkış kodu 0 ile tamamlandı.** Linux'taki son `tools/verify.py --offline` kontrolü de çıkış kodu 0 verdi. Tam kontrolün ardından yalnızca rapor ve geliştirme belgeleri düzenlendi; doğrulanmış uygulama/test kaynakları değiştirilmedi.
+## Sonuçlar
 
 | Kontrol | Windows | Linux |
 | --- | --- | --- |
-| Python paketi | **349 test; 344 başarılı, 5 atlandı** | **349 test; 344 başarılı, 5 atlandı** |
-| Python başarısızlık / hata | **0 / 0** | **0 / 0** |
-| Panel mantığı | **54 kontrol + 4 denetim regresyon grubu başarılı** | **54 kontrol + 4 denetim regresyon grubu başarılı** |
-| Gerçek Chrome | **59 senaryo grubu başarılı** | Çalıştırılmadı |
-| Beklenmeyen dış ağ girişimi | **Python 0; Chrome 0** | **Python 0** |
-| Ağ korumasının kendi denemeleri | **6 beklenen engelleme; başarılı** | **6 beklenen engelleme; başarılı** |
+| Python test paketi | **509 test: 475 başarılı, 34 atlandı** | **509 test: 500 başarılı, 9 atlandı** |
+| Başarısızlık / hata | **0 / 0** | **0 / 0** |
+| Ana panel mantığı | **54 kontrol + 4 denetim grubu başarılı** | **54 kontrol + 4 denetim grubu başarılı** |
+| Bakım paneli mantığı | **12 grup başarılı** | **12 grup başarılı** |
+| Ana panel, gerçek Chrome | **59 senaryo grubu başarılı** | Çalıştırılmadı |
+| Bakım paneli, gerçek Chrome | **8 ek tarayıcı grubu başarılı** | Çalıştırılmadı |
+| Beklenmeyen dış ağ girişimi | **Python 0; iki tarayıcı paketi 0** | **Python 0** |
 
-Aynı sayıdaki atlamalar farklı testlerdir; başarılı test sayısına katılmadı. Windows'un atladığı dosya sistemi kontrolleri Linux'ta, Linux'un atladığı SDK/adaptör kontrolleri Windows'ta çalıştı. Sonuçlar toplanıp iki katı kadar farklı test varmış gibi sunulmaz.
+Bakım tarayıcı raporundaki 20 grup, aynı 12 mantık grubu ile 8 ek Chrome grubunun toplamıdır; 20 ayrı tarayıcı senaryosu diye sayılmaz. Atlamalar başarılı test sayısına eklenmedi. Windows ve Linux aynı paketi farklı ortamlarla çalıştırır; sayıları toplanıp iki katı kadar farklı test varmış gibi sunulmaz.
 
-## Ortamlar ve kanıt
+Ağ korumasının kendi testi her ortamda 6 beklenen engellemeyi doğruladı. Bunlar yasak ağ girişimi sayacındaki beklenmeyen girişimler değildir. Koruma Python soket/DNS işlemleri ve onaylı alt süreçler ile tarayıcı isteklerini kapsar; işletim sistemi güvenlik duvarı iddiası taşımaz.
 
-Windows: Windows 11 build 26300, Python 3.12.10 ve önceden kurulu Chrome. Python kontrol adımı 95,094 saniye (paketin kendi süresi 91,408 saniye), panel mantığı 0,422 saniye, Chrome kontrolü 37,375 saniye sürdü.
+## Ortam ve ham kanıt
 
-Linux: Python 3.13.5 ve mevcut yerel bağımlılıklar. Python kontrol adımı 14,058 saniye (paketin kendi süresi 13,543 saniye), panel mantığı 0,155 saniye sürdü. Bu ortamda tarayıcı kurulmadı veya çalıştırılmadı.
+Windows: Windows-11-10.0.26300-SP0, Python 3.12.10, önceden kurulu Chrome. Python kapısı 153.719 saniye; ana panel Chrome 29.500 saniye; bakım paneli Chrome 6.672 saniye sürdü.
 
-Ham kanıt: Windows [QA_REPORT.json](QA_REPORT.json), Linux [QA_REPORT-0.5.1-cloud.json](QA_REPORT-0.5.1-cloud.json). Önceki 0.5.0 raporu [QA-0.5.0.md](QA-0.5.0.md) ve [QA_REPORT-0.5.0.json](QA_REPORT-0.5.0.json) olarak korunur; önceki 0.3/0.4 sonuçları da geçmiş kanıttır.
+Linux: Python 3.13.5. Python kapısı 21.241 saniye sürdü. Bu ortamda tarayıcı veya yeni paket kurulmadı.
 
-Windows komutunun çıktısını bekleyen bir bağlantı isteği zaman aşımına uğradı. Test tekrar başlatılmadı. Sonradan diskteki 0.5.1 raporu ve aynı komut oturumunun **çıkış kodu 0** sonucu okundu; raporun üç kontrolü de başarılıydı. Bu iletişim gecikmesi test başarısızlığı diye sayılmadı ve sonuç alınmadan başarı iddia edilmedi.
+- Son Windows raporu: [QA_REPORT.json](QA_REPORT.json).
+- Son Linux raporu: [QA_REPORT-0.6.0-cloud.json](QA_REPORT-0.6.0-cloud.json).
+- İlk Windows denemesi ve yakalanan hatalar: [QA_REPORT-0.6.0-windows-initial.json](QA_REPORT-0.6.0-windows-initial.json).
+- Önceki başarılı 0.5.1 kaydı: [QA-0.5.1.md](QA-0.5.1.md), [QA_REPORT-0.5.1.json](QA_REPORT-0.5.1.json).
 
-## 0.5.1'de eklenen hata kanıtları
+## İlk Windows kontrolü neden başarısızdı?
 
-Python paketi 335'ten 349 teste çıktı. Yeni 14 regresyon, aşağıdaki somut riskleri geçici verilerle ele alır:
+İlk Windows denemesinde 504 testte 10 başarısızlık ve 5 hata vardı. Bu sonuç saklandı ve başarılı gibi raporlanmadı. İki uygulama hatası ve test ortamına özgü bir kurulum koşulu ayrıştırıldı:
 
-| Alan | Kanıtlanan davranış |
-| --- | --- |
-| Eski YouTube durum sorgusu | Aynı iş arada yeni Shorts yükleyip tekrar `uploaded` olduğunda eski başarı/geçici hata/engellenme yanıtı yeni sonucu ezemez. Ham JSON karşılaştırması biçim farklarıyla da çalışır; iç kontrol alanı public iş yanıtına çıkmaz. |
-| İndirici hata sarmalaması | İlerleme sırasında disk bekleme `waiting_space` olarak ve tüketilmemiş deneme hakkıyla korunur. Geçici süre sınırı yeniden deneme yolunda kalır; kontrol istisnalarının önceliği korunur. |
-| İnceleme API'si | NUL, BEL ve geçersiz UTF-8 surrogate içeren başlık HTTP 400 alır; eski başlık ve inceleme kaydı değişmez. |
-| Kanal sürümü | Eski form yeni kanal ayarını veya kapatılmış takibi tekrar yazamaz. Çakışma sırasında kullanıcı taslağı saklanır. |
-| Runtime onarımı | Bozuk kayıt yalnızca sürüm 0'a bağlı açık duraklatma isteğiyle onarılır. Onarım sonrası da duraklatılmış kalır; normal devam eylemi ayrıdır. CLI `pause` ve `resume` sözleşmesi aynı şekilde korunur. |
-| Üretilen kapak | Mevcut hedef bağlantı reddedilir; eski öngörülebilir geçici bağlantı açılmaz. Kodlama hatası eski kapağı değiştirmez ve yarım geçici dosyayı temizler. |
+1. Windows'ta yol üzerinden alınan `ctime` oluşturulma zamanını, açık dosya üzerinden alınan `ctime` değişiklik zamanını gösterebiliyordu. Bu fark sağlam dosyaları `planned_file_changed` gerekçesiyle engelliyordu. Parmak izi Windows'ta ortak `st_birthtime_ns` ile normalleştirildi; kimlik, boyut, mtime, bağlantı sayısı ve SHA-256 korunuyor.
+2. Yalnızca `FILE_READ_ATTRIBUTES` isteyen dizin tutamacı yeniden adlandırmayı engellemiyordu. `FILE_LIST_DIRECTORY` erişimi eklenerek silme paylaşımının reddedilmesi etkili hale getirildi. Geçici native deneyde izin verilen yeniden adlandırma artık paylaşım hatası aldı.
+3. Windows hesabı symlink oluşturma yetkisine sahip değildi. Bu dört hazırlık hatası açık yetenek atlamalarına çevrildi. Hardlink ve kayıt klasörü korumaları bağımsız, çalışan testlere ayrıldı; gerçek Windows tutamaç testleri atlanmadı.
 
-Panelin dört yeni denetim grubu ana kontrol komutunun içindedir:
+Düzeltmelerin ardından Windows'ta odaklı depolama paketi **42 testte 0 hata, 6 atlama**, örnek paketi **44 testte 0 hata, 9 atlama** verdi. Sonra yukarıdaki toplu kapı tekrar çalıştırıldı. Test paketi 0.5.1'deki 349'dan 509 teste çıktı.
 
-1. Kanalın başlangıç sürümünü koruma, çakışmada taslağı saklama ve açıkça kaydedilmiş ayara dönme.
-2. Kaydedilmemiş veya kaydı başarısız olmuş incelemeyle yeniden denemeyi engelleme; ancak başarılı kayıttan sonra kuyruğa alma.
-3. Bozuk runtime durumunu gösterme, eski aktif yanıtları reddetme, duraklatılmış onarım ve ayrı devam eylemi.
-4. Kanal reset/kayıt/tarama isteği sürerken gerçek panel çıkışı ve yeniden bağlantı: eski yanıt yeni oturumun verisini veya busy durumunu değiştiremez.
+## Karşı inceleme ve yeni kapsam
 
-Bu gruplar gerçek panel JavaScript işlevlerini kontrollü DOM ve fetch yanıtlarıyla çalıştırır. Chrome senaryoları yerel test sunucusunda gerçek tarayıcı davranışını kontrol eder; kanal çakışması/reset, başarısız inceleme sonrası retry ve runtime onarım/devam adımları mevcut senaryo gruplarına eklendi. Sonuçtaki 59 grup etiketi, tek tek bütün assertion sayısı değildir.
+Ayrıntılı hata/etki/düzeltme listesi [AUDIT-0.6.0.md](AUDIT-0.6.0.md) içindedir. Başlıca doğrulamalar:
 
-## Ortama bağlı atlamalar
-
-Windows hesabı sembolik bağlantı oluşturamadığı için şu beş test atlandı:
-
-- `test_symbolic_link_outputs_are_rejected_when_supported`
-- `test_generated_cover_rejects_link_without_overwriting_target`
-- `test_predictable_old_temporary_link_is_never_followed`
-- `test_reset_never_touches_renamed_final_or_outside_file`
-- `test_symbolic_cover_files_and_directories_are_not_followed_or_overwritten`
-
-Bu beşi Linux'ta başarılıdır. Linux'ta atlanan beş kontrolün üçü Google OAuth SDK, ikisi yt-dlp bağımlılığının bu ortamda bulunmamasındandır; Windows'ta kurulu bağımlılıklarla başarılıdır. Gerçek hesap girişine veya platform erişimine ihtiyaç duyan test yapılmış sayılmaz.
+- Ayrı deneme profili üretim veritabanı, yan dosya veya yanlış rol üzerinden ana kuyruğu açamaz. Gerçek CLI/HTTP deneme devamı, geçici üretim veritabanındaki 19 işi ve duraklatmayı aynen korur.
+- Örnek planı yereldir; duraklatılmışken çalıştırma engellenir. Her plan tek kullanımlıktır. Toplam gövde, başlık/çerçeve, süre, istek, çözünürlük ve çıktı sınırları uygulanır; büyük VOD'a geri dönüş yoktur.
+- Değişen örnek klasörü/üst klasörü, hata kaydı ve temizliğin başka dosyalara ulaşmasına izin vermez. Kilit bağlantıları dış dosyaya ilk baytı yazamaz.
+- Tamamlanmamış, doğrulanmamış, kaynak olarak kullanılan veya incelenmemiş Shorts içeren işler temizlenmez. Manuel ve otomatik planlar sürüme bağlıdır; dosya emekliliği, eşzamanlı kaynak ekleme ve yeniden deneme ile koordine edilir.
+- Deneme işçisinin başlatma/kapanış yarışı, açık durdurma ve join ile ele alınır. Sample profili keşif, üretim, platform ve saklama işçilerini başlatmaz.
+- Yönetici yetkisi, aynı kaynaktan yazma, ayar sürümü çakışması, kaybolan yanıt, eski oturum yanıtı, plan süresi ve açık onay kontrol edilir.
+- Windows başlangıç planı, sahip olunan kayıt, gizli başlatma, dönen günlük ve sınırlı yeniden başlatma davranışı sahte kayıt/işlem arayüzleriyle sınanır. Gerçek HKCU kaydı kurulmaz.
 
 ## Görsel kontrol
 
-Windows'ta `data/panel-qa-wPgapY/publishing-paused.png` ve `mobile.png` görüntüleri elle incelendi. Başlık/kapak alanları, kaydedilmiş tercih ve duraklatma metni okunabilir; incelenen ekranlarda yatay taşma gözlenmedi. Siyah kapaklar, 52/53 gibi arşiv sayıları ve örnek yayın başlıkları test verisidir.
+Chrome çıktıları `C:\Users\zulak\Downloads\vod-automation\data\panel-qa-UjWRYP` ve `C:\Users\zulak\Downloads\vod-automation\data\maintenance-qa-S2MQkf` altındadır. Bakım panelinin örnek masaüstü ve üretim mobil görünümleri gözle incelendi: alanlar ve durum metinleri okunabilir, incelenen görüntülerde yatay taşma yok. Ekranlardaki aktif örnek, hazır dosyalar, sınama amaçlı HTML metni ve başlangıç bildirimleri sentetik tarayıcı verisidir. Gerçek kurulumun durumu aşağıdadır. Görüntüler kaynak ZIP'ine eklenmedi.
 
-Mobil görüntüdeki “İşlemler açık” durumu yalnızca ayrı Chrome test verisine aittir. Gerçek uygulama duraklatılmış kaldı. Bu görüntüler kaynak ZIP'ine eklenmedi; yerel QA klasöründe tutulur.
+## Gerçek kurulumun son yerel durum okuması
 
-## Gerçek Windows kurulumunun salt okunur kontrolü
-
-| Alan | Okunan durum |
+| Alan | Durum |
 | --- | --- |
 | Proje | `C:\Users\zulak\Downloads\vod-automation` |
-| Sürüm | **0.5.1** |
-| Kick / YouTube hedefi | **jantoo / @imjanto** |
-| Gerçek kuyruk | **19 `waiting_space` işi** |
-| Genel duraklatma | **`paused=true`, `revision=1`, `configuration_error=false`** |
-| Deneme modu | **`dry_run=true`** |
-| Görünürlük hedefi | **`private`** |
-| Kaynak kalite politikası | **`preserve`** |
-| Ana servis | **8787 portu kapalı** |
-| YouTube kurulum durumu | **İstemci/token dosyası, hedef kanal kimliği ve izleyici kitlesi seçimi eksik** |
+| Sürüm | **0.6.0** |
+| Kick / YouTube | **jantoo / @imjanto** |
+| Kuyruk | **19 `waiting_space` işi** |
+| Genel kontrol | **`paused=true`, `revision=1`, `configuration_error=false`** |
+| Yükleme modu | **`dry_run=true`** |
+| Görünürlük / üretim kalitesi | **`private` / `preserve`** |
+| Ana panel / deneme paneli | **8787 ve 8788 portları kapalı** |
+| Otomatik temizlik | **Kapalı, politika sürümü 0** |
+| Windows başlangıcı | **Yerel plan hazır; kayıt kurulmamış** |
+| Küçük deneme | **Ayrı `config.sample.json` oluşturuldu, başlangıç duraklatılmış; servis/data klasörü oluşturulmadı** |
+| YouTube bağlantısı | **İstemci/token, hedef kanal kimliği ve izleyici kitlesi seçimi eksik** |
 
-Özel yapılandırmalar, OAuth dosyaları, sanal ortam ve gerçek kuyruk kaynak yamalarıyla değiştirilmedi. Regresyonlar geçici veritabanı, kontrollü sağlayıcı yanıtları, loopback HTTP ve küçük yerel medya örneklerini kullandı. Gerçek kuyruğa düşük kaliteli örnek eklenmedi. Pazartesi veya başka bir tarihte otomatik devam görevi oluşturulmadı.
+Özel üretim yapılandırması, kimlik bilgileri ve medya kaynak yamalarıyla değiştirilmedi. Üretim medya temizliği, Kick metadata/arşiv/medya isteği, OAuth veya YouTube yüklemesi yapılmadı. Paket/model/tarayıcı indirilmedi. Pazartesi veya başka bir tarihte otomatik devam görevi oluşturulmadı.
 
-## Açık kalan işler ve sınırlar
+## Kalan gerçek kullanım adımları
 
-Bu kontrol gerçek Kick liste/metadata/VOD çağrısı, Google OAuth, YouTube yüklemesi, Whisper model indirmesi veya gerçek OBS oturumu içermedi. Yeni paket, model veya tarayıcı kurulmadı.
+Yayıncının masaüstü OAuth kurulumu ve kanal hesabı bağlantısı, doğru YouTube kanal kimliği, izleyici kitlesi ve son başlık/kapak tercihi tamamlanmalıdır. Kullanıcı uygun olduğunda önce ayrı profilde 30–60 saniyelik, düşük çözünürlüklü gerçek örnek; daha sonra kontrollü gizli yükleme ve uzun süreli çalışma deneyi gerekir. Bunların sonuçları bu raporda doğrulanmış değildir.
 
-İlk gerçek kullanım öncesinde yayıncının hesap bağlantısı, doğru kanal kimliği, izleyici kitlesi seçimi ve son başlık/kapak tercihi tamamlanmalıdır. Kullanıcı hazır olduğunda ayrı veri alanında 30–60 saniyelik, 360p/480p seçeneği ve toplam bayt üst sınırı bulunan küçük gerçek deneme modu hazırlanmalıdır; bu mod henüz uygulanmadı.
+Deneme HTTP gövde bütçesi ağ protokolü ek yükünü veya işletim sistemi tamponlarını kapsamaz. Dar HLS desteği her Kick VOD'una uyum garantisi vermez. Depolama temizliği son kaydedilmiş YouTube doğrulamasına dayanır; uzak değişiklikleri yeni sorgu olmadan bilemez. Kaynak dosyalar korunduğundan tam yayın aktarımı için yine yeterli disk alanı gerekir. YouTube'un yeniden işlediği görüntü için kayıpsızlık garantisi verilmez.
 
-Windows başlangıç servisi ve otomatik medya temizleme de henüz yoktur. Silinmiş/özel/süresi dolmuş VOD'a erişim ve bütün tarihsel arşivin eksiksiz bulunması garanti edilmez. Sonucu belirsiz YouTube yüklemesinde tekrar video açmak yerine uzlaştırma istemek bilinçli bir davranıştır.
+## Windows atlamaları
 
-Kaynak kalite politikasının korunması, gerçek Kick ve YouTube görüntülerinin karşılaştırıldığı anlamına gelmez. Uzun süreli bağlantı kesintisi, büyük VOD aktarımı, platformların görüntü işlemesi ve RP bağlamına uygun Shorts seçimi gerçek içerikle ayrıca değerlendirilmelidir.
+- `test_symbolic_link_outputs_are_rejected_when_supported (test_ai_integrity.ShortIntegrityTests.test_symbolic_link_outputs_are_rejected_when_supported)` — 'This Windows account cannot create symbolic links'
+- `test_generated_cover_rejects_link_without_overwriting_target (test_audit_media.GeneratedCoverIsolationTests.test_generated_cover_rejects_link_without_overwriting_target)` — 'This account cannot create symbolic links'
+- `test_predictable_old_temporary_link_is_never_followed (test_audit_media.GeneratedCoverIsolationTests.test_predictable_old_temporary_link_is_never_followed)` — 'This account cannot create symbolic links'
+- `test_reset_never_touches_renamed_final_or_outside_file (test_intake.TransferTests.test_reset_never_touches_renamed_final_or_outside_file)` — 'Symlink creation unavailable'
+- `test_linked_ancestor_is_rejected_before_creating_outside_directories (test_locking.LockFileIntegrityTests.test_linked_ancestor_is_rejected_before_creating_outside_directories)` — 'This account cannot create symbolic links'
+- `test_symlink_never_changes_empty_external_file (test_locking.LockFileIntegrityTests.test_symlink_never_changes_empty_external_file)` — 'This account cannot create symbolic links'
+- `test_database_alias_added_after_initialization_is_rejected_on_resume (test_profile_isolation.ProfileIsolationTests.test_database_alias_added_after_initialization_is_rejected_on_resume)` — 'This Windows user cannot create test symlinks'
+- `  test_linked_sqlite_sidecars_are_refused_before_constructor_or_connection (test_profile_isolation.ProfileIsolationTests.test_linked_sqlite_sidecars_are_refused_before_constructor_or_connection) (phase='constructor', suffix='-wal')` — 'This Windows user cannot create test symlinks'
+- `  test_linked_sqlite_sidecars_are_refused_before_constructor_or_connection (test_profile_isolation.ProfileIsolationTests.test_linked_sqlite_sidecars_are_refused_before_constructor_or_connection) (phase='constructor', suffix='-shm')` — 'This Windows user cannot create test symlinks'
+- `  test_linked_sqlite_sidecars_are_refused_before_constructor_or_connection (test_profile_isolation.ProfileIsolationTests.test_linked_sqlite_sidecars_are_refused_before_constructor_or_connection) (phase='constructor', suffix='-journal')` — 'This Windows user cannot create test symlinks'
+- `  test_linked_sqlite_sidecars_are_refused_before_constructor_or_connection (test_profile_isolation.ProfileIsolationTests.test_linked_sqlite_sidecars_are_refused_before_constructor_or_connection) (phase='connection', suffix='-wal')` — 'This Windows user cannot create test symlinks'
+- `  test_linked_sqlite_sidecars_are_refused_before_constructor_or_connection (test_profile_isolation.ProfileIsolationTests.test_linked_sqlite_sidecars_are_refused_before_constructor_or_connection) (phase='connection', suffix='-shm')` — 'This Windows user cannot create test symlinks'
+- `  test_linked_sqlite_sidecars_are_refused_before_constructor_or_connection (test_profile_isolation.ProfileIsolationTests.test_linked_sqlite_sidecars_are_refused_before_constructor_or_connection) (phase='connection', suffix='-journal')` — 'This Windows user cannot create test symlinks'
+- `test_sample_root_directory_alias_is_refused (test_profile_isolation.ProfileIsolationTests.test_sample_root_directory_alias_is_refused)` — 'This Windows user cannot create test symlinks'
+- `test_symlinked_sample_database_cannot_resume_production (test_profile_isolation.ProfileIsolationTests.test_symlinked_sample_database_cannot_resume_production)` — 'This Windows user cannot create test symlinks'
+- `test_symbolic_cover_files_and_directories_are_not_followed_or_overwritten (test_publishing.PublishingTests.test_symbolic_cover_files_and_directories_are_not_followed_or_overwritten)` — 'Symbolic links unavailable on this OS/account'
+- `test_cleanup_and_manifest_write_reject_replaced_sample_symlink (test_samples.FilesystemSafetyTests.test_cleanup_and_manifest_write_reject_replaced_sample_symlink)` — 'Directory symlinks unavailable; native pinned-handle test covers Windows rename'
+- `test_cleanup_and_write_reject_linked_ancestor_even_when_leaf_is_plain_directory (test_samples.FilesystemSafetyTests.test_cleanup_and_write_reject_linked_ancestor_even_when_leaf_is_plain_directory)` — 'Directory symlinks unavailable; native pinned-handle test covers Windows rename'
+- `test_cleanup_rechecks_scope_between_each_finite_file (test_samples.FilesystemSafetyTests.test_cleanup_rechecks_scope_between_each_finite_file)` — 'Windows pinned directories prevent replacement; covered separately'
+- `test_failed_run_cannot_clean_or_write_through_replacement_folder (test_samples.FilesystemSafetyTests.test_failed_run_cannot_clean_or_write_through_replacement_folder)` — 'Windows pinned directories prevent replacement; covered separately'
+- `test_manifest_swap_just_before_commit_preserves_original_and_outside (test_samples.FilesystemSafetyTests.test_manifest_swap_just_before_commit_preserves_original_and_outside)` — 'Windows pinned directories prevent replacement; covered separately'
+- `test_media_subprocess_cwd_stays_in_original_scope_after_path_swap (test_samples.FilesystemSafetyTests.test_media_subprocess_cwd_stays_in_original_scope_after_path_swap)` — 'POSIX descriptor cwd; Windows pins prevent directory rename'
+- `test_plain_directory_replacement_is_rejected_by_identity (test_samples.FilesystemSafetyTests.test_plain_directory_replacement_is_rejected_by_identity)` — 'Windows pinned directories prevent replacement; covered separately'
+- `test_symlinked_sample_root_is_rejected (test_samples.PlanningTests.test_symlinked_sample_root_is_rejected)` — 'Symlinks unavailable'
+- `test_traversal_symlinks_and_corrupt_manifests_never_expose_foreign_bytes (test_samples.PlanningTests.test_traversal_symlinks_and_corrupt_manifests_never_expose_foreign_bytes)` — 'Symlinks unavailable'
+- `test_install_refuses_log_directory_link_before_mutating_registry (test_startup.StartupTests.test_install_refuses_log_directory_link_before_mutating_registry)` — 'This Windows user cannot create test symlinks'
+- `test_lock_file_link_is_rejected_without_touching_target (test_startup.StartupTests.test_lock_file_link_is_rejected_without_touching_target)` — 'This Windows user cannot create test symlinks'
+- `test_log_file_and_backup_links_are_rejected (test_startup.StartupTests.test_log_file_and_backup_links_are_rejected)` — 'This Windows user cannot create test symlinks'
+- `test_directory_swap_after_last_database_check_is_rejected (test_storage.StorageTests.test_directory_swap_after_last_database_check_is_rejected)` — 'POSIX directory rename; Windows pins prevent this mutation'
+- `test_existing_output_source_alias_is_protected (test_storage.StorageTests.test_existing_output_source_alias_is_protected)` — 'This account or filesystem cannot create symbolic links'
+- `test_linked_jobs_parent_does_not_get_traversed (test_storage.StorageTests.test_linked_jobs_parent_does_not_get_traversed)` — 'This account or filesystem cannot create symbolic links'
+- `test_output_symlink_never_deletes_external_bytes (test_storage.StorageTests.test_output_symlink_never_deletes_external_bytes)` — 'This account or filesystem cannot create symbolic links'
+- `test_swapped_job_directory_after_plan_is_not_followed (test_storage.StorageTests.test_swapped_job_directory_after_plan_is_not_followed)` — 'This account or filesystem cannot create symbolic links'
+- `test_symlink_swap_at_atomic_rename_is_quarantined_without_deleting_target (test_storage.StorageTests.test_symlink_swap_at_atomic_rename_is_quarantined_without_deleting_target)` — 'POSIX quarantine regression; Windows uses handle disposition'
 
-Ağ koruması Python socket/DNS ve izin verilen alt süreçler ile test tarayıcısının isteklerini kapsar; işletim sistemi güvenlik duvarı değildir. Genel duraklatma kontrol noktalarında uygulanır; başlamış çağrının anında kesildiği veya sıfır bayt aktardığı söylenmez.
+## Linux atlamaları
 
-Devam kararı [DEVELOPMENT.md](DEVELOPMENT.md), kalite yaklaşımı [QUALITY.md](QUALITY.md), hesap kurulum rehberi [YOUTUBE_SETUP.md](YOUTUBE_SETUP.md) içindedir. Son yerel Git kaydı teslim mesajında ve kaynak paketinin `RELEASE_MANIFEST.json` dosyasında belirtilir.
+- `test_real_client_uses_only_plain_handler_and_an_empty_cookie_jar (test_kick_vod.KickVODTests.test_real_client_uses_only_plain_handler_and_an_empty_cookie_jar)` — 'yt-dlp not installed'
+- `test_wrapped_download_disk_full_is_recognized_but_text_and_other_io_errors_are_not (test_kick_vod.KickVODTests.test_wrapped_download_disk_full_is_recognized_but_text_and_other_io_errors_are_not)` — 'yt-dlp dependency not installed'
+- `test_windows_scope_prevents_folder_and_ancestor_rename (test_samples.FilesystemSafetyTests.test_windows_scope_prevents_folder_and_ancestor_rename)` — 'Windows directory-sharing regression'
+- `test_windows_directory_data_access_pins_leaf_and_ancestors (test_storage.StorageTests.test_windows_directory_data_access_pins_leaf_and_ancestors)` — 'Windows directory sharing must be checked natively'
+- `test_windows_real_path_and_read_handle_fingerprints_match_after_metadata_change (test_storage.StorageTests.test_windows_real_path_and_read_handle_fingerprints_match_after_metadata_change)` — 'Windows lstat/fstat interoperability regression'
+- `test_windows_verified_handle_prevents_same_size_write_after_hash (test_storage.StorageTests.test_windows_verified_handle_prevents_same_size_write_after_hash)` — 'Windows verified-handle sharing regression'
+- `test_authorize_bad_explicit_id_or_handle_lookup_failure_preserves_token (test_youtube.YouTubeProtocolTests.test_authorize_bad_explicit_id_or_handle_lookup_failure_preserves_token)` — 'Google OAuth SDK is not installed; no package download in offline QA'
+- `test_authorize_checks_handle_before_replacing_existing_token (test_youtube.YouTubeProtocolTests.test_authorize_checks_handle_before_replacing_existing_token)` — 'Google OAuth SDK is not installed; no package download in offline QA'
+- `test_authorize_resolves_unknown_id_from_matching_handle (test_youtube.YouTubeProtocolTests.test_authorize_resolves_unknown_id_from_matching_handle)` — 'Google OAuth SDK is not installed; no package download in offline QA'

@@ -1,4 +1,4 @@
-# Geliştirme kararı ve devam kaydı — 0.5.1
+# Geliştirme kararı ve devam kaydı — 0.6.0
 
 Tarih: 6 Aralık 2026, Europe/Istanbul.
 
@@ -6,17 +6,24 @@ Tarih: 6 Aralık 2026, Europe/Istanbul.
 
 Kullanıcının disk alanı sınırlı; yüksek hızlı bağlantısı pazartesiye kadar olmayacak. Gerçek denemeleri şu anda yapmak istemiyor. Sonraki gerçek denemeler kısa ve düşük çözünürlüklü örneklerle yapılmalı. Bu istek mevcut tam yayınların kalite ayarını düşürme veya pazartesi kendiliğinden çalıştırma izni değildir.
 
-Gerçek Kick liste/metadata sorgusu, VOD indirme, YouTube yükleme, model indirme veya yeni paket/tarayıcı kurulumu bu geliştirme turunun kapsamı dışındadır. İzin verilen geliştirme doğrulaması: SQLite, loopback HTTP, sahte platform/model yanıtları ve küçük yerel FFmpeg örnekleri. `automation_paused=true` ve `dry_run=true` korunur; otomatik pazartesi devamı veya başka bir takvim görevi yoktur.
+Gerçek Kick liste/metadata sorgusu, VOD indirme, YouTube yükleme, model indirme veya yeni paket/tarayıcı kurulumu bu geliştirme turunun kapsamı dışındadır. İzin verilen geliştirme doğrulaması: geçici SQLite/dosya örnekleri, loopback HTTP, sahte platform/model yanıtları ve küçük yerel FFmpeg örnekleri. Ana servis durdurulmuş, `paused=true`, `dry_run=true`, `privacy=private`, `video_reencode_policy=preserve` ve 19 `waiting_space` işi korunmuştur. Gerçek medya temizlenmez ve Windows başlangıç kaydı kurulmaz. Otomatik pazartesi devamı veya başka bir takvim görevi yoktur.
 
-## 0.5.1 bağımsız eleştirmen denetimi
+## 0.6.0'da uygulanan işler
 
-Denetim temiz Windows kaydı `2c22682a7e6ce84b78b65df9c8ea37224e317b8b` ve onunla doğrulanmış 65 kaynak dosyası üzerinden başladı. Üç ayrı incelemeci yayınlama/durum geçişlerini, VOD alımı/kuyruğunu ve panel/API akışlarını ele aldı. Medya dosyası denetimi ve değişikliklerin karşı incelemesi ayrıca yapıldı.
+| Alan | Uygulanan davranış | Kalan gerçek doğrulama |
+| --- | --- | --- |
+| Küçük örnek | Ayrı profil/DB, tek kullanımlık plan, 30–60 saniye, 360p/480p tavanı, HTTP gövdesi ve süre bütçesi | Kullanıcı hazır olduğunda tek bir desteklenen gerçek VOD |
+| Yerel kurulum | `/maintenance`, `preflight`, mevcut araç ve hesap dosyalarının kontrolü | Gerçek OAuth, hedef kanal ve platform erişimi |
+| Depolama | Sınırlı envanter, önizleme planı, doğrulanmış türetilmiş dosyaların açık onayla temizliği; otomatik politika kapalı | Üretim medyasında ancak ayrıca seçilmiş ve incelenmiş işlem |
+| Windows başlangıcı | `startup plan/status/install/remove`, HKCU kullanıcı oturum açılışı, gizli başlatıcı ve sınırlı yeniden başlatma | Açık kurulum seçimi ve sonraki gerçek oturum açılışı |
 
-Yedi somut başlangıç hatası tekrar üretildi ve düzeltildi: eski durum sorgusunun yeni Shorts sonucunu ezmesi, indiricinin disk/geçici hata türlerini kaybetmesi, kaydedilmemiş incelemeyle yeniden deneme, eski kanal sekmesinin yeni ayarı ezmesi, bozuk runtime kaydının yanlış görünmesi ve onarım eksikliği, geçersiz başlığın geç kabulü, kapak oluştururken mevcut dosya bağlantısını izleme. Karşı inceleme yeni reset eyleminde oturum kapanınca busy durumunun takılı kalmasını da yakaladı; teslimden önce düzeltildi. Gerçek platformlara bağlanmadan kanıt üretildi.
+Küçük deneme, üretimin düşük kaliteli bir çalışma seçeneği değildir: kendi veri alanı ve duraklatma kaydı vardır; arşiv/tam VOD/AI/OBS/YouTube işçileri başlatılmaz. İlk örnek için ana panelde `resume` kullanılmaz. `execution.profile` DB rolü, kanonik yol eşleşmesi ve DB/yan dosyalarındaki temel bağlantı kontrolleri yanlışlıkla üretim veritabanının açılmasını engeller. Yerel dosyaları değiştirebilen bir kullanıcıya karşı OS erişim izinlerinin yerini almaz.
 
-Kaynak/test değişiklikleri Windows reposuna mevcut içerikle eşleşen yamalarla uygulandı. Ayrıntılı bulgular [AUDIT-0.5.1.md](AUDIT-0.5.1.md), son bütünleşik doğrulama [QA.md](QA.md), ham sonuçlar `QA_REPORT.json` ve `QA_REPORT-0.5.1-cloud.json` içindedir. 0.5.0 sonucu `QA-0.5.0.md` / `QA_REPORT-0.5.0.json` olarak korunur; aşağıdaki önceki geliştirme kayıtları yeni test sonucu sayılmaz.
+Örnek sınırı 1–64 MiB'dır; varsayılan 24 MiB tüm tüketilen HTTP yanıt gövdelerini ve ayrılan küçük POST gövdesini toplar. HTTP başlıkları, DNS/TCP/TLS ve OS/TLS tamponları bu sayaçta değildir. Yalnızca desteklenen tamamlanmış, şifresiz MPEG-TS HLS kaynağı ve sağlayıcıda mevcut düşük çözünürlük kullanılır; HD veya tam VOD indirme geri dönüşü yoktur. Hata, duraklatma ve kapanış sonrasında otomatik indirme devamı yapılmaz. Ayrıntılar: [SAMPLES.md](SAMPLES.md).
 
-0.5.1 kaynaklarıyla gerçek yerel durum yeniden okundu: `paused=true`, `revision=1`, `configuration_error=false`, `dry_run=true`, `privacy=private`, kalite politikası `preserve`, 19 `waiting_space` işi ve kapalı 8787 portu. OAuth istemci/token dosyası, hedef kanal kimliği ve kitle seçimi henüz yapılandırılmadı. Bu okuma yeni indirme veya yükleme başlatmadı.
+Temizleme yalnızca son yerel YouTube kaydı `processed/private` olan, manifest/yükleme/boyut/SHA-256 kanıtları uyuşan tamamlanmış işlerin türetilmiş çıktıları içindir. Yeni YouTube sorgusu yapmaz; uzak taraftaki sonradan değişiklikleri bilemez. Kaynaklar, indirme dosyaları, DB, kimlik bilgileri, kapaklar ve manifestler korunur. Otomatik politika kapalı başlar, genel duraklatma veya `dry_run` açıkken çalışmaz; manuel plan onayı ayrı bir dosya silme eylemidir. Ayrıntılar: [STORAGE.md](STORAGE.md).
+
+Windows başlangıcı kullanıcı oturum açılışına aittir; hizmet veya giriş öncesi açılış değildir. Kurulum uygulamayı hemen çalıştırmaz ve duraklatmayı kaldırmaz. Yerel hazırlık sonucu da canlı bağlantı testi değildir. Güncel platform testleri, atlamalar ve sınırlar [QA.md](QA.md) içindedir; bu kayıt bütün hataların kapandığı veya gerçek sağlayıcı uyumluluğunun doğrulandığı iddiası taşımaz.
 
 ## Yayıncının 0.5 için netleştirdiği akış
 
@@ -33,26 +40,12 @@ Bu adayda ilgili uygulama sözleşmeleri:
 
 Google Cloud, masaüstü OAuth, doğru kanal kimliğinin kaydedilmesi, içerik sahibinin izleyici kitlesi seçimi ve uzun video/özel kapak uygunluğu için [YOUTUBE_SETUP.md](YOUTUBE_SETUP.md) esas alınır. `authorize` genel duraklatma açıkken engellenir. İleride yetkilendirme yapılırken ana sunucu durmuş, `dry_run=true` korunmuş olmalı; `--config config.json` alt komuttan önce verilerek `resume → authorize → pause` sırası izlenmelidir. Son duraklatma, yetkilendirme başarısız olsa bile yapılır. Çalışan sunucuda yalnızca OAuth için genel devam açılmaz; bu işlem gerçek kuyruğu da serbest bırakabilir.
 
-## Windows kurulumunun önceki durum kaydı
+## Kaynak ve önceki teslim kayıtları
 
-Aşağıdaki gözlemler 0.4 çalışması sırasında, bağlantı kesilmeden önce kaydedildi. 0.5 kurulumunun veya yeni testlerin sonucu sayılmaz:
+0.6.0 çalışması 0.5.1 kaynak tabanı üzerinden sürer. Windows projesi `C:\Users\zulak\Downloads\vod-automation` konumundadır. Özel yapılandırma, gerçek `data`, OAuth dosyaları ve sanal ortam kaynak tesliminin parçası değildir; güncellemede korunmalıdır. Kaynak kopyasının testleri ile Windows kurulumunda yapılan doğrulama ayrı sonuçlardır.
 
-- Proje: `C:\Users\zulak\Downloads\vod-automation`.
-- Başlangıç Git kaydı: `1d1efc20d2b53b91166852f2ceb3dd9410b74566`, sürüm 0.3.0.
-- Ana servis durduruldu; `127.0.0.1:8787` portunun kapalı olduğu doğrulandı.
-- Gerçek kuyrukta 19 `waiting_space` işi korundu.
-- Veritabanı kopyası `data/pre-0.4-bb855702.sqlite` olarak kaydedildi.
-- `runtime_control` kaydı `paused=true`, `revision=1` olarak yazıldı.
-- Mevcut özel `config.json` içine `automation_paused=true` eklendi; diğer kullanıcı ayarları korundu.
-- Gerçek işlerin kalite politikası değiştirilmedi; üretim kuyruğuna düşük kalite örneği eklenmedi.
+Önceki 0.4 bağlantı kesintisi 0.5 birleştirmesinde giderildi; açık engel olarak taşınmaz. Eski yedek `data/pre-0.4-bb855702.sqlite` ve sonraki tarihli raporlar geçmiş kayıttır. 0.5.1 bağımsız denetimi `2c22682a7e6ce84b78b65df9c8ea37224e317b8b` tabanıyla başladı; doğrulanmış yedi bulgu [AUDIT-0.5.1.md](AUDIT-0.5.1.md) içinde tutulur. 0.5.0 kanıtı [QA-0.5.0.md](QA-0.5.0.md) içindedir. Bu geçmiş sayılar yeni sürümün test sonucu olarak kullanılmaz.
 
-Ardından bir dosya yazma isteği ve salt okuma denemeleri MCP zaman aşımı döndürdü. Belirsiz yazma işlemi tekrar gönderilmedi. **0.5 çalışmasında bağlantı geri geldi:** Windows'taki 55 kaynak dosyası değişiklik öncesinde okundu ve ayrı kopyaya alındı; kısmen uygulanmış 0.4 değişiklikleri belirlenerek 0.5 kaynakları mevcut içerik denetlenen yamalarla birleştirildi. Önceki kesinti artık açık bir engel değildir.
-
-## Bu kaynak kopyasının kökeni
-
-Bağlantı kesintisinden sonra son doğrulanmış 0.3 kaynak paketi ayrı bir çalışma kopyasına alındı. Duraklatma, panel, ağ kontrol noktaları, döküm bütünlüğü ve çevrimdışı test değişiklikleri korunmuş uygulama sözleşmeleriyle yeniden oluşturuldu. 0.5 adayı bu kaynak üzerinde yayıncının başlık/kapak ve gizli yükleme gereksinimlerini ekler. Bazı dosyalar önceki kayıtlarla byte düzeyinde aynı değildir; bu kopya Windows çalışma ağacının birebir yedeği diye sunulmaz.
-
-Kaynak kopyasının kontrolleri ile Windows kurulumunun doğrulanması ayrı sonuçlardır. Önceki 0.5.0 birleştirmesinde Linux'ta 335 testin 330'u, Windows'ta 335 testin 332'si geçti; ortama bağlı atlamalar ayrı raporlandı. O sürümde ayrıca 54 panel mantık kontrolü ve 59 gerçek Chrome senaryosu geçti. Bu geçmiş kanıt [QA-0.5.0.md](QA-0.5.0.md), `QA_REPORT-0.5.0.json` ve `QA_REPORT-0.5-cloud.json` içindedir. 0.5.1'in son sonucu güncel [QA.md](QA.md) içindedir.
 
 ## Kalıcı duraklatmanın davranışı
 
@@ -62,23 +55,28 @@ Duraklatma sırasında katalog, iş listesi ve mevcut çıktıların yerel öniz
 
 Bir işi duraklatmak hata denemesi tüketmez. Depolama beklemesi, yükleme aşaması, hazırlanmış dosyalar, keşif adayları ve aktarım kimlikleri korunur. Doğrudan dosya yedek indirmesi kısmi dosyayı saklasa da sonraki denemeye baştan başlar; Kick adaptörünün parça devamıyla aynı davranış değildir.
 
-## Sonraki gerçek küçük örnek modu — henüz uygulanmadı
+## Kullanıcı hazır olduğunda ilk küçük örnek
 
-İlk gerçek deneme kullanıcı hazır olduğunda şu koşullarla ayrıca hazırlanmalı:
+Özellik uygulanmıştır; bu geliştirme sırasında gerçek örnek başlatılmaz. Sonraki kullanım sırası:
 
-1. Sağlayıcıda bulunan en fazla 360p veya 480p görüntü sürümü seçilsin. İstenilen sürüm yoksa bütün yüksek kaliteli video indirilmesin; kontrollü açıklamayla durulsun.
-2. Tek örnek yaklaşık 30–60 saniye olsun. Yalnızca gereken HLS parçaları alınsın; tam yayını indirip sonra küçültme yapılmasın.
-3. Örnek için açık bir toplam indirme baytı üst sınırı ve disk payı olsun. Çıktı küçük olsa bile uzak verinin tamamını tüketebilecek bir uygulama kabul edilmesin.
-4. Ayrı veri klasörü, iş kimliği ve kaynak/ayar imzası kullanılsın. Kısa örnek tam VOD olarak tamamlanmış sayılmasın; üretim önbelleğine veya 19 gerçek işe karışmasın.
-5. İlk örnek yükleme kapalı hazırlanabilsin. Yetkili hesap bağlandıktan sonra ayrıca seçilmiş private yükleme ile hedef davranışı ölçülsün.
-6. Örnek silme veya yeniden indirme açıkça görünür olsun. Mevcut özgün kayıtlar otomatik silinmesin.
+1. `START_SAMPLE_PANEL.bat` ile ayrı, duraklatılmış deneme panelini açın. Oluşturulan `config.sample.json`, ayrı veri alanı ve kanal seçimini kontrol edin. Varsayılan sayfa `http://127.0.0.1:8788/maintenance` olur.
+2. Tamamlanmış VOD bağlantısını, 30 saniye/360p seçimini, 24 MiB HTTP gövde bütçesini ve süre sınırını kaydedip planı inceleyin. Plan oluşturmak ağ isteği yapmaz.
+3. Yalnızca deneme profilinin internetini açın, sonra tek planı çalıştırın. Ana üretim profilini devam ettirmeyin. Sonucu, sayaçları ve yerel MP4'ü inceleyip deneme profilini tekrar duraklatın.
+4. Desteklenmeyen kaynak veya sınır hatasında açıklamayı inceleyin; otomatik yeniden deneme/kalite yükseltme yoktur. Yeni deneme yeni açık plan ve bütçe gerektirir.
+5. Google hesabı ayrıca bağlandıktan sonra private aktarım ayrı bir test olarak seçilir. Örnek modu kendiliğinden yükleme yapmaz.
 
-Bu listenin varlığı gerçek denemeyi başlatmaz. Takvim görevi veya otomatik pazartesi devamı oluşturulmadı.
+CLI eşdeğerlerinde `--config` alt komuttan önce gelir:
 
-## Önceki yerel birleştirme ve kalan gerçek işler
+```bat
+.venv\Scripts\python.exe -m vod.app --config config.json init-sample
+.venv\Scripts\python.exe -m vod.app --config config.sample.json preflight
+.venv\Scripts\python.exe -m vod.app --config config.sample.json sample list
+.venv\Scripts\python.exe -m vod.app --config config.json storage inventory
+.venv\Scripts\python.exe -m vod.app --config config.json startup plan
+```
 
-Windows kaynakları karşılaştırıldı ve birleştirildi. Kurulu bağımlılıklarla `tools/verify.py --offline --browser` çıkış kodu 0 ile tamamlandı; yeni paket, model veya tarayıcı indirilmedi. Python testleri ve Chrome kontrolünde beklenmeyen dış ağ girişimi yoktur. Gerçek kuyruk son yerel uygulama okumasında hâlâ 19 `waiting_space` işinden oluşmaktadır; `paused=true`, `revision=1`, `dry_run=true`, `privacy=private` ve `video_reencode_policy=preserve` korunmuştur. Ana servis başlatılmadı; 8787 portu kapalıdır.
+`init-sample` bir kez kullanılır; mevcut dosyanın üzerine yazmaz. `sample plan/run/show`, güvenli devam/duraklatma sırası ve panel/CLI kilidi [SAMPLES.md](SAMPLES.md) içinde açıklanır. `startup plan` kayıt kurmaz, `storage inventory` medya silmez; sırf bu kontroller için üretim internetini açmak gerekmez.
 
-`config.json`, `config.agent.json`, gerçek işler, OAuth dosyaları ve sanal ortam kaynak kopyasından değiştirilmedi. Testler geçici veriler kullandı; ekran görüntüleri ayrı `data/panel-qa-*` klasörlerindedir. Teslim kaynak paketinde özel ayarlar, veritabanı, kimlik bilgileri, bağımlılıklar ve medya yoktur. Yerel Git kayıt kimliği teslim mesajında ve paket manifestinde belirtilir.
+## Kalan gerçek kurulum ve içerik değerlendirmesi
 
-Kalan gerçek çalışmalar: yayıncının Google OAuth bağlantısı, hedef kanal kimliği, izleyici kitlesi seçimi ve son başlık/kapak tercihi; ardından kullanıcı hazır olduğunda ayrı küçük örnek modu ve kontrollü private aktarım. Uzun VOD, gerçek ağ kesintisi, YouTube görüntü kalitesi ve RP aday seçimi için gerçek içerik doğrulaması hâlâ gereklidir. Bu devam kaydı işlemleri açmaz veya takvim görevi oluşturmaz.
+Yayıncının Google OAuth bağlantısı, hedef kanal kimliği, izleyici kitlesi seçimi ve son başlık/kapak tercihi henüz tamamlanmamıştır. İlk gerçek küçük örnek, ardından ayrıca seçilmiş private aktarım, uzun VOD, gerçek ağ kesintisi, YouTube görüntü kalitesi ve RP aday seçimi için içerik doğrulaması gerekir. İsteğe bağlı OBS ve Windows oturum açılışı gerçek ortamda ayrıca sınanır. Kurulu kaynakların son yerel doğrulaması ve teslim kayıt kimliği [QA.md](QA.md) ile teslim mesajında tutulur. Bu devam kaydı işlemleri açmaz, medya silmez veya takvim görevi oluşturmaz.
