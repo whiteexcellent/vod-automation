@@ -6,6 +6,12 @@ Kick kanal bağlantısından erişilebilen herkese açık FiveM RP VOD'larını 
 
 **6 Aralık 2026 çalışma kararı:** Kısıtlı internet ve disk nedeniyle gerçek kanal taraması, VOD indirme, yükleme ve model indirme denemeleri ertelendi. Ana servis durdurulmuş, `paused=true` ve `dry_run=true` durumundadır; 19 `waiting_space` işi korunur. Bu turda gerçek medya temizlenmez ve Windows başlangıç kaydı kurulmaz. Pazartesi veya başka bir tarihte otomatik devam kuralı yoktur. Küçük örnek özelliği uygulanmıştır; ilk gerçek kullanım kullanıcı hazır olduğunda [deneme rehberine](docs/SAMPLES.md) göre yapılır. Üretimin `preserve` kalite politikası korunur.
 
+## GitHub ve otomatik kontroller
+
+Kaynak deposu: [whiteexcellent/vod-automation](https://github.com/whiteexcellent/vod-automation). Depo özeldir; görüntülemek için yetkili GitHub hesabıyla oturum açılmalıdır. Git yalnızca kaynak kodu, örnek yapılandırmaları ve dokümantasyonu taşır. Gerçek ayarlar, OAuth dosyaları, yerel veritabanı ve medya dosyaları bu yedeğin dışındadır.
+
+GitHub Actions, `main` değişikliklerinde, `main` hedefli pull request'lerde ve elle başlatıldığında Windows ile Linux üzerinde `python -X utf8 tools/verify.py --offline` çalıştırır. Bağımlılıklar GitHub'ın geçici test makinesine kurulur; testler gerçek Kick/YouTube aktarımı, OAuth, tarayıcı veya model indirmesi başlatmaz. Node panel mantık testleri de çalışır. Sonuçlar [Actions ekranında](https://github.com/whiteexcellent/vod-automation/actions) ve yedi gün tutulan `offline-qa-*` raporlarında görülür. FFmpeg bulunmayan test ortamında ilgili sentetik medya testleri atlanabilir; atlama sayıları raporda yer alır. Bu kontroller gerçek yayın aktarımı ve uzun süreli kullanım testlerinin yerine geçmez.
+
 ## Bu sürümde neler var?
 
 | Alan | Uygulanan işlev |
