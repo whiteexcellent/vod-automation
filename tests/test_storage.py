@@ -102,6 +102,20 @@ class StorageTests(unittest.TestCase):
                 self.skipTest("This account or filesystem cannot create symbolic links")
             raise
 
+    def canonical_spelling(self):
+        # Emulate Windows expanding an 8.3 ancestor while actual I/O continues
+        # through the original spelling. Keep this regression runnable on Linux.
+        realpath = os.path.realpath
+        root = Path(realpath(self.root))
+        expanded = root.parent / ("canonical-" + root.name)
+        def resolve(value, *args, **kwargs):
+            current = Path(realpath(value, *args, **kwargs))
+            try:
+                return str(expanded / current.relative_to(root))
+            except ValueError:
+                return str(current)
+        return patch.object(storage.os.path, "realpath", side_effect=resolve)
+
     def test_default_policy_off_cas_and_source_delete_rejected(self):
         initial = storage.settings(self.db)
         self.assertFalse(initial["enabled"])
@@ -309,11 +323,68 @@ class StorageTests(unittest.TestCase):
         proposed = self.proposed(job_ids=[jid])
         self.assertIsNone(proposed["token"])
         self.assertEqual(proposed["skipped"][0]["reason"], "output_is_a_recording_source")
+
     def test_output_in_configured_recordings_directory_is_protected(self):
         jid, folder, _, _ = self.job()
         # This protection is tested independently of symlink privileges.
         cfg = dict(self.cfg, recordings_dir=str(folder))
         self.assertIsNone(storage.plan(cfg, self.db, policy=self.policy, job_ids=[jid])["token"])
+
+    def test_canonical_alias_source_blocks_planning_and_execution(self):
+        existing, first, _, _ = self.job()
+        planned, second, _, _ = self.job()
+        proposed = self.proposed(job_ids=[planned])
+        self.assertIsNotNone(proposed["token"])
+        for folder in (first, second):
+            self.db.enqueue_file(folder / "vod-01.mp4", "Dependent workflow")
+        with self.canonical_spelling():
+            blocked = self.proposed(job_ids=[existing])
+            receipt = storage.cleanup(self.cfg, self.db, proposed["token"])
+        self.assertIsNone(blocked["token"])
+        self.assertEqual(blocked["skipped"][0]["reason"], "output_is_a_recording_source")
+        self.assertEqual(receipt["deleted_files"], 0)
+        self.assertIn("source", receipt["skipped"][0]["reason"])
+        for jid, folder in ((existing, first), (planned, second)):
+            self.assertTrue((folder / "vod-01.mp4").exists())
+            self.assertIsNone(storage.retirement(self.db, jid))
+
+    def test_canonical_alias_recordings_and_credentials_are_protected(self):
+        jid, folder, _, _ = self.job()
+        for key, value in (("recordings_dir", folder), ("youtube_token", folder / "vod-01.mp4"),
+                           ("youtube_client_secrets", folder / "vod-01.mp4")):
+            with self.subTest(reference=key), self.canonical_spelling():
+                proposed = storage.plan(dict(self.cfg, **{key: str(value)}), self.db,
+                                        policy=self.policy, job_ids=[jid])
+                self.assertIsNone(proposed["token"])
+                self.assertEqual(proposed["skipped"][0]["reason"], "output_is_a_recording_source")
+        self.assertTrue((folder / "vod-01.mp4").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 path expansion")
+    def test_native_windows_short_data_path_preserves_referenced_output(self):
+        import ctypes
+        from ctypes import wintypes
+        jid, folder, _, _ = self.job()
+        long_root = Path(self.cfg["data_dir"]).resolve()
+        get_short = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+        get_short.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+        get_short.restype = wintypes.DWORD
+        size = get_short(str(long_root), None, 0)
+        if not size:
+            raise ctypes.WinError(ctypes.get_last_error())
+        buffer = ctypes.create_unicode_buffer(size)
+        copied = get_short(str(long_root), buffer, size)
+        self.assertGreater(copied, 0)
+        self.assertLess(copied, size)
+        short_root = Path(buffer.value)
+        if os.path.normcase(str(short_root)) == os.path.normcase(str(long_root)):
+            self.skipTest("This filesystem does not expose a distinct 8.3 alias")
+        self.assertEqual(short_root.resolve(), long_root)
+        self.db.enqueue_file((folder / "vod-01.mp4").resolve(), "Long source path")
+        cfg = dict(self.cfg, data_dir=str(short_root))
+        proposed = storage.plan(cfg, DB(short_root), policy=self.policy, job_ids=[jid])
+        self.assertIsNone(proposed["token"])
+        self.assertEqual(proposed["skipped"][0]["reason"], "output_is_a_recording_source")
+        self.assertTrue((folder / "vod-01.mp4").exists())
 
     def test_requeued_job_and_review_changes_invalidate_plan(self):
         jid, folder, _, _ = self.job()

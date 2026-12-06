@@ -448,7 +448,11 @@ def _references(cfg, snapshot, budget):
 
 
 def _source_protected(path, references, recordings):
-    absolute = os.path.normcase(os.path.abspath(path))
+    # References use canonical paths. Windows may spell the pinned directory
+    # through an 8.3 alias (RUNNER~1), so normalize the candidate the same way.
+    # This is only a protection comparison; deletion still uses the original
+    # no-follow directory pins and verified file handles.
+    absolute = os.path.normcase(os.path.realpath(os.path.abspath(path)))
     return absolute in references or (recordings is not None and Path(absolute).is_relative_to(recordings))
 
 

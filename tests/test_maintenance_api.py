@@ -33,7 +33,7 @@ class MaintenanceAPITests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="vod-maintenance-api-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.prod = dict(DEFAULTS, data_dir=str(self.root / "production"),
                          channel_slug="jantoo", kick_channel_url="https://kick.com/jantoo",
                          bind="127.0.0.1", port=0, minimum_free_gb=0,

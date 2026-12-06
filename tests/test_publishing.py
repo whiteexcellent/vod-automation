@@ -29,7 +29,7 @@ class PublishingTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="vod-publishing-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.cfg = dict(DEFAULTS, data_dir=str(self.root / "data"), channel_slug="jantoo", minimum_free_gb=0)
         self.db = DB(self.cfg["data_dir"])
         self.job = {"created": datetime(2026, 12, 5, 10, tzinfo=timezone.utc).timestamp(), "review": None}

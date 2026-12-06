@@ -16,7 +16,9 @@ from vod.errors import Blocked
 class ShortIntegrityTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="vod-short-integrity-")
-        self.root = Path(self.temp.name)
+        # Windows TEMP may use an 8.3 alias; the application resolves local
+        # paths before probing. Keep fixture paths and expected cwd canonical.
+        self.root = Path(self.temp.name).resolve()
         self.source = self.root / "source.mkv"
         self.source.write_bytes(b"original-source-recording")
         self.folder = self.root / "Zulak's Türkçe folder"

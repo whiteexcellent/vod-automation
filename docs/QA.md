@@ -2,6 +2,8 @@
 
 Tarih: 6 Aralık 2026. Bu kayıt, kullanıcının internet ve disk sınırı altında **çevrimdışı geliştirme doğrulamasını** gösterir. Gerçek Kick VOD aktarımı veya YouTube hesabına yükleme yapılmış sayılmaz.
 
+**Kapsam:** Aşağıdaki tablolar `41c6001` kaynak sürümünün yerel doğrulama kaydıdır. Daha sonraki commit'lerin Windows/Linux sonuçları [GitHub Actions](https://github.com/whiteexcellent/vod-automation/actions/workflows/offline.yml) ekranında, ilgili commit'e bağlı `offline-qa-*` raporlarında tutulur; atlanan testler ayrıca raporlanır. GitHub'ın ilk Windows koşumu kısa DOS yol adları ile tam yolların karşılaştırılmasında bir kaynak koruma hatasını ve test fixture varsayımlarını ortaya çıkardı. Kaynak koruması aynı fiziksel yolu tek biçimde karşılaştıracak şekilde düzeltildi; fixture'lar çözümlenmiş yolları kullanır. Windows Run komutunun 260 UTF-16 birim sınırı korunur.
+
 **Son Windows ve Linux kontrolleri çıkış kodu 0 ile tamamlandı.** Windows komutu `.venv\Scripts\python.exe -u -X utf8 tools\verify.py --offline --browser`; Linux komutu `/usr/bin/python3 -X utf8 tools/verify.py --offline` idi. Son uygulama/test değişiklikleri bu kontrollerden önce yapıldı. Sonrasında rapor, kaynak paketleme ve Git işlemleri tamamlandı.
 
 ## Sonuçlar

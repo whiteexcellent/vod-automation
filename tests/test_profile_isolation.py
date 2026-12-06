@@ -25,7 +25,7 @@ class ProfileIsolationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="vod-profiles-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.production_root = self.root / "production"
         self.sample_root = self.root / "sample"
         self.production_cfg = dict(DEFAULTS, data_dir=str(self.production_root), automation_paused=True,

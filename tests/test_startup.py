@@ -4,6 +4,7 @@ No test imports real winreg, installs a startup entry, starts the application,
 or reads/writes an existing application's configuration or database.
 """
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -85,7 +86,8 @@ class StartupTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="vs-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        # Windows TEMP can contain a DOS 8.3 alias. Plans use canonical paths.
+        self.root = Path(self.temp.name).resolve()
         self.fixture(self.root)
         self.config = self.root / "config.json"
         self.reg = FakeRegistry()
@@ -144,7 +146,10 @@ class StartupTests(unittest.TestCase):
     def test_default_config_and_explicit_relative_config_follow_cli_semantics(self):
         with patch.object(startup, "ROOT", self.root):
             self.assertEqual(startup.plan()["config_path"], str(self.config))
-        current = startup.plan(os.path.relpath(self.config), self.root)
+        # The CI checkout and TEMP may be on different Windows drives. Use a
+        # caller directory on the fixture's drive, distinct from project_root.
+        with contextlib.chdir(self.root.parent):
+            current = startup.plan(os.path.relpath(self.config), self.root)
         self.assertEqual(current["config_path"], str(self.config))
 
     def test_identity_is_stable_and_different_configs_are_separate(self):
@@ -158,14 +163,17 @@ class StartupTests(unittest.TestCase):
         self.assertNotEqual(first["log_dir"], different["log_dir"])
 
     def test_spaces_unicode_and_metacharacters_use_windows_argument_quoting(self):
-        root = self.root / "VOD & Örnek"
-        self.fixture(root)
-        current = startup.plan(root / "config.json", root)
-        self.assertTrue(current["ready"])
-        self.assertEqual(current["command"], subprocess.list2cmdline(current["launch_argv"]))
-        self.assertTrue(current["command"].startswith('"'))
-        self.assertNotIn("cmd.exe", current["command"])
-        self.assertNotIn("powershell", current["command"])
+        # Exercise quoting without extending an already long TEMP path past
+        # the real 260-unit Run limit, which has separate rejection tests.
+        with tempfile.TemporaryDirectory(prefix="Ö &", dir=self.root.parent) as name:
+            root = Path(name).resolve()
+            self.fixture(root)
+            current = startup.plan(root / "config.json", root)
+            self.assertTrue(current["ready"], current["issues"])
+            self.assertEqual(current["command"], subprocess.list2cmdline(current["launch_argv"]))
+            self.assertTrue(current["command"].startswith('"'))
+            self.assertNotIn("cmd.exe", current["command"])
+            self.assertNotIn("powershell", current["command"])
 
     def test_injected_control_quote_percent_and_unc_paths_are_rejected(self):
         for value in ('x" & other.exe', "x\nother", "x\x00other", "%TEMP%/config.json",
