@@ -49,7 +49,7 @@ Gerekenler: Python 3.12+, PATH üzerinde `ffmpeg` ve `ffprobe`, uzun kayıtlar i
 1. Projeyi `C:\Users\zulak\Downloads\vod-automation` klasöründe kullanın. Güncellemede mevcut `data`, yapılandırma, OAuth dosyaları ve `.git` korunmalıdır.
 2. `SETUP.bat` sanal ortamı ve temel/OBS bağımlılıklarını kurar. Yapılandırma yoksa oluşturur; mevcut ayar dosyasının üzerine yazmaz.
 3. `START_PANEL.bat` paneli başlatır: `http://127.0.0.1:8787`.
-4. `START_DESKTOP_APP.bat` hafif Windows masaüstü uygulamasını (`.venv\Scripts\pythonw.exe -m vod.desktop_app --config config.json`) başlatır; yerel sunucuyu yönetebilir, `/health` ve `/api/status` durumunu görebilir ve yerel veya uzak HTTPS web paneline bağlanabilirsiniz.
+4. `START_DESKTOP_APP.bat` veya Masaüstü / Başlat Menüsü kısayolu (`VOD Automation Studio.lnk` — kurulum için `.venv\Scripts\python.exe tools\install_desktop_shortcut.py`) Windows masaüstü uygulamasını (`.venv\Scripts\pythonw.exe -m vod.desktop_app --config config.json`) konsolsuz başlatır. Ana canlı profil (`config.json` / `8787`) varsayılandır; pencere kapatıldığında uygulama sistem tepsisinde (System Tray) çalışmaya devam eder, tek tıkla yönetici anahtarı kopyalanabilir ve yerel/uzak HTTPS web paneline bağlanılabilir.
 5. İlk başlatmada `data\admin-token.txt` oluşturulur. İçindeki anahtarla panele giriş yapılır. Bu anahtarı veya OAuth dosyalarını sohbete/Git'e göndermeyin.
 
 Komut satırı karşılığı:

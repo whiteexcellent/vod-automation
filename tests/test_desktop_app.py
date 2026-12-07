@@ -10,9 +10,11 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from vod import desktop_app
+from tools import install_desktop_shortcut
+from vod import desktop_app, tray
 
 
 class _FakeHTTPResponse:
@@ -287,6 +289,160 @@ class DesktopAppTests(unittest.TestCase):
         bat = (Path(__file__).resolve().parents[1] / "START_DESKTOP_APP.bat").read_text(encoding="utf-8")
         self.assertIn("pythonw.exe", bat)
         self.assertIn("-m vod.desktop_app --config config.json", bat)
+
+    def test_profile_selector_defaults_to_production_and_copies_local_token_without_exposing(self):
+        self.assertEqual(
+            desktop_app.default_profile_for("local", self.root / "config.json", self.root),
+            desktop_app.PROFILE_PRODUCTION,
+        )
+        self.assertEqual(
+            desktop_app.default_profile_for("local", self.root / "config.sample.json", self.root),
+            desktop_app.PROFILE_SAMPLE,
+        )
+        self.assertEqual(
+            desktop_app.default_profile_for("remote", self.root / "config.json", self.root),
+            desktop_app.PROFILE_REMOTE,
+        )
+        self.assertEqual(
+            desktop_app.profile_target(desktop_app.PROFILE_PRODUCTION, self.root),
+            {"mode": "local", "config_path": str((self.root / "config.json").resolve())},
+        )
+        self.assertEqual(
+            desktop_app.profile_target(desktop_app.PROFILE_SAMPLE, self.root),
+            {"mode": "local", "config_path": str((self.root / "config.sample.json").resolve())},
+        )
+        self.assertEqual(
+            desktop_app.profile_target(desktop_app.PROFILE_REMOTE, self.root),
+            {"mode": "remote", "config_path": ""},
+        )
+
+        controller = desktop_app.DesktopController(self.cfg_path, project_root=self.root)
+        self.assertEqual(controller.copy_local_admin_token(), self.secret_token)
+        sample_data = self.root / "data-samples"
+        sample_data.mkdir()
+        (sample_data / "admin-token.txt").write_text("sample-admin-token-0123456789abcdef\n", encoding="ascii")
+        sample_cfg = self.root / "config.sample.json"
+        sample_cfg.write_text(json.dumps({"port": 8788, "data_dir": str(sample_data)}), encoding="utf-8")
+        self.assertEqual(
+            controller.copy_local_admin_token(sample_cfg),
+            "sample-admin-token-0123456789abcdef",
+        )
+        status_json = json.dumps(controller.check_status(mode="local"))
+        self.assertNotIn(self.secret_token, status_json)
+
+    def test_tray_controller_routes_commands_and_desktop_hide_vs_quit_lifecycle(self):
+        calls = []
+        running = [False]
+        controller = tray.TrayController(
+            on_show_window=lambda: calls.append("show"),
+            on_toggle_window=lambda: calls.append("toggle"),
+            on_open_panel=lambda: calls.append("panel"),
+            on_open_maintenance=lambda: calls.append("maintenance"),
+            on_toggle_server=lambda: calls.append("server"),
+            on_quit=lambda: calls.append("quit"),
+            is_server_running=lambda: running[0],
+            icon_path=self.root / "vod" / "assets" / "vod_studio.ico",
+        )
+        self.assertEqual(controller.menu_items()[3][1], "Sunucuyu Başlat")
+        running[0] = True
+        self.assertEqual(controller.menu_items()[3][1], "Sunucuyu Durdur")
+        for cmd in (
+            tray.CMD_TOGGLE_WINDOW,
+            tray.CMD_OPEN_PANEL,
+            tray.CMD_OPEN_MAINTENANCE,
+            tray.CMD_TOGGLE_SERVER,
+            tray.CMD_QUIT,
+        ):
+            controller.handle_command(cmd)
+        self.assertEqual(calls, ["toggle", "panel", "maintenance", "server", "quit"])
+
+        # Simulate active tray hide-on-close vs full quit without touching live Tk/server.
+        stopped = []
+
+        class _FakeTray:
+            def __init__(self, **kwargs):
+                self.active = True
+                self.kwargs = kwargs
+
+            def start(self):
+                return True
+
+            def stop(self):
+                self.active = False
+                stopped.append("tray_stopped")
+
+        fake_root = SimpleNamespace(
+            title=lambda *a: None,
+            minsize=lambda *a: None,
+            protocol=lambda *a: None,
+            iconbitmap=lambda **kw: None,
+            after=lambda ms, fn: None,
+            withdraw=lambda: stopped.append("withdrawn"),
+            deiconify=lambda: stopped.append("shown"),
+            lift=lambda: None,
+            focus_force=lambda: None,
+            state=lambda: "withdrawn",
+            destroy=lambda: stopped.append("destroyed"),
+            clipboard_clear=lambda: None,
+            clipboard_append=lambda val: None,
+            update_idletasks=lambda: None,
+        )
+        fake_ctrl = SimpleNamespace(
+            config_path=self.cfg_path,
+            project_root=self.root,
+            process_manager=SimpleNamespace(is_running=lambda: True),
+            stop_local_server=lambda: stopped.append("server_stopped"),
+            check_status=lambda **kw: {"url": "http://127.0.0.1:8791", "reachable": False},
+        )
+        app_inst = object.__new__(desktop_app.DesktopApp)
+        app_inst.controller = fake_ctrl
+        app_inst.root = fake_root
+        app_inst._hidden = False
+        app_inst._refresh_busy = False
+        app_inst._tray = _FakeTray()
+        app_inst.mode_var = SimpleNamespace(get=lambda: "local")
+        app_inst.config_var = SimpleNamespace(get=lambda: str(self.cfg_path))
+        app_inst.server_url_var = SimpleNamespace(get=lambda: "")
+        app_inst.token_var = SimpleNamespace(get=lambda: "")
+        app_inst._on_close()
+        self.assertEqual(stopped, ["withdrawn"])
+        self.assertTrue(app_inst._hidden)
+        app_inst.quit_app()
+        self.assertEqual(stopped, ["withdrawn", "server_stopped", "tray_stopped", "destroyed"])
+
+    def test_install_desktop_shortcut_builds_pythonw_command_and_icon_without_touching_host(self):
+        fake_venv = self.root / ".venv" / "Scripts"
+        fake_venv.mkdir(parents=True)
+        pythonw = fake_venv / "pythonw.exe"
+        pythonw.write_text("", encoding="utf-8")
+        desktop_dir = self.root / "Desktop"
+        programs_dir = self.root / "Programs"
+        recorded = []
+
+        def fake_runner(argv, **kwargs):
+            recorded.append((argv, kwargs))
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps([str(desktop_dir / install_desktop_shortcut.SHORTCUT_NAME),
+                                   str(programs_dir / install_desktop_shortcut.SHORTCUT_NAME)]),
+                stderr="",
+            )
+
+        outcome = install_desktop_shortcut.install_shortcuts(
+            project_root=self.root,
+            desktop_dir=desktop_dir,
+            programs_dir=programs_dir,
+            runner=fake_runner,
+        )
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(outcome["target_path"], str(pythonw.resolve()))
+        self.assertEqual(outcome["arguments"], f'-m vod.desktop_app --config "{(self.root / "config.json").resolve()}"')
+        self.assertTrue(Path(outcome["icon_path"]).is_file())
+        self.assertEqual(len(recorded), 1)
+        argv, kwargs = recorded[0]
+        self.assertEqual(argv[0], "powershell")
+        self.assertFalse(kwargs["shell"])
+        self.assertIn("WScript.Shell", argv[-1])
 
 
 if __name__ == "__main__":

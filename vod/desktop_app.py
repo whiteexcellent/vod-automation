@@ -22,12 +22,44 @@ from urllib.parse import urlsplit
 
 from . import startup
 from .config import ROOT, load as load_config
+from .tray import ICON_PATH, TrayController, ensure_icon
 
 MAX_STATUS_BYTES = 1024 * 1024
 HTTP_TIMEOUT_SECONDS = 3.0
 STOP_TIMEOUT_SECONDS = 10.0
 MIN_ADMIN_TOKEN_LENGTH = 24
 LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
+
+PROFILE_PRODUCTION = "Yerel · Ana Sürüm (config.json / 8787)"
+PROFILE_SAMPLE = "Yerel · Örnek Profil (config.sample.json / 8788)"
+PROFILE_REMOTE = "Uzak Sunucu (HTTPS)"
+PROFILE_CHOICES = (PROFILE_PRODUCTION, PROFILE_SAMPLE, PROFILE_REMOTE)
+
+
+def profile_target(profile, project_root=ROOT):
+    """Map a UI profile label to its mode and default local configuration path."""
+    root = Path(project_root)
+    if profile == PROFILE_PRODUCTION:
+        return {"mode": "local", "config_path": str((root / "config.json").resolve())}
+    if profile == PROFILE_SAMPLE:
+        return {"mode": "local", "config_path": str((root / "config.sample.json").resolve())}
+    if profile == PROFILE_REMOTE:
+        return {"mode": "remote", "config_path": ""}
+    raise ValueError("Geçersiz masaüstü profili")
+
+
+def default_profile_for(mode, config_path, project_root=ROOT):
+    """Pick the matching profile label for CLI launch arguments."""
+    if mode == "remote":
+        return PROFILE_REMOTE
+    root = Path(project_root)
+    sample_path = (root / "config.sample.json").resolve()
+    try:
+        if config_path and Path(config_path).resolve() == sample_path:
+            return PROFILE_SAMPLE
+    except OSError:
+        pass
+    return PROFILE_PRODUCTION
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -380,11 +412,24 @@ class DesktopController:
         target_cfg = Path(config_path).resolve() if config_path else self.config_path
         return startup.remove(target_cfg, self.project_root)
 
+    def copy_local_admin_token(self, config_path=None):
+        """Return the active local profile's admin token strictly for clipboard copy."""
+        target_cfg = Path(config_path).resolve() if config_path else self.config_path
+        cfg = load_config(target_cfg)
+        token = read_local_admin_token(cfg)
+        if not token:
+            raise ValueError("Yerel yönetici anahtarı bulunamadı; önce sunucuyu başlatın.")
+        return token
+
+    def install_desktop_shortcuts(self):
+        from tools.install_desktop_shortcut import install_shortcuts
+        return install_shortcuts(project_root=self.project_root)
+
 
 class DesktopApp:
     """Thin Tkinter frontend delegating all business logic to DesktopController."""
 
-    def __init__(self, controller, *, mode="local", server_url=""):
+    def __init__(self, controller, *, mode="local", server_url="", enable_tray=True, tray_factory=TrayController):
         import tkinter as tk
         from tkinter import messagebox, ttk
 
@@ -394,9 +439,13 @@ class DesktopApp:
         self.controller = controller
         self.root = tk.Tk()
         self.root.title("VOD Automation Studio — Masaüstü")
-        self.root.minsize(560, 440)
+        self.root.minsize(600, 480)
         self._refresh_busy = False
+        self._hidden = False
+        self._tray = None
 
+        initial_profile = default_profile_for(mode, controller.config_path, controller.project_root)
+        self.profile_var = tk.StringVar(value=initial_profile)
         self.mode_var = tk.StringVar(value=mode if mode in ("local", "remote") else "local")
         self.config_var = tk.StringVar(value=str(controller.config_path))
         self.server_url_var = tk.StringVar(value=server_url)
@@ -409,26 +458,54 @@ class DesktopApp:
         self.startup_var = tk.StringVar(value="—")
         self.error_var = tk.StringVar(value="")
 
+        self._apply_window_icon()
         self._build_ui()
         self._on_mode_change()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        if enable_tray and tray_factory is not None:
+            self._tray = tray_factory(
+                on_show_window=self.show_window,
+                on_toggle_window=self.toggle_window,
+                on_open_panel=lambda: self._open("panel"),
+                on_open_maintenance=lambda: self._open("maintenance"),
+                on_toggle_server=self._toggle_server_from_tray,
+                on_quit=self.quit_app,
+                dispatch=lambda fn: self.root.after(0, fn),
+                is_server_running=self.controller.process_manager.is_running,
+                icon_path=self.controller.project_root / "vod" / "assets" / "vod_studio.ico"
+                if self.controller.project_root != ROOT
+                else ICON_PATH,
+            )
+            self._tray.start()
+
         self.refresh_async()
+
+    def _apply_window_icon(self):
+        try:
+            icon = ensure_icon(
+                self.controller.project_root / "vod" / "assets" / "vod_studio.ico"
+                if self.controller.project_root != ROOT
+                else ICON_PATH
+            )
+            self.root.iconbitmap(default=str(icon))
+        except Exception:
+            pass
 
     def _build_ui(self):
         ttk = self._ttk
         frame = ttk.Frame(self.root, padding=14)
         frame.pack(fill="both", expand=True)
 
-        mode_box = ttk.LabelFrame(frame, text="Bağlantı Modu", padding=10)
+        mode_box = ttk.LabelFrame(frame, text="Profil ve Bağlantı Modu", padding=10)
         mode_box.pack(fill="x", pady=(0, 8))
-        ttk.Radiobutton(
-            mode_box, text="Yerel Sunucu (local)", variable=self.mode_var, value="local",
-            command=self._on_mode_change,
-        ).pack(side="left", padx=(0, 16))
-        ttk.Radiobutton(
-            mode_box, text="Uzak Web Paneli (remote HTTPS)", variable=self.mode_var, value="remote",
-            command=self._on_mode_change,
-        ).pack(side="left")
+        mode_box.columnconfigure(1, weight=1)
+        ttk.Label(mode_box, text="Etkin Profil:").grid(row=0, column=0, sticky="w", pady=2)
+        self.profile_combo = ttk.Combobox(
+            mode_box, textvariable=self.profile_var, values=PROFILE_CHOICES, state="readonly"
+        )
+        self.profile_combo.grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=2)
+        self.profile_combo.bind("<<ComboboxSelected>>", self._on_profile_selected)
 
         target_box = ttk.LabelFrame(frame, text="Hedef Ayarları", padding=10)
         target_box.pack(fill="x", pady=(0, 8))
@@ -459,7 +536,7 @@ class DesktopApp:
         )
         for idx, (label, var) in enumerate(rows):
             ttk.Label(status_box, text=label).grid(row=idx, column=0, sticky="nw", pady=2)
-            ttk.Label(status_box, textvariable=var, wraplength=420).grid(
+            ttk.Label(status_box, textvariable=var, wraplength=440).grid(
                 row=idx, column=1, sticky="w", padx=(8, 0), pady=2
             )
 
@@ -469,12 +546,23 @@ class DesktopApp:
         self.start_btn.pack(side="left", padx=(0, 6))
         self.stop_btn = ttk.Button(local_bar, text="Sunucuyu Durdur", command=self._stop_server)
         self.stop_btn.pack(side="left", padx=(0, 6))
+        self.copy_token_btn = ttk.Button(
+            local_bar, text="Panel Anahtarını Kopyala", command=self._copy_admin_token
+        )
+        self.copy_token_btn.pack(side="left", padx=(0, 6))
+        self.shortcut_btn = ttk.Button(
+            local_bar, text="Masaüstü Kısayolu Oluştur", command=self._create_shortcut
+        )
+        self.shortcut_btn.pack(side="left")
+
+        startup_bar = ttk.Frame(frame)
+        startup_bar.pack(fill="x", pady=(0, 6))
         self.startup_install_btn = ttk.Button(
-            local_bar, text="Başlangıcı Kur", command=self._install_startup
+            startup_bar, text="Başlangıcı Kur", command=self._install_startup
         )
         self.startup_install_btn.pack(side="left", padx=(0, 6))
         self.startup_remove_btn = ttk.Button(
-            local_bar, text="Başlangıcı Kaldır", command=self._remove_startup
+            startup_bar, text="Başlangıcı Kaldır", command=self._remove_startup
         )
         self.startup_remove_btn.pack(side="left")
 
@@ -486,7 +574,16 @@ class DesktopApp:
         )
         ttk.Button(
             action_bar, text="Bakım Paneli (/maintenance)", command=lambda: self._open("maintenance")
-        ).pack(side="left")
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(action_bar, text="Tamamen Çık", command=self.quit_app).pack(side="right")
+
+    def _on_profile_selected(self, _event=None):
+        selected = profile_target(self.profile_var.get(), self.controller.project_root)
+        self.mode_var.set(selected["mode"])
+        if selected["config_path"]:
+            self.config_var.set(selected["config_path"])
+        self._on_mode_change()
+        self.refresh_async()
 
     def _on_mode_change(self):
         is_local = self.mode_var.get() == "local"
@@ -495,8 +592,70 @@ class DesktopApp:
         self.config_entry.configure(state=state_local)
         self.url_entry.configure(state=state_remote)
         self.token_entry.configure(state=state_remote)
-        for btn in (self.start_btn, self.stop_btn, self.startup_install_btn, self.startup_remove_btn):
+        for btn in (
+            self.start_btn,
+            self.stop_btn,
+            self.copy_token_btn,
+            self.startup_install_btn,
+            self.startup_remove_btn,
+        ):
             btn.configure(state=state_local)
+
+    def _copy_admin_token(self):
+        if self.mode_var.get() != "local":
+            self._messagebox.showerror("Yerel Anahtar", "Yalnız yerel profillerde anahtar kopyalanabilir.")
+            return
+        try:
+            token = self.controller.copy_local_admin_token(self.config_var.get().strip() or None)
+        except Exception as exc:
+            self._messagebox.showerror("Anahtar Bulunamadı", str(exc))
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(token)
+        self.root.update_idletasks()
+        self.error_var.set("Panel anahtarı panoya kopyalandı.")
+
+    def _create_shortcut(self):
+        try:
+            outcome = self.controller.install_desktop_shortcuts()
+        except Exception as exc:
+            self._messagebox.showerror("Kısayol Hatası", str(exc))
+            return
+        paths = "\n".join(outcome.get("shortcuts") or [])
+        self._messagebox.showinfo("Kısayol Oluşturuldu", f"Kısayollar hazır:\n{paths}")
+
+    def _toggle_server_from_tray(self):
+        if self.controller.process_manager.is_running():
+            self._stop_server()
+        elif self.mode_var.get() == "local":
+            self._start_server()
+
+    def show_window(self):
+        self._hidden = False
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+        self.refresh_async()
+
+    def hide_window(self):
+        self._hidden = True
+        self.root.withdraw()
+
+    def toggle_window(self):
+        if self._hidden or self.root.state() == "withdrawn":
+            self.show_window()
+        else:
+            self.hide_window()
+
+    def quit_app(self):
+        if self.controller.process_manager.is_running():
+            self.controller.stop_local_server()
+        if self._tray is not None:
+            self._tray.stop()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     def _apply_status(self, result):
         self._refresh_busy = False
@@ -561,7 +720,10 @@ class DesktopApp:
                     "error": str(exc),
                     "status": None,
                 }
-            self.root.after(0, lambda: self._apply_status(outcome))
+            try:
+                self.root.after(0, lambda: self._apply_status(outcome))
+            except Exception:
+                pass
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -615,6 +777,9 @@ class DesktopApp:
         self.refresh_async()
 
     def _on_close(self):
+        if self._tray is not None and self._tray.active:
+            self.hide_window()
+            return
         if self.controller.process_manager.is_running():
             choice = self._messagebox.askyesnocancel(
                 "Yerel Sunucu",
@@ -622,9 +787,12 @@ class DesktopApp:
             )
             if choice is None:
                 return
-            if choice:
-                self.controller.stop_local_server()
-        self.root.destroy()
+            if not choice:
+                if self._tray is not None:
+                    self._tray.stop()
+                self.root.destroy()
+                return
+        self.quit_app()
 
     def run(self):
         self.root.mainloop()
