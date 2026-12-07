@@ -68,6 +68,19 @@ def build_shortcut_script(
     return "; ".join(lines)
 
 
+def resolve_shortcut_target(project_root=ROOT):
+    """Prefer native Tauri .exe if present; otherwise fall back to pythonw.exe -m vod.desktop_app."""
+    root = Path(project_root).resolve()
+    tauri_exe = root / "desktop" / "VOD-Automation-Studio.exe"
+    if tauri_exe.is_file():
+        return str(tauri_exe), ""
+    pythonw = root / ".venv" / "Scripts" / "pythonw.exe"
+    if not pythonw.is_file():
+        raise FileNotFoundError(f".venv\\Scripts\\pythonw.exe bulunamadı: {pythonw}")
+    cfg_path = root / "config.json"
+    return str(pythonw), f'-m vod.desktop_app --config "{cfg_path}"'
+
+
 def install_shortcuts(
     *,
     project_root=ROOT,
@@ -79,14 +92,10 @@ def install_shortcuts(
     if sys.platform != "win32" and runner is subprocess.run:
         raise OSError("Windows kısayolu yalnızca Windows üzerinde oluşturulabilir")
     root = Path(project_root).resolve()
-    pythonw = root / ".venv" / "Scripts" / "pythonw.exe"
-    if not pythonw.is_file():
-        raise FileNotFoundError(f".venv\\Scripts\\pythonw.exe bulunamadı: {pythonw}")
-    cfg_path = root / "config.json"
+    target_path, arguments = resolve_shortcut_target(root)
     icon = ensure_icon(root / "vod" / "assets" / "vod_studio.ico" if root != ROOT else ICON_PATH)
-    arguments = f'-m vod.desktop_app --config "{cfg_path}"'
     script = build_shortcut_script(
-        target_path=str(pythonw),
+        target_path=target_path,
         arguments=arguments,
         working_dir=str(root),
         icon_path=str(icon),
@@ -112,7 +121,7 @@ def install_shortcuts(
         paths = [line.strip() for line in raw.splitlines() if line.strip()]
     return {
         "ok": True,
-        "target_path": str(pythonw),
+        "target_path": target_path,
         "arguments": arguments,
         "working_directory": str(root),
         "icon_path": str(icon),

@@ -1,0 +1,12 @@
+[package]
+name = "vod-automation-studio"
+version = "0.6.0"
+description = "VOD Automation Studio Desktop"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+dunce = "1"
+tauri = { version = "2", features = ["tray-icon"] }
