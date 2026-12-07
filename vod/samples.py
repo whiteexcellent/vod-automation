@@ -671,7 +671,7 @@ def _trusted_url(value, origin=None, *, api=False):
         if api:
             allowed = host == "web.kick.com"
         else:
-            allowed = (host in ("stream.kick.com", "vod.kick.com")
+            allowed = (host in ("stream.kick.com", "vod.kick.com", "web.kick.com")
                        or re.fullmatch(r"[a-z0-9-]+\.cloudfront\.net", host)
                        or re.fullmatch(r"(?:[a-z0-9-]+\.)+playback\.live-video\.net", host))
         if not allowed or (origin is not None and host != urlsplit(origin).hostname):
@@ -681,8 +681,18 @@ def _trusted_url(value, origin=None, *, api=False):
         raise SampleError("unsafe_url") from None
 
 
+def _is_public_ip(value):
+    ip = ipaddress.ip_address(value)
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None and not _is_public_ip(str(mapped)):
+        return False
+    return (ip.is_global and not ip.is_private and not ip.is_loopback
+            and not ip.is_link_local and not ip.is_multicast
+            and not ip.is_reserved and not ip.is_unspecified)
+
+
 def _resolve(host, ctx):
-    """Bound even libc DNS wait; connect to the validated IP, never re-resolve."""
+    """Bound even libc DNS wait; connect to validated IPs, never re-resolve."""
     done, result = threading.Event(), []
     def resolve():
         try:
@@ -702,11 +712,9 @@ def _resolve(host, ctx):
     try:
         if not rows or len(rows) > 32 or any(
                 row[0] not in (socket.AF_INET, socket.AF_INET6)
-                or not ipaddress.ip_address(row[4][0]).is_global
-                or ipaddress.ip_address(row[4][0]).is_multicast
-                or ipaddress.ip_address(row[4][0]).is_reserved for row in rows):
+                or not _is_public_ip(row[4][0]) for row in rows):
             raise ValueError
-        return rows[0][0], rows[0][4]
+        return tuple(dict.fromkeys((row[0], row[4]) for row in rows))
     except (ValueError, TypeError, IndexError):
         raise SampleError("unsafe_url") from None
 
@@ -834,12 +842,64 @@ class _Connection(http.client.HTTPSConnection):
                 pass
 
 
+def _normalize_candidates(entry):
+    if (isinstance(entry, tuple) and len(entry) == 2
+            and isinstance(entry[0], int) and isinstance(entry[1], tuple)):
+        return (entry,)
+    return tuple(entry)
+
+
 @contextlib.contextmanager
 def _open_response(url, method, body, ctx, addresses):
     host = urlsplit(url).hostname
     if host not in addresses:
         addresses[host] = _resolve(host, ctx)
-    connection = _Connection(host, addresses[host], ctx)
+    candidates = _normalize_candidates(addresses[host])
+    connection = None
+    for index, candidate in enumerate(candidates):
+        ctx.check()
+        attempt = _Connection(host, candidate, ctx)
+        connect_fn = getattr(attempt, "connect", None)
+        if connect_fn is None:
+            connection = attempt
+            break
+        stopped, interrupted = threading.Event(), []
+        def watch_connect(conn=attempt, stop=stopped, err=interrupted):
+            while not stop.wait(0.1):
+                try:
+                    ctx.check()
+                except (Paused, SampleError) as exc:
+                    err.append(exc)
+                    conn.abort()
+                    return
+        watcher = threading.Thread(target=watch_connect, daemon=True, name="sample-http-deadline")
+        watcher.start()
+        try:
+            connect_fn()
+            connection = attempt
+            addresses[host] = (candidate,)
+            break
+        except (OSError, http.client.HTTPException):
+            stopped.set()
+            attempt.abort()
+            attempt.close()
+            watcher.join(timeout=0.5)
+            if interrupted:
+                raise interrupted[0] from None
+            ctx.check()
+            if index + 1 == len(candidates):
+                raise SampleError("network") from None
+        except BaseException:
+            stopped.set()
+            attempt.abort()
+            attempt.close()
+            watcher.join(timeout=0.5)
+            raise
+        finally:
+            stopped.set()
+            watcher.join(timeout=0.5)
+    if connection is None:
+        raise SampleError("network")
     stopped, interrupted = threading.Event(), []
     def watch():
         while not stopped.wait(0.1):
@@ -1021,7 +1081,7 @@ def _attrs(text):
 def _uri(base, line):
     if not line or line.startswith("#") or "{$" in line:
         raise SampleError("unsupported")
-    return _trusted_url(urljoin(base, line), base)
+    return _trusted_url(urljoin(base, line))
 
 
 def _master(data, base, max_height):
@@ -1063,13 +1123,17 @@ def _master(data, base, max_height):
             seen_tags.add(tag)
         elif line.startswith("#EXT-X-I-FRAME-STREAM-INF:"):
             _attrs(line.split(":", 1)[1])  # Never request a separate iframe track.
+        elif line.startswith("#EXT-X-SESSION-DATA:"):
+            attrs = _attrs(line.split(":", 1)[1])
+            if not attrs.get("DATA-ID") or "URI" in attrs:
+                raise SampleError("unsupported")
         elif line.startswith("#EXT") or not line.startswith("#"):
             raise SampleError("unsupported")
     if pending is not None or not variants:
         raise SampleError("unsupported")
     eligible = []
     for variant in variants:
-        codecs = variant["codecs"].split(",")
+        codecs = [c.strip() for c in variant["codecs"].split(",")]
         if (2 <= variant["height"] <= max_height
                 and 2 <= variant["width"] <= math.ceil(max_height * 16 / 9)
                 and 0 < variant["bandwidth"] <= 5_000_000
@@ -1086,6 +1150,7 @@ def _master(data, base, max_height):
 def _media_playlist(data, base, request):
     segments, position, pending, target, ended = [], 0.0, None, None, False
     seen_tags = set()
+    preroll_state, preroll_segments, preroll_duration, preroll_max = "none", 0, 0.0, 0.0
     for index, line in enumerate(_lines(data)):
         if index == 0:
             continue
@@ -1098,17 +1163,36 @@ def _media_playlist(data, base, request):
             if not match:
                 raise SampleError("unsupported")
             pending = float(match[1])
-            if not 0.25 <= pending <= 20:
+            if not 0 < pending <= 20:
                 raise SampleError("unsupported")
         elif not line.startswith("#"):
-            if pending is None or len(segments) >= 20000:
+            if pending is None:
                 raise SampleError("unsupported")
             uri = _uri(base, line)
+            if preroll_state == "open":
+                if preroll_segments >= 64 or preroll_duration + pending > 180:
+                    raise SampleError("unsupported")
+                preroll_segments += 1
+                preroll_duration += pending
+                preroll_max = max(preroll_max, pending)
+                pending = None
+                continue
+            if len(segments) >= 20000:
+                raise SampleError("unsupported")
             if not urlsplit(uri).path.lower().endswith(".ts"):
                 raise SampleError("unsupported")
             segments.append({"start": position, "duration": pending, "url": uri})
             position += pending
             pending = None
+        elif line == "#EXT-X-DISCONTINUITY":
+            if pending is not None:
+                raise SampleError("unsupported")
+            if preroll_state == "none" and not segments:
+                preroll_state = "open"
+            elif preroll_state == "open" and preroll_segments > 0:
+                preroll_state = "closed"
+            else:
+                raise SampleError("unsupported")
         elif line == "#EXT-X-ENDLIST":
             ended = True
         elif line.startswith("#EXT-X-TARGETDURATION:"):
@@ -1118,11 +1202,20 @@ def _media_playlist(data, base, request):
             target = int(line.split(":", 1)[1])
             if not 1 <= target <= 20:
                 raise SampleError("unsupported")
-        elif re.fullmatch(r"#EXT-X-(?:VERSION:[1-7]|MEDIA-SEQUENCE:[0-9]{1,12}|PLAYLIST-TYPE:VOD|ALLOW-CACHE:(?:YES|NO))", line):
+        elif re.fullmatch(r"#EXT-X-(?:VERSION:[1-7]|MEDIA-SEQUENCE:[0-9]{1,12}|DISCONTINUITY-SEQUENCE:[0-9]{1,12}|PLAYLIST-TYPE:(?:VOD|EVENT)|ALLOW-CACHE:(?:YES|NO))", line):
             tag = line.split(":", 1)[0]
             if tag in seen_tags:
                 raise SampleError("unsupported")
             seen_tags.add(tag)
+        elif re.fullmatch(r"#EXT-X-TWITCH-(?:ELAPSED|TOTAL)-SECS:[0-9]{1,9}(?:\.[0-9]{1,6})?", line):
+            tag = line.split(":", 1)[0]
+            if tag in seen_tags:
+                raise SampleError("unsupported")
+            seen_tags.add(tag)
+        elif line.startswith("#EXT-X-DATERANGE:"):
+            attrs = _attrs(line.split(":", 1)[1])
+            if not attrs.get("ID") or not attrs.get("START-DATE") or "URI" in attrs:
+                raise SampleError("unsupported")
         elif line == "#EXT-X-INDEPENDENT-SEGMENTS":
             if line in seen_tags:
                 raise SampleError("unsupported")
@@ -1139,6 +1232,8 @@ def _media_playlist(data, base, request):
             # gaps, LL-HLS, variables, nested playlists and unknown extensions.
             raise SampleError("unsupported")
     if (not ended or pending is not None or target is None or not segments
+            or preroll_state == "open" or preroll_max > target + 0.5
+            or any(segment["duration"] < 0.25 for segment in segments[:-1])
             or any(segment["duration"] > target + 0.5 for segment in segments)):
         raise SampleError("unsupported")
     start, end = request["start_seconds"], request["start_seconds"] + request["duration_seconds"]
