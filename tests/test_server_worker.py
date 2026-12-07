@@ -403,6 +403,101 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(server_thread.is_alive())
         self.assertEqual(failures, [])
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg not installed")
+    def test_isolated_kick_vod_downloader_worker_media_flow_and_recovery(self):
+        from vod import kick_vod
+        fixture = Path(self.temp.name) / "kick-fixture-60fps.mp4"
+        run("ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+            "testsrc2=size=320x180:rate=60", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000",
+            "-t", "2", "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-c:a", "aac", fixture)
+        fixture_bytes = fixture.read_bytes()
+        self.cfg["channel_slug"] = "jantoo"
+        vid = "01a1bc5a-50f0-7c46-bf5a-c23a3b1cacc1"
+        url = f"https://kick.com/jantoo/videos/{vid}"
+        jid = app.enqueue_kick_vod(self.cfg, self.db, url)["id"]
+
+        raw_meta = {
+            "id": vid, "title": "Jantoo 60fps Akış Testi", "uploader_id": "jantoo", "channel": "jantoo",
+            "availability": "public", "is_live": False, "duration": 2.0, "timestamp": 1796500000,
+            "formats": [
+                {"format_id": "90p30", "url": "https://media.example.org/90.m3u8",
+                 "height": 90, "width": 160, "fps": 30, "tbr": 800, "ext": "mp4",
+                 "vcodec": "avc1.64001E", "acodec": "mp4a.40.2", "protocol": "m3u8_native"},
+                {"format_id": "180p60", "url": "https://media.example.org/180.m3u8",
+                 "height": 180, "width": 320, "fps": 60, "tbr": 2000, "ext": "mp4",
+                 "vcodec": "avc1.64002A", "acodec": "mp4a.40.2", "protocol": "m3u8_native"},
+            ],
+        }
+        calls = {"download": 0}
+
+        def make_client(mode):
+            def factory(options, deadline, listing=False):
+                class Client:
+                    def __enter__(self): return self
+                    def __exit__(self, *args): pass
+                    def extract_info(self, target_url, download=False, process=False):
+                        return json.loads(json.dumps(raw_meta))
+                    def process_ie_result(self, raw, download):
+                        calls["download"] += 1
+                        chosen = next(options["format"]({"formats": raw["formats"]}))
+                        target = Path(options["outtmpl"].replace("%(ext)s", chosen["ext"]))
+                        part = target.with_name(target.name + ".part")
+                        if mode == "partial_fail":
+                            part.write_bytes(fixture_bytes[:1024])
+                            raise TimeoutError("simulated transfer drop")
+                        if part.exists():
+                            part.unlink()
+                        target.write_bytes(fixture_bytes)
+                        return raw
+                return Client()
+            return factory
+
+        # 1) Partial download failure -> retry state keeping .part
+        with patch.object(kick_vod, "_client", make_client("partial_fail")), \
+                patch("vod.db.time.time", return_value=1000):
+            worker.once(self.cfg, self.db)
+        retried = self.db.get(jid)
+        self.assertEqual(retried["state"], "retry")
+        job_dir = Path(self.cfg["data_dir"]) / "jobs" / jid
+        self.assertTrue((job_dir / "kick-source.mp4.part").is_file())
+
+        # 2) Recovery completes download, then prepare fails transiently -> next run reuses cache
+        with self.db.conn() as c:
+            c.execute("UPDATE jobs SET next_at=0 WHERE id=?", (jid,))
+        with patch.object(kick_vod, "_client", make_client("ok")), \
+                patch.object(worker, "prepare", side_effect=Retry("transient prepare failure", retry_after=1)):
+            worker.once(self.cfg, self.db)
+        self.assertEqual(calls["download"], 2)
+        self.assertTrue((job_dir / "kick-source.mp4").is_file())
+        self.assertTrue(json.loads((job_dir / "kick-source-state.json").read_text(encoding="utf-8"))["complete"])
+
+        # 3) Final recovery reuses verified kick-source.mp4 (0 extra downloads) and remuxes via stream-copy
+        with self.db.conn() as c:
+            c.execute("UPDATE jobs SET next_at=0 WHERE id=?", (jid,))
+        with patch.object(kick_vod, "_client", side_effect=AssertionError("cached kick source must not re-download")), \
+                patch.object(worker, "YouTube", side_effect=AssertionError("dry_run must stay offline")):
+            worker.once(self.cfg, self.db)
+        final = self.db.get(jid)
+        self.assertEqual(final["state"], "prepared", final.get("error"))
+        self.assertEqual(final["result"]["quality"]["mode"], "copy")
+        self.assertTrue(final["result"]["quality"]["video_stream_unchanged"])
+        self.assertEqual((final["result"]["quality"]["output"]["width"], final["result"]["quality"]["output"]["height"]), (320, 180))
+        self.assertAlmostEqual(final["result"]["quality"]["output"]["fps"], 60.0, delta=0.1)
+        self.assertTrue((job_dir / "vod-01.mp4").is_file())
+        self.assertTrue((job_dir / "prepared.json").is_file())
+        self.assertTrue((job_dir / "quality.json").is_file())
+        self.assertTrue((job_dir / "thumbnail.jpg").is_file())
+
+        # 4) Preserve policy blocks non-H.264 source instead of silently re-encoding
+        lossless = Path(self.temp.name) / "lossless.mkv"
+        run("ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+            "testsrc2=size=160x90:rate=12", "-t", "1", "-c:v", "ffv1", "-threads", "1", lossless)
+        jid_lossless = self.db.enqueue_file(lossless, "Non-H264 preserve test")
+        worker.once(self.cfg, self.db)
+        blocked_lossless = self.db.get(jid_lossless)
+        self.assertEqual(blocked_lossless["state"], "blocked")
+        self.assertIn("Kalite koruma", blocked_lossless["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

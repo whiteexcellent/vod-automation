@@ -348,7 +348,7 @@ class YouTube:
         if privacy not in ("private", "unlisted", "public"):
             raise Blocked("Choose private, unlisted or public visibility")
         audience = self.cfg.get("youtube_made_for_kids")
-        if not isinstance(audience, bool):
+        if type(audience) is not bool:
             raise Blocked("Set youtube_made_for_kids explicitly before uploading")
         if not isinstance(title, str) or not title.strip():
             raise Blocked("Video title cannot be empty")

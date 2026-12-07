@@ -381,6 +381,79 @@ class PrivatePublishingTests(unittest.TestCase):
         self.assertEqual(saved["result"], original)
         self.assertEqual((saved["mode"], saved["attempts"]), ("prepare", 0))
 
+    def test_unset_made_for_kids_and_handle_mismatch_block_before_video_upload(self):
+        self.profile()
+        jid, folder, result = self.prepared()
+        result.pop("publication")
+        with patch.object(worker, "YouTube") as client, \
+                self.assertRaisesRegex(Blocked, "kitle"):
+            worker.publish(self.db.get(jid), dict(self.cfg, youtube_made_for_kids=None), self.db, folder, result)
+        client.assert_not_called()
+
+        jid2, _, _ = self.prepared()
+        self.db.retry(jid2, upload=True)
+        wrong_handle = Transport(handle_channel="UC_WRONG_HANDLE")
+        with patch.object(worker, "YouTube", side_effect=self.factory(wrong_handle)):
+            worker.once(dict(self.cfg, youtube_channel_handle="@imjanto"), self.db)
+        saved = self.db.get(jid2)
+        self.assertEqual(saved["state"], "blocked")
+        self.assertFalse(any(method == "post" for method, _, _ in wrong_handle.calls))
+
+    def test_blocked_thumbnail_retry_reuses_same_video_id_and_tracks_all_stages(self):
+        self.profile("Uzun başlık " + "A" * 95)
+        jid, _, _ = self.prepared()
+        self.db.retry(jid, upload=True)
+        first = Transport([
+            Response(200, headers={"Location": SESSION}),
+            Response(308),
+            Response(201, {"id": VIDEO_ID}),
+            Response(403, {"error": {"errors": [{"reason": "forbidden"}]}}),
+        ])
+        with patch.object(worker, "YouTube", side_effect=self.factory(first)):
+            worker.once(dict(self.cfg, youtube_channel_handle="@imjanto"), self.db)
+        blocked = self.db.get(jid)
+        self.assertEqual(blocked["state"], "blocked")
+        self.assertEqual(blocked["stage"], "thumbnail_upload")
+        self.assertEqual(blocked["result"]["videos"][0]["id"], VIDEO_ID)
+        self.assertEqual(blocked["result"]["videos"][0]["expected_privacy"], "private")
+        self.assertEqual(blocked["result"]["videos"][0]["privacy"], "private")
+        self.assertEqual(blocked["result"]["videos"][0]["thumbnail"]["state"], "pending")
+
+        # Operator fixes channel verification and retries WITHOUT creating a second video
+        self.db.retry(jid)
+        second = Transport([self.cover_response()])
+        with patch.object(worker, "YouTube", side_effect=self.factory(second)):
+            worker.once(dict(self.cfg, youtube_channel_handle="@imjanto"), self.db)
+        uploaded = self.db.get(jid)
+        self.assertEqual(uploaded["state"], "uploaded")
+        self.assertEqual(uploaded["stage"], "thumbnail_uploaded")
+        self.assertEqual(uploaded["result"]["videos"][0]["id"], VIDEO_ID)
+        self.assertEqual(uploaded["result"]["videos"][0]["thumbnail"]["state"], "applied")
+        self.assertEqual(uploaded["result"]["videos"][0]["thumbnail"]["mime"], "image/png")
+        self.assertFalse(any(method == "post" and url.endswith("/videos") for method, url, _ in second.calls))
+        self.assertFalse(any(method == "put" for method, _, _ in second.calls))
+
+        self.due(jid)
+        progress_resp = Response(200, {"items": [{"id": VIDEO_ID, "snippet": {"channelId": CHANNEL_ID},
+            "status": {"uploadStatus": "uploaded", "privacyStatus": "private"},
+            "processingDetails": {"processingStatus": "processing",
+                                  "processingProgress": {"partsTotal": "10", "partsProcessed": "4"}}}]})
+        with patch.object(worker, "YouTube", side_effect=self.factory(Transport([progress_resp]))):
+            worker.monitor_processing(self.cfg, self.db)
+        processing = self.db.get(jid)
+        self.assertEqual(processing["state"], "processing")
+        self.assertEqual(processing["result"]["videos"][0]["status"], "processing")
+        self.assertEqual(processing["result"]["videos"][0]["progress_percent"], 40.0)
+
+        self.due(jid)
+        with patch.object(worker, "YouTube", side_effect=self.factory(Transport([self.processed_response()]))):
+            worker.monitor_processing(self.cfg, self.db)
+        completed = self.db.get(jid)
+        self.assertEqual(completed["state"], "completed")
+        self.assertEqual(completed["result"]["videos"][0]["status"], "processed")
+        self.assertEqual(completed["result"]["videos"][0]["privacy"], "private")
+        self.assertNotIn("progress_percent", completed["result"]["videos"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

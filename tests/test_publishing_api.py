@@ -235,8 +235,12 @@ class PublishingAPITests(unittest.TestCase):
             setup = app.youtube_setup(self.cfg, self.db)
             self.assertTrue(setup["configured"])
             self.assertFalse(setup["ready"])
+            self.assertFalse(setup["verified"])
             self.db.setting("youtube_connection", {"channel_id": "UC_TARGET", "channel_handle": "@imjanto", "verified_at": 1000})
-            self.assertEqual(app.youtube_setup(self.cfg, self.db)["last_verified_at"], 1000)
+            cached = app.youtube_setup(self.cfg, self.db)
+            self.assertEqual(cached["last_verified_at"], 1000)
+            self.assertTrue(cached["ready"])
+            self.assertFalse(cached["verified"])
             self.cfg["youtube_channel_id"] = "UC_OTHER"
             self.assertFalse(app.youtube_setup(self.cfg, self.db)["ready"])
             remote.assert_not_called()

@@ -237,6 +237,55 @@ class PreparedOutputTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "checksum"):
             media.prepare(self.source, folder, {"minimum_free_gb": 0})
 
+    def test_prepare_enospc_cleans_temp_dir_before_measuring_wait_space(self):
+        folder = self.root / "enospc-prepare"
+        folder.mkdir()
+        source_size = self.source.stat().st_size
+        free_state = {"bytes": source_size * 2 + 5_000_000_000}
+
+        def fake_disk_usage(path):
+            return SimpleNamespace(free=free_state["bytes"])
+
+        def simulate_ffmpeg_enospc(*args, **kwargs):
+            if Path(args[0]).name.lower().startswith("ffprobe"):
+                return media.run.__wrapped__(*args, **kwargs) if hasattr(media.run, "__wrapped__") else ""
+            out = Path(args[-1])
+            out.write_bytes(b"x" * 1000)
+            free_state["bytes"] = 0
+            raise WaitingForSpace(1_024_000, 0, reserve_bytes=0)
+
+        probe_data = media.probe(self.source)
+        with patch.object(media, "probe", return_value=probe_data), \
+                patch.object(media, "run", side_effect=simulate_ffmpeg_enospc), \
+                patch.object(media.shutil, "disk_usage", side_effect=fake_disk_usage):
+            def restore_and_raise(*a, **kw):
+                out = Path(a[-1])
+                out.write_bytes(b"x" * 1000)
+                free_state["bytes"] = 0
+                raise WaitingForSpace(1_024_000, 0, reserve_bytes=0)
+            # Simulate temp cleanup freeing space once TemporaryDirectory exits
+            orig_td = tempfile.TemporaryDirectory
+            class TrackingTD(orig_td):
+                def __exit__(self, *exc):
+                    super().__exit__(*exc)
+                    free_state["bytes"] = source_size * 2 + 5_000_000_000
+            with patch.object(media.tempfile, "TemporaryDirectory", TrackingTD):
+                with self.assertRaises(WaitingForSpace) as caught:
+                    media.prepare(self.source, folder, {"minimum_free_gb": 5})
+        self.assertEqual(list(folder.glob("prepare-*")), [])
+        self.assertGreater(caught.exception.free_bytes, 5_000_000_000)
+        self.assertGreater(caught.exception.required_bytes, caught.exception.free_bytes)
+
+    def test_prepare_stream_copy_reserves_single_copy_without_excess_overhead(self):
+        folder = self.root / "lean-reserve"
+        source_size = self.source.stat().st_size
+        # Fits 1.05x + reserve, would have failed under old 1.15x margin
+        tight_free = int(source_size * 1.08)
+        with patch.object(media.shutil, "disk_usage", return_value=SimpleNamespace(free=tight_free)):
+            paths, details = media.prepare(self.source, folder, {"minimum_free_gb": 0})
+        self.assertEqual(details["quality"]["mode"], "copy")
+        self.assertTrue(paths[0].is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

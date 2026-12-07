@@ -471,7 +471,7 @@ def _category(parts):
             return "prepared_media"
         if _SHORT.fullmatch(name):
             return "shorts"
-        if name.startswith("thumbnail") or name.startswith("cover"):
+        if name.startswith(("thumbnail", "cover", "custom-cover-")):
             return "covers"
         return "job_metadata"
     if name.startswith("queue.sqlite") or name.endswith((".json", ".lock", ".txt")):

@@ -65,7 +65,7 @@ def youtube_setup(cfg, db):
     detail = ("Son kanal doğrulaması kayıtlı; yüklemeden önce yeniden kontrol edilir." if configured and matched else
               "Yerel ayarlar hazır; API üzerinden kanal doğrulaması bekliyor." if configured else
               "Google hesabı, hedef kanal veya kitle ayarında eksik var. Kurulum kılavuzunu tamamlayın.")
-    return {"ready": bool(configured and matched), "configured": configured,
+    return {"ready": bool(configured and matched), "configured": configured, "verified": False,
             "last_verified_at": stamp if matched else None, "checks": checks, "detail": detail}
 
 

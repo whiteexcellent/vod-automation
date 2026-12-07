@@ -151,19 +151,25 @@ def publish(job, cfg, db, folder, result):
             p = artifact_path(folder, name)
             if not p.is_file():
                 raise Blocked("Hazırlanmış video dosyası eksik")
+            if privacy != "private":
+                raise Blocked("Bu yayın akışı yalnızca gizli (private) görünürlüğü destekler")
             if is_short:
-                video_title = title[:86] + " #Shorts"
+                video_title = " ".join(title[:86].split()) + " #Shorts"
             else:
                 vod_index += 1
                 suffix = f" | Bölüm {vod_index}/{len(result['media'])}" if len(result["media"]) > 1 else ""
-                video_title = title[:100 - len(suffix)] + suffix
-            db.progress(job["id"], "uploading", result, "YouTube yüklemesi: " + name)
+                video_title = " ".join(title[:100 - len(suffix)].split()) + suffix
+            already_recorded = any(x.get("file") == name and x.get("id") for x in result["videos"])
+            if not already_recorded:
+                db.progress(job["id"], "uploading", result, "YouTube yüklemesi: " + name)
             vid = yt.upload(job["id"] + ":" + name, p, video_title, description, privacy)
             entries = [x for x in result["videos"] if x.get("id") == vid or x.get("file") == name]
             if len(entries) > 1 or (entries and (entries[0].get("id") != vid or entries[0].get("file") != name)):
                 raise Blocked("Video kimliği kayıtla çakışıyor; ikinci yükleme başlatılmadı")
             if entries:
                 video = entries[0]
+                if video.get("privacy") not in (None, "private"):
+                    raise Blocked("Kaydedilmiş video gizli görünürlükte değil; Studio ile uzlaştırın")
             else:
                 video = {"id": vid, "file": name, "status": "uploaded", "privacy": privacy}
                 result["videos"].append(video)
@@ -172,7 +178,8 @@ def publish(job, cfg, db, folder, result):
                 video["thumbnail"] = {"required": not is_short,
                                       "state": "not_requested" if is_short else "pending",
                                       "sha256": None if is_short else publication["cover"]["sha256"]}
-            db.progress(job["id"], "uploaded", result, "Video baytları YouTube tarafından kabul edildi")
+            if not entries:
+                db.progress(job["id"], "uploaded", result, "Video baytları YouTube tarafından kabul edildi")
             if not is_short:
                 marker = video["thumbnail"]
                 if (not isinstance(marker, dict) or marker.get("required") is not True
@@ -182,8 +189,10 @@ def publish(job, cfg, db, folder, result):
                     require_active(cfg, db)
                     cover = publishing.verify_cover(folder, publication["cover"])
                     db.progress(job["id"], "thumbnail_upload", result, "Seçilen kapak mevcut YouTube videosuna atanıyor")
-                    yt.thumbnail(vid, cover)
+                    receipt = yt.thumbnail(vid, cover)
                     marker["state"] = "applied"
+                    if isinstance(receipt, dict) and receipt.get("mime"):
+                        marker["mime"] = receipt["mime"]
                     db.progress(job["id"], "thumbnail_uploaded", result, "Seçilen kapak YouTube tarafından kabul edildi")
     finally:
         yt.close()
@@ -338,7 +347,7 @@ def once(cfg, db):
     except WaitingForSpace as exc:
         # FFmpeg can report an actual write failure after its preflight passed.
         # Its small new-headroom threshold must still retain configured reserve.
-        reserve = max(exc.reserve_bytes, int(float(cfg.get("minimum_free_gb", 5)) * 1e9))
+        reserve = max(exc.reserve_bytes, math.ceil(float(cfg.get("minimum_free_gb", 5)) * 1_000_000_000))
         required = (max(exc.required_bytes, reserve + 1024 * 1024)
                     if reserve > exc.reserve_bytes else exc.required_bytes)
         db.wait_for_space(job["id"], required, exc.free_bytes,
@@ -405,6 +414,10 @@ def monitor_processing(cfg, db):
                     status = yt.processing(video["id"])
                     video.update({"status": status["state"], "privacy": status.get("privacy"),
                                   "reason": status.get("reason")})
+                    if "progress_percent" in status:
+                        video["progress_percent"] = status["progress_percent"]
+                    else:
+                        video.pop("progress_percent", None)
                     if status.get("privacy") not in (None, "private"):
                         raise Blocked("YouTube videosu gizli görünürlükte değil; Studio'da gizliliği kontrol edin")
                     if status["state"] == "processed" and status.get("privacy") is None:

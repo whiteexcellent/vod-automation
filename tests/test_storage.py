@@ -739,6 +739,17 @@ class StorageTests(unittest.TestCase):
         self.assertFalse((folder / "vod-01.mp4").exists())
         self.assertTrue(original.exists())
 
+    def test_custom_cover_in_job_directory_is_categorized_and_preserved(self):
+        jid, folder, _, _ = self.job()
+        cover_file = folder / ("custom-cover-" + "a" * 64 + ".png")
+        cover_file.write_bytes(b"custom-cover-bytes")
+        report = storage.inventory(self.cfg, self.db)
+        self.assertGreaterEqual(report["categories"]["covers"]["bytes"], len(b"custom-cover-bytes"))
+        proposed = self.proposed()
+        receipt = storage.cleanup(self.cfg, self.db, proposed["token"])
+        self.assertEqual(receipt["retired_jobs"], [jid])
+        self.assertTrue(cover_file.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
