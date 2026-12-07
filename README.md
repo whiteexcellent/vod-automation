@@ -6,6 +6,61 @@ Kick kanal bağlantısından erişilebilen herkese açık FiveM RP VOD'larını 
 
 **6 Aralık 2026 çalışma kararı:** Kısıtlı internet ve disk nedeniyle gerçek kanal taraması, VOD indirme, yükleme ve model indirme denemeleri ertelendi. Ana servis durdurulmuş, `paused=true` ve `dry_run=true` durumundadır; 19 `waiting_space` işi korunur. Bu turda gerçek medya temizlenmez ve Windows başlangıç kaydı kurulmaz. Pazartesi veya başka bir tarihte otomatik devam kuralı yoktur. Küçük örnek özelliği uygulanmıştır; ilk gerçek kullanım kullanıcı hazır olduğunda [deneme rehberine](docs/SAMPLES.md) göre yapılır. Üretimin `preserve` kalite politikası korunur.
 
+## Yeni Bilgisayarda Kurulum ve Diğer IDE / AI Asistanı Yönergesi
+
+> [!IMPORTANT]
+> **Diğer IDE / Yapay Zeka Asistanı İçin Zorunlu Kurulum Notu:**
+> Bu projeyi başka bir bilgisayarda veya başka bir IDE / yapay zeka asistanıyla (Cursor, Windsurf, VS Code, Claude Code, Codex, Antigravity vb.) açtığında **hiçbir ayarı kendin tahmin etme ve kullanıcıya sormadan değişiklik yapma.**
+>
+> **1. İlk yapacağın (yalnızca salt-okunur kontrol):**
+> - `.venv\Scripts\python.exe -m vod.app --config config.json preflight`
+> - `.venv\Scripts\python.exe -m vod.app --config config.json secrets status`
+> - `ffmpeg -version` ve `Test-Path desktop\VOD-Automation-Studio.exe`
+>
+> **2. Bulduğun eksikleri kullanıcıya basit Türkçe ile listele ve aşağıdaki soruları tek tek sor:**
+> 1. Kaynak Kick kanal bağlantısı ne olsun? (`https://kick.com/<kanal>`)
+> 2. Hedef YouTube kanalı (`@kullanici_adi`) hangisi ve Google Cloud Console'dan indirilen masaüstü OAuth dosyası (`client_secret.json`) elinde hazır mı?
+> 3. Yüklenen videolar çocuklara özel mi? (`youtube_made_for_kids`: genelde `false`)
+> 4. Şimdilik test modu (`dry_run: true`, YouTube'a yükleme yapmaz) mu açılsın, yoksa doğrudan gerçek **Gizli (`private`)** yükleme (`dry_run: false`) mi?
+> 5. Otomatik Shorts kesimi ve konuşma analizi (`ai_enabled`, `shorts_enabled`, `ai_allow_model_download`) açık mı kapalı mı olsun?
+> 6. Masaüstü Tauri uygulaması (`scripts\Build-Desktop.ps1` ile `desktop\VOD-Automation-Studio.exe`) derlenip Masaüstü/Başlat Menüsü kısayolları kurulsun mu?
+>
+> **3. Güvenlik kuralları (asla bozma):**
+> - Gizli anahtar veya token uydurma; `config.json`, `client_secret.json`, `token.json`, `data/` ve `.exe` dosyalarını **asla Git'e ekleme**.
+> - Kullanıcının açık onayı olmadan `dry_run: false` yapma veya `resume` komutunu çalıştırıp indirme/yükleme başlatma.
+> - `preflight` çalıştırıp gerçek hesap/deneme adımlarını doğrulamadan sistemi "canlı kullanıma hazır" ilan etme.
+
+### Git'te Olmayan / Yeni Bilgisayarda Tamamlanması Gereken Eksikler
+
+GitHub deposunda yalnızca kod ve örnek yapılandırma bulunur. Yeni bir bilgisayara kurarken şu öğeler eksik olur:
+
+| Eksik Öğe | Ne İşe Yarar? | Nasıl Tamamlanır? |
+| --- | --- | --- |
+| **Python 3.12+ ve `.venv`** | Uygulamanın çalışacağı Python ortamı | `SETUP.bat` çalıştırılır (yoksa `python -m venv .venv` + `pip install -r requirements-obs.txt`). |
+| **`ffmpeg` ve `ffprobe`** | Video hazırlama, kapak ve Shorts kesimi | Windows PATH'e kurulur (`ffmpeg -version` yanıt vermeli). |
+| **`config.json`** | Kanal, kalite, Shorts ve yükleme ayarları | `vod.app init` ile oluşturulur; Git'e girmez. |
+| **`client_secret.json`** | Google OAuth masaüstü istemci kimliği | Google Cloud Console → *Desktop app* JSON indirilip proje köküne konur (isteğe bağlı `secrets encrypt-file` ile şifrelenir). |
+| **`token.json` ve `youtube_channel_id`** | YouTube hesabına gizli yükleme izni | Kanal sahibi tarayıcıdan 1 kez `authorize` adımıyla onaylar (otomatikleştirilemez). |
+| **`data\admin-token.txt`** | Web/uygulama yönetim paneli giriş anahtarı | İlk çalıştırmada otomatik oluşur; panele 1 kez girildiğinde tarayıcıda (`localStorage`) kalıcı hatırlanır. |
+| **`desktop\VOD-Automation-Studio.exe`** | Sistem tepsili yerel Tauri 2 Windows uygulaması | Rust/Cargo kuruluysa `scripts\Build-Desktop.ps1` ile derlenir (yoksa `START_PANEL.bat` / `START_DESKTOP_APP.bat` yedektir). |
+| **Whisper modeli (`small`)** | Shorts açıkken Türkçe konuşma çözümleme | İlk çalışmada `ai_allow_model_download: true` iken indirilir (yaklaşık birkaç yüz MB). |
+
+### Adım Adım Basit Kurulum (Sıfırdan)
+
+1. **Ortamı kur:** Proje klasöründe `SETUP.bat` dosyasını çalıştır (`ffmpeg` kurulu değilse önce PATH'e ekle).
+2. **Ayar dosyasını oluştur:** `.venv\Scripts\python.exe -m vod.app init` çalıştır; kullanıcı cevaplarına göre `config.json` içinde `kick_channel_url`, `youtube_channel_handle`, `youtube_made_for_kids` ve `dry_run` ayarlarını düzenle.
+3. **Google OAuth bağla:** Google Cloud'dan indirdiğin `client_secret.json` dosyasını proje köküne koy (istersen `secrets encrypt-file client_secret.json --scheme dpapi` ile şifrele), ardından kanal sahibinin tarayıcısından tek seferlik yetki al:
+   ```bat
+   .venv\Scripts\python.exe -m vod.app --config config.json authorize
+   ```
+4. **Yerel kontrolleri doğrula:** Aşağıdaki komutta `ffmpeg`, `channel`, `extractor`, `oauth_client`, `oauth_token`, `youtube_target` ve `audience` alanlarının `ok: true` olduğunu gör:
+   ```bat
+   .venv\Scripts\python.exe -m vod.app --config config.json preflight
+   ```
+5. **Masaüstü uygulamasını derle (isteğe bağlı):** Rust/Cargo kuruluysa `powershell -ExecutionPolicy Bypass -File scripts\Build-Desktop.ps1` çalıştırıp `desktop\VOD-Automation-Studio.exe` üret, ardından `.venv\Scripts\python.exe tools\install_desktop_shortcut.py` ile Masaüstü/Başlat kısayollarını kur.
+6. **Panele giriş yap:** Masaüstü kısayolunu veya `START_PANEL.bat` dosyasını aç. İlk girişte `data\admin-token.txt` içindeki yönetim anahtarını gir; uygulama bu anahtarı cihazda otomatik hatırlar.
+7. **Hazır olduğunda başlat:** Tüm ayarlar doğrulandıktan sonra panelden **Devam ettir** (`resume`) düğmesine bas.
+
 ## GitHub ve otomatik kontroller
 
 Kaynak deposu: [whiteexcellent/vod-automation](https://github.com/whiteexcellent/vod-automation). Depo özeldir; görüntülemek için yetkili GitHub hesabıyla oturum açılmalıdır. Git yalnızca kaynak kodu, örnek yapılandırmaları ve dokümantasyonu taşır. Gerçek ayarlar, OAuth dosyaları, yerel veritabanı ve medya dosyaları bu yedeğin dışındadır.
@@ -49,8 +104,8 @@ Gerekenler: Python 3.12+, PATH üzerinde `ffmpeg` ve `ffprobe`, uzun kayıtlar i
 1. Projeyi `C:\Users\zulak\Downloads\vod-automation` klasöründe kullanın. Güncellemede mevcut `data`, yapılandırma, OAuth dosyaları ve `.git` korunmalıdır.
 2. `SETUP.bat` sanal ortamı ve temel/OBS bağımlılıklarını kurar. Yapılandırma yoksa oluşturur; mevcut ayar dosyasının üzerine yazmaz.
 3. `START_PANEL.bat` paneli başlatır: `http://127.0.0.1:8787`.
-4. `START_DESKTOP_APP.bat` veya Masaüstü / Başlat Menüsü kısayolu (`VOD Automation Studio.lnk` — kurulum için `.venv\Scripts\python.exe tools\install_desktop_shortcut.py`) Windows masaüstü uygulamasını (`.venv\Scripts\pythonw.exe -m vod.desktop_app --config config.json`) konsolsuz başlatır. Ana canlı profil (`config.json` / `8787`) varsayılandır; pencere kapatıldığında uygulama sistem tepsisinde (System Tray) çalışmaya devam eder, tek tıkla yönetici anahtarı kopyalanabilir ve yerel/uzak HTTPS web paneline bağlanılabilir.
-5. İlk başlatmada `data\admin-token.txt` oluşturulur. İçindeki anahtarla panele giriş yapılır. Bu anahtarı veya OAuth dosyalarını sohbete/Git'e göndermeyin.
+4. `desktop\VOD-Automation-Studio.exe` (Tauri 2 yerel Windows uygulaması, derlenmişse `scripts\Build-Desktop.ps1`), `START_DESKTOP_APP.bat` veya Masaüstü / Başlat Menüsü kısayolu (`VOD Automation Studio.lnk` — kurulum için `.venv\Scripts\python.exe tools\install_desktop_shortcut.py`) yerel masaüstü uygulamasını başlatır (`.exe` yoksa otomatik olarak `.venv\Scripts\pythonw.exe -m vod.desktop_app --config config.json` yedeğini kullanır). Ana canlı profil (`config.json` / `8787`) varsayılandır; pencere kapatıldığında uygulama sistem tepsisinde (System Tray) çalışmaya devam eder.
+5. İlk başlatmada `data\admin-token.txt` oluşturulur. İçindeki anahtarla panele 1 kez giriş yapıldığında anahtar bu cihazda (`localStorage`) hatırlanır (oturumu kapatana kadar). Bu anahtarı veya OAuth dosyalarını sohbete/Git'e göndermeyin.
 
 Komut satırı karşılığı:
 
