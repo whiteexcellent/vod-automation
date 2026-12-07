@@ -26,12 +26,13 @@ if (process.argv.includes('--logic-only')) {
   assert.equal(script.includes('innerHTML'),false,'Untrusted data must not enter HTML sinks');
   const requests=[];
   const storage=new Map();
+  const legacyStorage=new Map();
   let clock=1_000_000;
   class TestDate extends Date { static now(){return clock;} }
   const marker="      document.querySelectorAll('[data-tab]')";
   assert.ok(script.includes(marker));
   const logic=script.slice(0,script.indexOf(marker))+`globalThis.PanelTest={state,object,result,stateMeta,duration,mediaUrl,localUrl,kickVodUrl,kickChannelUrl,channelConfig,channelSaveCopy,catalogView,catalogDate,waitingText,qualityLabel,capReady,queueSummary,watcherView,normalizeArtifacts,api,establishSession,ensureSession,invalidateSession,runtimeView,runtimeBlocked,acceptRuntimeSnapshot,titleTemplateView,coverUrl,coverAsset,coverFileError,publishingView,publishingDraft,publishingChoice,samePublishingChoice,acceptPublishingSnapshot,reviewPermissions,reviewValues,reviewChanges,capabilityLabel};})();`;
-  const sandbox={URL,Response,TextEncoder,Intl,Date:TestDate,AbortController,setTimeout,clearTimeout,console,location:{href:'http://127.0.0.1:8787/',origin:'http://127.0.0.1:8787'},sessionStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},fetch:async(url,options)=>{requests.push({url,options});return new Response('{"ok":true}',{status:200});}};
+  const sandbox={URL,Response,TextEncoder,Intl,Date:TestDate,AbortController,setTimeout,clearTimeout,console,location:{href:'http://127.0.0.1:8787/',origin:'http://127.0.0.1:8787'},localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},sessionStorage:{getItem:key=>legacyStorage.get(key),setItem:(key,value)=>legacyStorage.set(key,value),removeItem:key=>legacyStorage.delete(key)},fetch:async(url,options)=>{requests.push({url,options});return new Response('{"ok":true}',{status:200});}};
   vm.runInNewContext(logic,sandbox);
   const p=sandbox.PanelTest;
   assert.equal(p.object('{"a":2}').a,2);
@@ -255,6 +256,7 @@ try{
   await page.locator('#token').fill(token);
   await page.locator('#token-submit').click();
   await page.locator('#stats').waitFor({state:'visible'});
+  assert.equal(await page.evaluate(key=>localStorage.getItem(key),'vod_studio_admin_token'),token);
   assert.equal(await page.locator('#stat-total').innerText(),'52');
   assert.equal(await page.locator('#stat-active').innerText(),'8');
   assert.equal(await page.locator('#stat-alerts').innerText(),'5');assert.match(await page.locator('#stat-alerts-note').innerText(),/1 kayıt disk alanı/);
@@ -420,6 +422,7 @@ try{
   await page.locator('#session-open').click();
   await page.locator('#logout').click();
   await page.locator('#welcome').waitFor({state:'visible'});
+  assert.equal(await page.evaluate(key=>localStorage.getItem(key),'vod_studio_admin_token'),null);
   assert.equal(await page.evaluate(key=>sessionStorage.getItem(key),'vod_studio_admin_token'),null);
   assert.ok(calls.some(c=>c.url.startsWith('/media/')&&c.cookie?.includes('vod_session=test-session')),'Preview must use session cookie');
   assert.ok(calls.some(c=>c.url.startsWith('/media/covers/')&&c.cookie?.includes('vod_session=test-session')),'Cover previews must use the media session cookie');assert.ok(calls.filter(c=>c.url.startsWith('/media/covers/')).every(c=>!c.url.includes('?')),'Cover preview URLs must not carry credentials in queries');

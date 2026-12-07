@@ -113,9 +113,10 @@ function harness() {
   }
   elements.get('sample-height').value = '360';
   class TestDate extends Date { static now() { return clock.value; } }
-  const backend = fixture(() => clock.value), requests = [];
+  const backend = fixture(() => clock.value), requests = [], legacyStorage = new Map();
   const sandbox = { URL, Response, Date: TestDate, Intl, console,
-    sessionStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
+    sessionStorage: { getItem: key => legacyStorage.get(key), setItem: (key, value) => legacyStorage.set(key, value), removeItem: key => legacyStorage.delete(key) },
     document: { getElementById: id => { assert.ok(elements.has(id), 'Unknown real DOM target ' + id); return elements.get(id); }, createElement: tag => new Element(tag) },
     fetch: async (url, options = {}) => {
       assert.match(url, /^\/api\//, 'Logic harness forbids non-local requests');
@@ -311,6 +312,7 @@ async function browserChecks() {
       await page.goto(origin + '/maintenance'); await page.locator('#token').fill('wrong-key'); await page.locator('#login').click();
       await page.locator('#feedback').waitFor({ state: 'visible' }); assert.match(await page.locator('#feedback').innerText(), /anahtar|oturum/i);
       assert.equal(await page.locator('#workspace').isVisible(), false); await login(token);
+      assert.equal(await page.evaluate(() => localStorage.getItem('vod_studio_admin_token')), token);
       assert.match(await page.locator('#profile').innerText(), /Ayrı küçük deneme/); assert.equal(await page.locator('#storage-section').isVisible(), false);
       assert.equal(await page.locator('#youtube-guide').isVisible(), false); assert.equal(await page.locator('#sample-plan').isEnabled(), true);
       assert.equal(f.count('POST', '/api/runtime'), 0); assert.equal(f.count('POST', /\/run$/), 0); assert.equal(f.count('POST', '/api/startup'), 0);
