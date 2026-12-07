@@ -49,7 +49,8 @@ Gerekenler: Python 3.12+, PATH üzerinde `ffmpeg` ve `ffprobe`, uzun kayıtlar i
 1. Projeyi `C:\Users\zulak\Downloads\vod-automation` klasöründe kullanın. Güncellemede mevcut `data`, yapılandırma, OAuth dosyaları ve `.git` korunmalıdır.
 2. `SETUP.bat` sanal ortamı ve temel/OBS bağımlılıklarını kurar. Yapılandırma yoksa oluşturur; mevcut ayar dosyasının üzerine yazmaz.
 3. `START_PANEL.bat` paneli başlatır: `http://127.0.0.1:8787`.
-4. İlk başlatmada `data\admin-token.txt` oluşturulur. İçindeki anahtarla panele giriş yapılır. Bu anahtarı veya OAuth dosyalarını sohbete/Git'e göndermeyin.
+4. `START_DESKTOP_APP.bat` hafif Windows masaüstü uygulamasını (`.venv\Scripts\pythonw.exe -m vod.desktop_app --config config.json`) başlatır; yerel sunucuyu yönetebilir, `/health` ve `/api/status` durumunu görebilir ve yerel veya uzak HTTPS web paneline bağlanabilirsiniz.
+5. İlk başlatmada `data\admin-token.txt` oluşturulur. İçindeki anahtarla panele giriş yapılır. Bu anahtarı veya OAuth dosyalarını sohbete/Git'e göndermeyin.
 
 Komut satırı karşılığı:
 
@@ -231,7 +232,7 @@ Kick geliştirici uygulamasına herkese açık HTTPS `/webhook/kick` adresini gi
 
 Abonelik varsa ikinci kez açılmaz. İmza, ham gövde/mesaj kimliği/zaman üzerinden doğrulanır; yayıncı kimliği ve olay sürümü kontrol edilir. İmza anahtarı resmî uçtan alınır ve gerektiğinde yenilenir. Doğrulanmış bitiş olayı VOD keşfi için tarama isteği bırakır; arşivin hazır olması ayrıca beklenir. Başarılı iki çevrimdışı sorgu yedek bitiş algılaması sağlar; API hatası yayın bitişi sayılmaz. HTTP sorgularından çıkarılan bitiş zamanı yaklaşık bir gözlemdir. Webhook kurulmasa da kanalın periyodik arşiv takibi kullanılabilir.
 
-Uzak kurulumda ters proxy yalnızca gereken uçları yayınlamalı; agent token ve panel token farklıdır. Panelin yerel adresinden gelen istekler de kimlik doğrulaması ister. HTTPS üzerinden panel kullanılacaksa `public_origin` tam origin olarak ayarlanmalı. Büyük aktarım gövdeleri için proxy sınırını en az 16 MiB + başlık payı ve zaman aşımını aktarım hızına göre ayarlayın. Bu depo ters proxy/TLS sertifikası dağıtımını otomatik yapmaz.
+Uzak kurulumda ters proxy yalnızca gereken uçları yayınlamalı; agent token ve panel token farklıdır. Panelin yerel adresinden gelen istekler de kimlik doğrulaması ister. HTTPS üzerinden panel kullanılacaksa `public_origin` tam origin olarak ayarlanmalı. Büyük aktarım gövdeleri için proxy sınırını en az 16 MiB + başlık payı ve zaman aşımını aktarım hızına göre ayarlayın. Bu depo ters proxy/TLS sertifikası dağıtımını otomatik yapmaz. Sunucu tarafında Docker/`systemd` kurulumu ve masaüstü uygulamasından uzak HTTPS bağlantısı için [docs/SERVER_DEPLOY.md](docs/SERVER_DEPLOY.md) rehberini kullanabilirsiniz.
 
 ## YouTube bağlantısı
 
