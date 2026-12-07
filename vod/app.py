@@ -1,6 +1,7 @@
 """Local management API and narrowly authenticated agent/webhook endpoints."""
 
 import argparse
+import getpass
 import hashlib
 import hmac
 import importlib.util
@@ -8,9 +9,11 @@ import json
 import logging
 import math
 import mimetypes
+import os
 import re
 import secrets
 import shutil
+import sys
 import threading
 import time
 from http.cookies import SimpleCookie
@@ -20,7 +23,7 @@ from urllib.parse import unquote, urlsplit
 
 from . import __version__, publishing, runtime
 from .channel import ChannelService, effective_config
-from .config import DEFAULTS, ROOT, ensure_admin_token, load
+from .config import DEFAULTS, ROOT, SECRET_KEYS, ensure_admin_token, load
 from .db import DB
 from .errors import Blocked, Paused, Retry
 from .kick import Kick
@@ -37,20 +40,18 @@ JOB_ID = re.compile(r"^[a-f0-9]{24}$")
 
 def youtube_setup(cfg, db):
     """Local setup facts and the last recorded verification; no API request."""
+    from .secrets import read_secret_json
     token = Path(cfg["youtube_token"])
     present, valid, scopes = token.is_file(), False, False
     if present:
         try:
-            with token.open("rb") as handle:
-                raw = handle.read(64 * 1024 + 1)
-            if len(raw) <= 64 * 1024:
-                saved = json.loads(raw.decode("utf-8-sig"))
-                valid = (isinstance(saved, dict) and all(isinstance(saved.get(k), str) and saved[k]
-                         for k in ("refresh_token", "client_id", "client_secret"))
-                         and saved.get("token_uri") == "https://oauth2.googleapis.com/token")
-                listed = saved.get("scopes") if isinstance(saved, dict) else None
-                scopes = isinstance(listed, list) and all(isinstance(x, str) for x in listed) and set(SCOPES) <= set(listed)
-        except (OSError, ValueError, TypeError, UnicodeError):
+            saved = read_secret_json(token)
+            valid = (isinstance(saved, dict) and all(isinstance(saved.get(k), str) and saved[k]
+                     for k in ("refresh_token", "client_id", "client_secret"))
+                     and saved.get("token_uri") == "https://oauth2.googleapis.com/token")
+            listed = saved.get("scopes") if isinstance(saved, dict) else None
+            scopes = isinstance(listed, list) and all(isinstance(x, str) for x in listed) and set(SCOPES) <= set(listed)
+        except (Blocked, OSError, ValueError, TypeError, UnicodeError):
             pass
     checks = {"token_file": present, "token_format": bool(valid), "scopes": bool(scopes),
               "target_channel": bool(cfg.get("youtube_channel_id")),
@@ -692,6 +693,81 @@ def serve(cfg, db, kick):
                 worker.join()
 
 
+def _read_secret_input(prompt):
+    if sys.stdin is not None and sys.stdin.isatty():
+        value = getpass.getpass(prompt)
+    elif sys.stdin is not None:
+        value = sys.stdin.readline().rstrip("\r\n")
+    else:
+        raise ValueError("Gizli değer girişi için etkileşimli terminal veya stdin gerekir")
+    if not value:
+        raise ValueError("Boş gizli değer kaydedilmez")
+    return value
+
+
+def _handle_secrets_cli(args):
+    from .secrets import (describe_file, describe_value, dpapi_available, fernet_key_configured,
+                          protect_value, read_secret_json, read_secret_json_with_meta,
+                          write_plain_json_atomic, write_secret_json)
+    config_path = Path(args.config or ROOT / "config.json").resolve()
+    raw_cfg = read_secret_json(config_path) if config_path.exists() else {}
+    if args.action == "status":
+        client_raw = raw_cfg.get("youtube_client_secrets") or DEFAULTS["youtube_client_secrets"]
+        token_raw = raw_cfg.get("youtube_token") or DEFAULTS["youtube_token"]
+        client_path = (ROOT / client_raw).resolve() if client_raw else None
+        token_path = (ROOT / token_raw).resolve() if token_raw else None
+        return {
+            "ok": True,
+            "config_path": str(config_path),
+            "config_exists": config_path.is_file(),
+            "dpapi_available": dpapi_available(),
+            "fernet_key_configured": fernet_key_configured(),
+            "config_secrets": {
+                key: {
+                    "scheme": describe_value(raw_cfg.get(key)),
+                    "env_override": bool(os.environ.get("VOD_" + key.upper())),
+                }
+                for key in SECRET_KEYS
+            },
+            "files": {
+                "youtube_client_secrets": describe_file(client_path) if client_path else "missing",
+                "youtube_token": describe_file(token_path) if token_path else "missing",
+            },
+        }
+    if args.action == "set":
+        if args.target not in SECRET_KEYS:
+            raise ValueError(f"Gizli anahtar şunlardan biri olmalıdır: {', '.join(SECRET_KEYS)}")
+        secret_value = _read_secret_input(f"{args.target}: ")
+        protected = protect_value(secret_value, scheme=args.scheme)
+        raw_cfg[args.target] = protected
+        write_plain_json_atomic(config_path, raw_cfg)
+        return {"ok": True, "config_path": str(config_path), "key": args.target, "scheme": describe_value(protected)}
+    if args.action == "encrypt-config":
+        if not config_path.is_file():
+            raise Blocked("Şifrelenecek yapılandırma dosyası bulunamadı")
+        updated = []
+        for key in SECRET_KEYS:
+            if describe_value(raw_cfg.get(key)) == "plaintext":
+                raw_cfg[key] = protect_value(raw_cfg[key], scheme=args.scheme)
+                updated.append(key)
+        if updated:
+            write_plain_json_atomic(config_path, raw_cfg)
+        return {
+            "ok": True,
+            "config_path": str(config_path),
+            "updated": updated,
+            "schemes": {key: describe_value(raw_cfg.get(key)) for key in SECRET_KEYS},
+        }
+    if not args.target:
+        raise ValueError("encrypt-file komutu için hedef dosya yolu gerekli")
+    target_path = Path(args.target).resolve()
+    data, existing = read_secret_json_with_meta(target_path)
+    if existing in ("dpapi", "fernet") and args.scheme in ("auto", existing):
+        return {"ok": True, "path": str(target_path), "scheme": existing, "changed": False}
+    actual = write_secret_json(target_path, data, scheme=args.scheme)
+    return {"ok": True, "path": str(target_path), "scheme": actual, "changed": True}
+
+
 def main():
     p = argparse.ArgumentParser(description="VOD Automation Studio")
     p.add_argument("--config")
@@ -700,6 +776,10 @@ def main():
         sub.add_parser(name)
     boot = sub.add_parser("startup")
     boot.add_argument("action", choices=("plan", "status", "install", "remove"))
+    sec = sub.add_parser("secrets")
+    sec.add_argument("action", choices=("status", "set", "encrypt-config", "encrypt-file"))
+    sec.add_argument("target", nargs="?")
+    sec.add_argument("--scheme", choices=("auto", "dpapi", "fernet"), default="auto")
     sample = sub.add_parser("sample")
     sample.add_argument("action", choices=("plan", "run", "list", "show"))
     sample.add_argument("--id")
@@ -743,6 +823,13 @@ def main():
         try:
             outcome = getattr(startup, a.action)(a.config)
         except (ValueError, OSError, RuntimeError) as exc:
+            p.exit(2, str(exc)[:250] + "\n")
+        print(json.dumps(outcome, ensure_ascii=True, indent=2))
+        return
+    if a.cmd == "secrets":
+        try:
+            outcome = _handle_secrets_cli(a)
+        except (Blocked, ValueError, OSError, RuntimeError) as exc:
             p.exit(2, str(exc)[:250] + "\n")
         print(json.dumps(outcome, ensure_ascii=True, indent=2))
         return

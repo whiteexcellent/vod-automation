@@ -118,6 +118,10 @@ def load(path=None):
         cfg.update(json.loads(p.read_text(encoding="utf-8-sig")))
     for key in SECRET_KEYS:
         cfg[key] = os.environ.get("VOD_" + key.upper(), cfg[key])
+    from .secrets import unprotect_value
+    for key in SECRET_KEYS:
+        if isinstance(cfg[key], str) and cfg[key]:
+            cfg[key] = unprotect_value(cfg[key])
     for key in ("data_dir", "production_data_dir", "youtube_client_secrets", "youtube_token", "recordings_dir"):
         if cfg[key]:
             cfg[key] = str((ROOT / cfg[key]).resolve())

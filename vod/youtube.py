@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from .errors import Blocked, Paused, Retry
 from .media import sha256
 from .runtime import require_active
+from .secrets import describe_file, read_secret_json, read_secret_json_with_meta, write_secret_json
 
 # OAuth dependencies are deliberately lazy: dry-run/media processing and tests
 # do not need Google credentials or an installed Google SDK.
@@ -80,6 +81,24 @@ def _atomic_text(path, contents):
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def _write_token_json(cfg, raw_json):
+    token_path = Path(cfg["youtube_token"])
+    token_state = describe_file(token_path)
+    client_path = cfg.get("youtube_client_secrets", "")
+    client_state = describe_file(client_path) if client_path else "missing"
+    if (token_state in ("dpapi", "fernet") or client_state in ("dpapi", "fernet")
+            or bool(os.environ.get("VOD_SECRETS_KEY", "").strip())
+            or cfg.get("encrypt_secrets") is True):
+        try:
+            payload = json.loads(raw_json)
+        except (ValueError, TypeError):
+            raise Blocked("OAuth jetonu geçersiz JSON biçiminde; kaydedilemedi") from None
+        scheme = token_state if token_state in ("dpapi", "fernet") else "auto"
+        write_secret_json(token_path, payload, scheme=scheme)
+        return
+    _atomic_text(token_path, raw_json)
 
 
 def _reason(response):
@@ -214,8 +233,13 @@ def authorize(cfg, *, db=None):
     if not Path(cfg["youtube_client_secrets"]).is_file():
         raise Blocked("Google desktop OAuth client file is missing")
     try:
-        flow = InstalledAppFlow.from_client_secrets_file(
-            cfg["youtube_client_secrets"], SCOPES, autogenerate_code_verifier=True)
+        client_data, client_scheme = read_secret_json_with_meta(cfg["youtube_client_secrets"])
+        if client_scheme == "plaintext":
+            flow = InstalledAppFlow.from_client_secrets_file(
+                cfg["youtube_client_secrets"], SCOPES, autogenerate_code_verifier=True)
+        else:
+            flow = InstalledAppFlow.from_client_config(
+                client_data, SCOPES, autogenerate_code_verifier=True)
         require_active(cfg, db)
         credentials = flow.run_local_server(
             host="127.0.0.1", port=0, access_type="offline", prompt="consent", timeout_seconds=300,
@@ -236,7 +260,7 @@ def authorize(cfg, *, db=None):
         finally:
             session.close()
         try:
-            _atomic_text(cfg["youtube_token"], credentials.to_json())
+            _write_token_json(cfg, credentials.to_json())
         except OSError:
             raise Blocked("Cannot save YouTube OAuth token; check token directory permissions") from None
         if db is not None:
@@ -273,7 +297,8 @@ class YouTube:
         except ImportError:
             raise Blocked("Install requirements.txt before connecting YouTube") from None
         try:
-            self.credentials = Credentials.from_authorized_user_file(str(path), SCOPES)
+            token_info = read_secret_json(path)
+            self.credentials = Credentials.from_authorized_user_info(token_info, SCOPES)
             if not self.credentials.refresh_token or not self.credentials.has_scopes(SCOPES):
                 raise ValueError
             self._saved_credentials = self.credentials.to_json()
@@ -292,7 +317,7 @@ class YouTube:
         if current == self._saved_credentials:
             return
         try:
-            _atomic_text(self.cfg["youtube_token"], current)
+            _write_token_json(self.cfg, current)
         except OSError:
             raise Blocked("Cannot save refreshed YouTube credentials; check token directory permissions") from None
         self._saved_credentials = current
