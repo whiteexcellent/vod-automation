@@ -18,6 +18,7 @@ import re
 import stat
 import string
 import tempfile
+import threading
 import time
 import warnings
 from datetime import datetime, timedelta, timezone
@@ -35,6 +36,7 @@ MAX_TEMPLATE_BYTES = 1024
 TURKEY = timezone(timedelta(hours=3))
 ASSET_ID = re.compile(r"([0-9a-f]{64})\.(jpg|png)")
 FIELDS = frozenset(("source_title", "channel", "date"))
+_WRITE_LOCK = threading.Lock()
 EDITABLE = frozenset(("title_template", "thumbnail_mode", "thumbnail_asset"))
 PROFILE_FIELDS = EDITABLE | {"version", "privacy", "revision", "updated_at"}
 RECORD_FIELDS = frozenset(("file", "size", "sha256", "mime", "width", "height"))
@@ -198,17 +200,25 @@ def save(cfg, db, payload):
     return current
 
 
+def _is_link_or_reparse(path):
+    try:
+        st = Path(path).lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
 def _covers_root(cfg, *, create=False):
     root = Path(cfg["data_dir"])
-    if root.is_symlink():
+    if _is_link_or_reparse(root):
         raise Blocked("Kapak veri klasörü sembolik bağlantı olamaz")
     root = root.resolve()
     covers = root / "covers"
-    if covers.is_symlink() or covers.resolve().parent != root:
+    if _is_link_or_reparse(covers) or covers.resolve().parent != root:
         raise Blocked("Kapak klasörü veri klasörünün dışına çıkamaz")
     if create:
         covers.mkdir(parents=True, exist_ok=True)
-    if covers.exists() and not covers.is_dir():
+    if covers.exists() and (not covers.is_dir() or _is_link_or_reparse(covers)):
         raise Blocked("Kapak yolu bir klasör olmalı")
     return covers
 
@@ -244,12 +254,16 @@ def _inspect_image(raw):
 
 def _read_cover(path):
     try:
-        if path.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+        linfo = path.lstat()
+        if (not stat.S_ISREG(linfo.st_mode) or stat.S_ISLNK(linfo.st_mode)
+                or linfo.st_nlink != 1 or getattr(linfo, "st_file_attributes", 0) & 0x400):
             raise ValueError
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         with os.fdopen(os.open(path, flags), "rb") as handle:
             before = os.fstat(handle.fileno())
-            if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= MAX_COVER_BYTES:
+            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                    or getattr(before, "st_file_attributes", 0) & 0x400
+                    or not 0 < before.st_size <= MAX_COVER_BYTES):
                 raise ValueError
             raw = handle.read(MAX_COVER_BYTES + 1)
             after = os.fstat(handle.fileno())
@@ -280,28 +294,29 @@ def asset_info(cfg, asset_id):
 
 
 def _write_immutable(path, raw):
-    if path.is_symlink():
-        raise Blocked("Kapak çıktı yolu sembolik bağlantı olamaz")
-    if path.exists():
-        existing, _ = _read_cover(path)
-        if existing != raw:
-            raise Blocked("Kapak çıktısı zaten var ve içerik farklı; üzerine yazılmadı")
-        return
-    fd, temporary = tempfile.mkstemp(prefix="cover-write-", suffix=".tmp", dir=path.parent)
-    temporary = Path(temporary)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
+    with _WRITE_LOCK:
+        if _is_link_or_reparse(path):
+            raise Blocked("Kapak çıktı yolu sembolik bağlantı olamaz")
+        if path.exists():
             existing, _ = _read_cover(path)
             if existing != raw:
-                raise Blocked("Kapak çıktısı eşzamanlı değişti; üzerine yazılmadı") from None
-    finally:
-        temporary.unlink(missing_ok=True)
+                raise Blocked("Kapak çıktısı zaten var ve içerik farklı; üzerine yazılmadı")
+            return
+        fd, temporary = tempfile.mkstemp(prefix="cover-write-", suffix=".tmp", dir=path.parent)
+        temporary = Path(temporary)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                existing, _ = _read_cover(path)
+                if existing != raw:
+                    raise Blocked("Kapak çıktısı eşzamanlı değişti; üzerine yazılmadı") from None
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def store_cover(cfg, raw_bytes):
@@ -353,7 +368,7 @@ def materialize_cover(cfg, plan, folder):
     if source.name.split(".", 1)[0] != info["sha256"]:
         raise Blocked("Kapak kopyalanmadan önce değişti")
     folder = Path(folder)
-    if folder.is_symlink():
+    if _is_link_or_reparse(folder):
         raise Blocked("İşin kapak klasörü sembolik bağlantı olamaz")
     folder.mkdir(parents=True, exist_ok=True)
     target = artifact_path(folder, "custom-cover-" + source.name)
@@ -365,7 +380,7 @@ def materialize_cover(cfg, plan, folder):
 
 
 def cover_record(folder, name):
-    if Path(folder).is_symlink():
+    if _is_link_or_reparse(folder):
         raise Blocked("İşin kapak klasörü sembolik bağlantı olamaz")
     path = artifact_path(folder, name)
     _, info = _read_cover(path)

@@ -13,13 +13,23 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 
 from .errors import Blocked
-from .media import (INPUT_OPTIONS, artifact_path, atomic_json, check_space, clean_text,
-                    identity, local_file, probe, run, sha256)
+from .media import (INPUT_OPTIONS, _is_link_or_reparse, artifact_path, atomic_json, check_space,
+                    clean_text, identity, local_file, probe, run, sha256)
 from .runtime import require_active
+
+
+def _is_ordinary_file(path):
+    try:
+        st = Path(path).lstat()
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+            and not getattr(st, "st_file_attributes", 0) & 0x400)
 
 
 def _model(cfg, *, db=None):
@@ -152,7 +162,7 @@ def _transcript_rows(rows, lo, hi):
 
 
 def _commit_transcript_file(source, target):
-    if source.is_symlink() or not source.is_file():
+    if not _is_ordinary_file(source):
         raise Blocked("Transcript commit paths must be ordinary files")
     target = artifact_path(target.parent, target.name)
     try:
@@ -200,7 +210,7 @@ def _read_transcript_output(folder, stamp, duration):
     saved = meta.get("subtitle")
     if (not isinstance(saved, dict) or saved.get("file") != subtitle.name
             or type(saved.get("size")) is not int or not 0 <= saved["size"] <= MAX_TRANSCRIPT_BYTES
-            or not _checksum(saved.get("sha256")) or not subtitle.is_file()
+            or not _checksum(saved.get("sha256")) or not _is_ordinary_file(subtitle)
             or subtitle.stat().st_size != saved["size"] or sha256(subtitle) != saved["sha256"]):
         raise Blocked("Transcript subtitle checksum changed or output is missing; preserve the saved output")
     return rows
@@ -241,7 +251,7 @@ def transcribe(src, folder, cfg, *, db=None):
     it is not recomputed for each chunk of a multi-hour recording.
     """
     require_active(cfg, db)
-    if Path(src).is_symlink() or Path(folder).is_symlink():
+    if _is_link_or_reparse(src) or (Path(src).exists() and not _is_ordinary_file(src)) or _is_link_or_reparse(folder):
         raise Blocked("Transcript source and directory must not be symbolic links")
     src, folder = local_file(src), Path(folder).resolve()
     folder.mkdir(parents=True, exist_ok=True)
@@ -281,7 +291,7 @@ def transcribe(src, folder, cfg, *, db=None):
         raise Blocked("Legacy transcript chunks lack checksums; preserve them and create a new reviewed job")
     key = hashlib.sha256(json.dumps(stamp, sort_keys=True).encode()).hexdigest()[:16]
     cache = folder / f"transcript-chunks-v3-{key}"
-    if cache.is_symlink() or cache.resolve().parent != folder or (cache.exists() and not cache.is_dir()):
+    if _is_link_or_reparse(cache) or cache.resolve().parent != folder or (cache.exists() and not cache.is_dir()):
         raise Blocked("Transcript cache directory is unsafe")
     cache.mkdir(exist_ok=True)
     invalid = artifact_path(cache, "invalid.json")
@@ -506,7 +516,7 @@ def _ass_script(segments, clip, width, height):
 
 def _short_folder(folder):
     folder = Path(folder)
-    if folder.is_symlink():
+    if _is_link_or_reparse(folder):
         raise Blocked("Shorts directory must not be a symbolic link")
     return folder.resolve()
 
@@ -563,7 +573,7 @@ def _short_manifest(folder, name):
                 or type(row.get("size")) is not int or row["size"] <= 0
                 or not _checksum(row.get("sha256"))):
             raise Blocked("Short output checksum is missing or invalid; preserve the saved output")
-        if (not path.is_file() or path.stat().st_size != row["size"]
+        if (not _is_ordinary_file(path) or path.stat().st_size != row["size"]
                 or sha256(path) != row["sha256"]):
             raise Blocked("Short output checksum changed or output is missing; preserve the saved output")
         artifact_path(folder, path.name)
@@ -595,7 +605,7 @@ def verify_short_outputs(folder, names):
 def _commit_short_file(source, target):
     # Both files live on the job's filesystem. A hard-link commit is atomic and
     # refuses an existing destination on Windows and POSIX, unlike replace().
-    if source.is_symlink() or not source.is_file() or target.is_symlink():
+    if not _is_ordinary_file(source) or _is_link_or_reparse(target) or (target.exists() and not _is_ordinary_file(target)):
         raise Blocked("Short commit paths must be ordinary files")
     try:
         os.link(source, target)
@@ -612,7 +622,7 @@ def shorts(src, folder, segments, clips, cfg=None):
     Final video, ASS and manifest files are never overwritten on retries.
     """
     cfg = cfg or {}
-    if Path(src).is_symlink():
+    if _is_link_or_reparse(src) or (Path(src).exists() and not _is_ordinary_file(src)):
         raise Blocked("Shorts source must not be a symbolic link")
     src, folder = local_file(src), _short_folder(folder)
     folder.mkdir(parents=True, exist_ok=True)

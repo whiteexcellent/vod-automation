@@ -289,6 +289,24 @@ class TranscriptIntegrityTests(unittest.TestCase):
             self.execute()
         self.assertEqual(self.loads, [])
 
+    def test_hardlink_source_and_subtitle_are_rejected(self):
+        alias = self.root / "source-hardlink.mkv"
+        os.link(self.source, alias)
+        try:
+            with self.assertRaises(Blocked):
+                self.execute()
+        finally:
+            alias.unlink()
+        self.execute()
+        sub = self.folder / "transcript.srt"
+        sub_alias = self.root / "sub-hardlink.srt"
+        os.link(sub, sub_alias)
+        try:
+            with self.assertRaises(Blocked):
+                self.execute()
+        finally:
+            sub_alias.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -287,6 +287,23 @@ class PublishingTests(unittest.TestCase):
         override = self.resolve(dict(self.job, review={"thumbnail_asset": None}))
         self.assertEqual(override["thumbnail_mode"], "generated")
 
+    def test_hardlink_cover_file_is_rejected(self):
+        raw = picture()
+        asset = publishing.store_cover(self.cfg, raw)
+        cover = publishing.cover_path(self.cfg, asset["asset_id"])
+        alias = self.root / "hardlink-cover.png"
+        os.link(cover, alias)
+        with self.assertRaises(Blocked):
+            publishing.cover_path(self.cfg, asset["asset_id"])
+        alias.unlink()
+        job_dir = self.root / "job-hardlink"
+        job_dir.mkdir()
+        outside = self.root / "outside-cover.png"
+        outside.write_bytes(raw)
+        os.link(outside, job_dir / ("custom-cover-" + asset["asset_id"]))
+        with self.assertRaises(Blocked):
+            publishing.cover_record(job_dir, "custom-cover-" + asset["asset_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

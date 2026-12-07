@@ -202,6 +202,23 @@ class ShortIntegrityTests(unittest.TestCase):
         self.source.unlink()
         self.assertEqual(ai.verify_short_outputs(self.folder, [files[0].name]), files)
 
+    def test_hardlink_source_and_short_output_are_rejected(self):
+        alias = self.root / "source-hardlink.mkv"
+        os.link(self.source, alias)
+        try:
+            with self.assertRaises(Blocked):
+                ai.shorts(self.source, self.folder, self.segments, self.clips, self.cfg)
+        finally:
+            alias.unlink()
+        files = self.render()
+        out_alias = self.root / "short-hardlink.mp4"
+        os.link(files[0], out_alias)
+        try:
+            with self.assertRaises(Blocked):
+                ai.verify_short_outputs(self.folder, [files[0].name])
+        finally:
+            out_alias.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

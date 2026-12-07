@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from vod import ai, media
-from vod.errors import Blocked
+from vod.errors import Blocked, Retry
 
 
 class HighlightTests(unittest.TestCase):
@@ -82,6 +82,26 @@ class HighlightTests(unittest.TestCase):
         with patch.object(media.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]):
             with self.assertRaises(Blocked):
                 media.validate_vod_url("https://vod.example.com/a", ["vod.example.com"])
+        for bad_ip in ("224.0.0.1", "ff02::1", "::ffff:127.0.0.1"):
+            with self.subTest(ip=bad_ip), patch.object(media.socket, "getaddrinfo", return_value=[(2, 1, 6, "", (bad_ip, 443))]):
+                with self.assertRaises(Blocked):
+                    media.validate_vod_url("https://vod.example.com/a", ["vod.example.com"])
+
+    def test_direct_source_zero_bytes_without_content_length_retries(self):
+        class EmptyResponse:
+            status_code = 200
+            headers = {"Content-Type": "video/mp4"}
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def iter_content(self, size): return iter(())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(media, "validate_vod_url", return_value="https://vod.example.com/a.mp4"), \
+                    patch("requests.get", return_value=EmptyResponse()):
+                with self.assertRaises(Retry):
+                    media.source_file({"kind": "vod", "source": "https://vod.example.com/a.mp4"},
+                                      {"minimum_free_gb": 0, "vod_allowed_hosts": ["vod.example.com"]},
+                                      tmp)
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg not installed")

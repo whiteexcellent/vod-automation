@@ -431,6 +431,121 @@ class KickVODTests(unittest.TestCase):
                 self.assertEqual(len(client.cookiejar), 0)
                 self.assertIsInstance(client.cookiejar._policy, kick_vod._NoCookies)
                 self.assertEqual(set(client._ies), {"KickVOD"})
+                self.assertEqual(kick_vod._options(self.cfg)["proxy"], "")
+
+    def test_remote_url_rejects_multicast_reserved_and_mapped_ips(self):
+        for bad in (
+            "https://224.0.0.1/stream.m3u8",
+            "https://[ff02::1]/stream.m3u8",
+            "https://[::ffff:127.0.0.1]/stream.m3u8",
+            "https://169.254.169.254/latest/meta-data",
+        ):
+            with self.subTest(url=bad), self.assertRaises(Blocked):
+                kick_vod._remote_url(bad)
+        for bad_ip in ("224.0.0.1", "ff02::1", "::ffff:127.0.0.1", "240.0.0.1"):
+            with self.subTest(resolved_ip=bad_ip), patch.object(
+                    kick_vod.socket, "getaddrinfo", return_value=[(2, 1, 6, "", (bad_ip, 443))]):
+                with self.assertRaises(Blocked):
+                    kick_vod._remote_url("https://media.example.org/file.m3u8", resolve=True)
+
+    @unittest.skipUnless(importlib.util.find_spec("yt_dlp"), "yt-dlp not installed")
+    def test_redirect_to_private_or_http_target_is_blocked_and_dns_is_pinned(self):
+        import http.client
+        import io
+        from yt_dlp.networking.common import Request
+
+        for target in (
+            "http://127.0.0.1:8787/api/status",
+            "https://169.254.169.254/latest/meta-data",
+            "https://224.0.0.1/stream.m3u8",
+            "file:///C:/Windows/win.ini",
+        ):
+            with self.subTest(redirect_target=target):
+                calls = []
+                def fake_getaddrinfo(host, port, *args, **kwargs):
+                    calls.append(host)
+                    return [(2, 1, 6, "", ("93.184.216.34", 443))]
+
+                orig_https = http.client.HTTPSConnection
+                class FakeHTTPSConnection(orig_https):
+                    def __init__(self, host, port=None, key_file=None, cert_file=None,
+                                 timeout=None, source_address=None, *, context=None, check_hostname=None):
+                        http.client.HTTPConnection.__init__(self, host, port=port, timeout=timeout, source_address=source_address)
+                        self._context = context
+                    def connect(self):
+                        self.sock = self._create_connection((self.host, self.port or 443), self.timeout, self.source_address)
+                    def request(self, method, url, body=None, headers=None, encode_chunked=False):
+                        self.connect()
+                    def getresponse(self):
+                        class Resp:
+                            status = 302
+                            code = 302
+                            reason = "Found"
+                            headers = http.client.HTTPMessage()
+                            closed = False
+                            def __init__(self):
+                                self.headers["Location"] = target
+                                self.msg = self.headers
+                                self._fp = io.BytesIO(b"")
+                            def info(self): return self.headers
+                            def getheader(self, name, default=None): return self.headers.get(name, default)
+                            def read(self, n=-1): return self._fp.read(n)
+                            def readline(self, n=-1): return self._fp.readline(n)
+                            def close(self): self.closed = True
+                        return Resp()
+
+                created_socks = []
+                def fake_create_connection(address, **kwargs):
+                    created_socks.append(address)
+                    class DummySock:
+                        def close(self): pass
+                        def settimeout(self, t): pass
+                    return DummySock()
+
+                with patch.object(kick_vod.socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
+                        patch.object(kick_vod.socket, "create_connection", side_effect=fake_create_connection), \
+                        patch.object(http.client, "HTTPSConnection", FakeHTTPSConnection):
+                    with kick_vod._client(kick_vod._options(self.cfg), time.monotonic() + 10) as client:
+                        with self.assertRaises(Blocked):
+                            client.urlopen(Request("https://media.example.org/start.m3u8"))
+                self.assertEqual(calls, ["media.example.org"])
+                self.assertEqual(created_socks, [("93.184.216.34", 443)])
+
+    def test_download_rejects_hardlink_source_and_preserves_remaining_space_estimate(self):
+        outside = self.folder / "outside.mp4"
+        outside.write_bytes(b"linked-bytes")
+        job_dir = self.folder / "job-hardlink"
+        job_dir.mkdir()
+        os.link(outside, job_dir / "kick-source.mp4")
+        with self.assertRaises(Blocked):
+            kick_vod.download(self.cfg, self.job, job_dir)
+
+        space_dir = self.folder / "job-space"
+        free_state = {"bytes": 50_000_000}
+        def fail_enospc(target, options):
+            target.with_name(target.name + ".part").write_bytes(b"p" * 100)
+            free_state["bytes"] = 1000
+            raise OSError(errno.ENOSPC, "disk full")
+        with patch.object(kick_vod, "_client", Factory(action=fail_enospc)), \
+                patch("vod.media.shutil.disk_usage", side_effect=lambda p: type("U", (), {"free": free_state["bytes"]})()):
+            with self.assertRaises(WaitingForSpace) as raised:
+                kick_vod.download(self.cfg, self.job, space_dir)
+        self.assertGreaterEqual(raised.exception.required_bytes, int(6_950_000 * 2.3) - 100)
+
+        # Hardlinked .part file created mid-download must not reduce partial_after estimate
+        linked_dir = self.folder / "job-space-hardlink"
+        linked_outside = self.folder / "linked-part.bin"
+        linked_outside.write_bytes(b"z" * 500_000)
+        free_state["bytes"] = 50_000_000
+        def fail_enospc_hardlink(target, options):
+            os.link(linked_outside, target.with_name(target.name + ".part"))
+            free_state["bytes"] = 1000
+            raise OSError(errno.ENOSPC, "disk full")
+        with patch.object(kick_vod, "_client", Factory(action=fail_enospc_hardlink)), \
+                patch("vod.media.shutil.disk_usage", side_effect=lambda p: type("U", (), {"free": free_state["bytes"]})()):
+            with self.assertRaises(WaitingForSpace) as raised_hl:
+                kick_vod.download(self.cfg, self.job, linked_dir)
+        self.assertGreaterEqual(raised_hl.exception.required_bytes, int(6_950_000 * 2.3))
 
 
 if __name__ == "__main__":

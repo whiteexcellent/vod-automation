@@ -7,6 +7,7 @@ reuse the same prepared bytes.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import ipaddress
 import json
@@ -14,6 +15,7 @@ import math
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 import unicodedata
@@ -26,6 +28,11 @@ from .runtime import require_active
 INPUT_OPTIONS = ("-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,avi,flv,mpegts")
 MAX_VIDEO_BYTES = 256_000_000_000
 MAX_VIDEO_SECONDS = 43_200
+
+
+def _is_enospc(exc):
+    return isinstance(exc, OSError) and (
+        exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in (39, 112))
 
 
 def run(*args, cwd=None, timeout=86_400):
@@ -146,17 +153,30 @@ def atomic_json(path, value):
         tmp.unlink(missing_ok=True)
 
 
+def _is_link_or_reparse(path):
+    try:
+        st = Path(path).lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
 def artifact_path(folder, name):
     """A generated artifact must be one ordinary child of its job directory."""
-    folder = Path(folder).resolve()
+    raw_folder = Path(folder)
+    if _is_link_or_reparse(raw_folder):
+        raise Blocked("Generated artifact directory must not be a link")
+    folder = raw_folder.resolve()
     if (not isinstance(name, str) or not name or name in (".", "..")
             or any(c in name for c in ("/", "\\", ":")) or any(ord(c) < 32 for c in name)):
         raise Blocked("Generated artifact name is invalid")
     path = folder / name
-    if path.is_symlink() or path.resolve().parent != folder:
+    if _is_link_or_reparse(path) or path.resolve().parent != folder:
         raise Blocked("Generated artifact must stay inside its job directory")
-    if path.exists() and not path.is_file():
-        raise Blocked("Generated artifact is not an ordinary file")
+    if path.exists():
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise Blocked("Generated artifact is not an ordinary file")
     return path
 
 
@@ -232,6 +252,16 @@ def verify_prepared_outputs(folder, names):
     return _prepared_paths(folder, _read_manifest(manifest), names)
 
 
+def _is_public_ip(address):
+    if (address.is_multicast or address.is_reserved or address.is_unspecified
+            or address.is_loopback or address.is_private or address.is_link_local):
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None and not _is_public_ip(mapped):
+        return False
+    return address.is_global
+
+
 def validate_vod_url(url, allowed_hosts):
     """Only operator-configured public HTTPS hosts, without redirects."""
     try:
@@ -243,7 +273,7 @@ def validate_vod_url(url, allowed_hosts):
         if u.fragment:
             raise ValueError("URL fragment")
         addresses = {item[4][0] for item in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
-        if not addresses or any(not ipaddress.ip_address(ip).is_global for ip in addresses):
+        if not addresses or any(not _is_public_ip(ipaddress.ip_address(ip)) for ip in addresses):
             raise ValueError("Nonpublic target")
         return url
     except (ValueError, TypeError, socket.gaierror):
@@ -310,7 +340,7 @@ def source_file(job, cfg, folder, *, db=None):
                 handle.write(chunk)
             handle.flush()
             os.fsync(handle.fileno())
-        if size and written != size:
+        if (size and written != size) or written == 0:
             raise Retry("Incomplete VOD download")
     require_active(cfg, db)
     probe(partial)
@@ -388,57 +418,66 @@ def prepare(src, folder, cfg):
         raise Blocked("Uncommitted VOD outputs exist; inspect them before retrying")
     count = max(1, math.ceil(info["duration"] / max_seconds), math.ceil(source["size"] / max_bytes))
     span = info["duration"] / count
-    required = source["size"] * 1.15
+    required = source["size"] * 1.05 + (info["duration"] * 24_000 if encode_audio else 0)
     if encode_video:
         # CRF has no fixed output size. Reserve conservatively; do not throttle
         # every resolution to the old universal 12 Mbps cap.
         recommended = (68_000_000 if info["height"] > 1440 else 24_000_000 if info["height"] > 1080 else 12_000_000)
-        required = max(required * 2, info["duration"] * recommended / 8)
+        required = max(source["size"] * 1.15, info["duration"] * recommended / 8)
     check_space(folder, int(required), cfg.get("minimum_free_gb", 5))
     threads = max(1, min(16, int(cfg.get("ffmpeg_threads", 2))))
-    with tempfile.TemporaryDirectory(prefix="prepare-", dir=folder) as scratch:
-        scratch = Path(scratch)
-        args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                *INPUT_OPTIONS, "-i", src, "-map", "0:v:0", "-map", f"0:a:{audio_index}?",
-                "-map_metadata", "-1", "-map_chapters", "-1"]
-        if encode_video:
-            args += ["-c:v", "libx264", "-threads", threads, "-preset", "medium", "-crf", crf,
-                     "-pix_fmt", "yuv420p", "-fps_mode", "passthrough"]
-            if count > 1:
-                args += ["-force_key_frames", f"expr:gte(t,n_forced*{span:.6f})"]
-        else:
-            args += ["-c:v", "copy"]
-        args += ["-c:a", "aac" if encode_audio else "copy"]
-        if encode_audio:
-            args += ["-b:a", "192k"]
-        if count == 1:
-            args += ["-movflags", "+faststart", scratch / "part-000.mp4"]
-        else:
-            args += ["-f", "segment", "-segment_time", f"{span:.6f}", "-reset_timestamps", "1",
-                     "-segment_format", "mp4", "-segment_format_options", "movflags=+faststart",
-                     scratch / "part-%03d.mp4"]
-        run(*args, timeout=float(cfg.get("media_timeout_seconds", 86_400)))
-        if identity(src) != source:
-            raise Retry("Source changed while processing; wait for recording completion")
-        generated = sorted(scratch.glob("part-*.mp4"))
-        if not generated:
-            raise Blocked("No prepared video was produced")
-        details = [_validate_part(p) for p in generated]
-        quality = quality_report(info, details, encode_video=encode_video, encode_audio=encode_audio)
-        if abs(sum(p["duration"] for p in details) - info["duration"]) > 2 + len(details):
-            raise Blocked("Prepared duration does not match the recording")
-        result, rows = [], []
-        for i, (p, detail) in enumerate(zip(generated, details), 1):
-            final = artifact_path(folder, f"vod-{i:02}.mp4")
-            if final.exists():
-                raise Blocked("A VOD output appeared during preparation; it was not overwritten")
-            p.replace(final)
-            result.append(final)
-            rows.append({"file": final.name, "size": final.stat().st_size, "duration": detail["duration"],
-                         "sha256": sha256(final)})
-        atomic_json(folder / "quality.json", quality)
-        atomic_json(manifest, {"source": source, "settings": settings, "parts": rows, "quality": quality})
-        return result, dict(info, quality=quality)
+    try:
+        with tempfile.TemporaryDirectory(prefix="prepare-", dir=folder) as scratch:
+            scratch = Path(scratch)
+            args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                    *INPUT_OPTIONS, "-i", src, "-map", "0:v:0", "-map", f"0:a:{audio_index}?",
+                    "-map_metadata", "-1", "-map_chapters", "-1"]
+            if encode_video:
+                args += ["-c:v", "libx264", "-threads", threads, "-preset", "medium", "-crf", crf,
+                         "-pix_fmt", "yuv420p", "-fps_mode", "passthrough"]
+                if count > 1:
+                    args += ["-force_key_frames", f"expr:gte(t,n_forced*{span:.6f})"]
+            else:
+                args += ["-c:v", "copy"]
+            args += ["-c:a", "aac" if encode_audio else "copy"]
+            if encode_audio:
+                args += ["-b:a", "192k"]
+            if count == 1:
+                args += ["-movflags", "+faststart", scratch / "part-000.mp4"]
+            else:
+                args += ["-f", "segment", "-segment_time", f"{span:.6f}", "-reset_timestamps", "1",
+                         "-segment_format", "mp4", "-segment_format_options", "movflags=+faststart",
+                         scratch / "part-%03d.mp4"]
+            run(*args, timeout=float(cfg.get("media_timeout_seconds", 86_400)))
+            if identity(src) != source:
+                raise Retry("Source changed while processing; wait for recording completion")
+            generated = sorted(scratch.glob("part-*.mp4"))
+            if not generated:
+                raise Blocked("No prepared video was produced")
+            details = [_validate_part(p) for p in generated]
+            quality = quality_report(info, details, encode_video=encode_video, encode_audio=encode_audio)
+            if abs(sum(p["duration"] for p in details) - info["duration"]) > 2 + len(details):
+                raise Blocked("Prepared duration does not match the recording")
+            result, rows = [], []
+            for i, (p, detail) in enumerate(zip(generated, details), 1):
+                final = artifact_path(folder, f"vod-{i:02}.mp4")
+                if final.exists():
+                    raise Blocked("A VOD output appeared during preparation; it was not overwritten")
+                p.replace(final)
+                result.append(final)
+                rows.append({"file": final.name, "size": final.stat().st_size, "duration": detail["duration"],
+                             "sha256": sha256(final)})
+            atomic_json(folder / "quality.json", quality)
+            atomic_json(manifest, {"source": source, "settings": settings, "parts": rows, "quality": quality})
+            return result, dict(info, quality=quality)
+    except Exception as exc:
+        if isinstance(exc, WaitingForSpace) or _is_enospc(exc):
+            reserve = cfg.get("minimum_free_gb", 5)
+            reserve_bytes = math.ceil(float(reserve) * 1_000_000_000)
+            free_after = shutil.disk_usage(folder).free
+            needed = max(int(required) + reserve_bytes, max(free_after, reserve_bytes) + 1024 * 1024)
+            raise WaitingForSpace(needed, free_after, reserve_bytes=reserve_bytes) from None
+        raise
 
 
 def _validate_part(path):
@@ -498,18 +537,23 @@ def thumbnail(src, out, title):
     duration = probe(src)["duration"]
     selected = None
     best = -math.inf
-    with tempfile.TemporaryDirectory(prefix="thumbnail-", dir=out.parent) as scratch:
-        for i, fraction in enumerate((0.23, 0.47, 0.71)):
-            frame = Path(scratch) / f"frame-{i}.jpg"
-            run("ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-ss", max(0, duration * fraction),
-                *INPUT_OPTIONS, "-i", src, "-frames:v", "1", "-vf",
-                "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1", frame)
-            with Image.open(frame) as image:
-                stats = ImageStat.Stat(image.convert("L"))
-                quality = stats.stddev[0] - abs(stats.mean[0] - 128) * 0.12
-                if quality > best:
-                    best = quality
-                    selected = image.convert("RGB").copy()
+    try:
+        with tempfile.TemporaryDirectory(prefix="thumbnail-", dir=out.parent) as scratch:
+            for i, fraction in enumerate((0.23, 0.47, 0.71)):
+                frame = Path(scratch) / f"frame-{i}.jpg"
+                run("ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-ss", max(0, duration * fraction),
+                    *INPUT_OPTIONS, "-i", src, "-frames:v", "1", "-vf",
+                    "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1", frame)
+                with Image.open(frame) as image:
+                    stats = ImageStat.Stat(image.convert("L"))
+                    quality = stats.stddev[0] - abs(stats.mean[0] - 128) * 0.12
+                    if quality > best:
+                        best = quality
+                        selected = image.convert("RGB").copy()
+    except Exception as exc:
+        if isinstance(exc, WaitingForSpace) or _is_enospc(exc):
+            raise storage_wait(out.parent) from None
+        raise
     if selected is None:
         raise Blocked("Could not extract a thumbnail frame")
     draw = ImageDraw.Draw(selected)

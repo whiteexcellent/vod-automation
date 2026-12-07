@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import errno
 import hashlib
+import http.client
 import http.cookiejar
 import ipaddress
 import itertools
@@ -17,10 +18,12 @@ import json
 import math
 import re
 import socket
+import stat
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urldefrag, urlsplit
+from urllib.parse import urldefrag, urljoin, urlsplit
 
 from .errors import Blocked, Paused, Retry, SourceNotReady, WaitingForSpace
 from .media import atomic_json, check_space, clean_text, probe, sha256, storage_wait
@@ -87,8 +90,35 @@ def _check_deadline(deadline):
         raise Retry("Kick VOD işlemi zaman sınırına ulaştı; kısmi indirme korunuyor", retry_after=60)
 
 
-def _remote_url(value, *, resolve=False):
-    """Reject unsafe remote protocols/credentials and nonpublic address literals."""
+def _is_public_ip(address):
+    if (address.is_multicast or address.is_reserved or address.is_unspecified
+            or address.is_loopback or address.is_private or address.is_link_local):
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None and not _is_public_ip(mapped):
+        return False
+    return address.is_global
+
+
+def _is_link_or_reparse(path):
+    try:
+        st = Path(path).lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _is_ordinary_file(path):
+    try:
+        st = Path(path).lstat()
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+            and not getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _resolve_public_ips(value, *, resolve=True):
+    """Reject unsafe remote protocols/credentials and nonpublic/multicast addresses."""
     if not isinstance(value, str) or len(value) > 16384:
         raise Blocked("Kick geçersiz medya adresi döndürdü")
     try:
@@ -101,17 +131,27 @@ def _remote_url(value, *, resolve=False):
             address = ipaddress.ip_address(host)
         except ValueError:
             address = None
-        if address is not None and not address.is_global:
-            raise ValueError
-        if resolve:
-            addresses = {row[4][0] for row in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
-            if not addresses or any(not ipaddress.ip_address(ip).is_global for ip in addresses):
+        if address is not None:
+            if not _is_public_ip(address):
                 raise ValueError
-        return value
+            return [str(address)]
+        if resolve:
+            addresses = list(dict.fromkeys(
+                row[4][0] for row in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)))
+            if not addresses or any(not _is_public_ip(ipaddress.ip_address(ip)) for ip in addresses):
+                raise ValueError
+            return addresses
+        return []
     except socket.gaierror:
         raise Retry("Kick bağlantısında DNS hatası", retry_after=60) from None
     except ValueError:
         raise Blocked("Kick medya adresi herkese açık HTTPS olmalı") from None
+
+
+def _remote_url(value, *, resolve=False):
+    """Reject unsafe remote protocols/credentials and nonpublic address literals."""
+    _resolve_public_ips(value, resolve=resolve)
+    return value
 
 
 class _QuietLogger:
@@ -134,30 +174,136 @@ def _client(options, deadline, *, listing=False):
     try:
         from yt_dlp import YoutubeDL
         from yt_dlp.extractor.kick import KickVODIE, KickVideosIE
-        from yt_dlp.networking._urllib import UrllibRH
+        from yt_dlp.networking._urllib import (
+            HTTPCookieProcessor, HTTPDefaultErrorHandler, HTTPErrorProcessor,
+            HTTPHandler as YtHTTPHandler, RedirectHandler as YtRedirectHandler,
+            UnknownHandler, UrllibRH,
+        )
     except ImportError:
         raise Blocked("Kick VOD için güncel yt-dlp gerekli; SETUP.bat veya requirements.txt ile kurun") from None
 
     class PlainYoutubeDL(YoutubeDL):
+        def _validate_and_pin(self, url_value):
+            pinned = getattr(self, "_pinned_hosts", None)
+            if pinned is None:
+                pinned = {}
+                self._pinned_hosts = pinned
+            parsed_host = (urlsplit(url_value).hostname or "").lower()
+            if parsed_host in pinned:
+                _resolve_public_ips(url_value, resolve=False)
+                return pinned[parsed_host]
+            ips = _resolve_public_ips(url_value, resolve=True)
+            pinned[parsed_host] = ips
+            return ips
+
         @functools.cached_property
         def _request_director(self):
-            return self.build_request_director([UrllibRH])
+            director = self.build_request_director([UrllibRH])
+            handler = director.handlers.get("Urllib")
+            if type(handler) is UrllibRH:
+                outer = self
+
+                class SafeRedirectHandler(YtRedirectHandler):
+                    def http_error_302(self_r, req, fp, code, msg, headers):
+                        location = headers.get("location") or headers.get("uri")
+                        if location is not None:
+                            _check_deadline(deadline)
+                            outer._validate_and_pin(urljoin(req.full_url, location))
+                        return super().http_error_302(req, fp, code, msg, headers)
+
+                    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+                    def redirect_request(self_r, req, fp, code, msg, headers, newurl):
+                        _check_deadline(deadline)
+                        outer._validate_and_pin(newurl)
+                        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+                        for key in list(redirected.headers):
+                            if key.lower() in ("authorization", "cookie"):
+                                redirected.headers.pop(key, None)
+                        for key in list(redirected.unredirected_hdrs):
+                            if key.lower() in ("authorization", "cookie"):
+                                redirected.unredirected_hdrs.pop(key, None)
+                        return redirected
+
+                class SafeHTTPHandler(YtHTTPHandler):
+                    def http_open(self_h, req):
+                        raise Blocked("Kick medya adresi herkese açık HTTPS olmalı")
+
+                    def https_open(self_h, req):
+                        _check_deadline(deadline)
+                        url_value = req.get_full_url()
+                        for key in list(req.headers) + list(req.unredirected_hdrs):
+                            if key.lower() in ("authorization", "cookie"):
+                                raise Blocked("Kick VOD yalnızca oturumsuz herkese açık erişimi destekliyor")
+                        if req.headers.get("Ytdl-socks-proxy"):
+                            raise Blocked("Kick medya adresi herkese açık HTTPS olmalı")
+                        ips = outer._validate_and_pin(url_value)
+                        conn_class = self_h._make_conn_class(http.client.HTTPSConnection, req)
+
+                        def make_conn(host, **conn_kwargs):
+                            hc = conn_class(host, **conn_kwargs)
+                            if self_h._source_address is not None:
+                                hc.source_address = (self_h._source_address, 0)
+
+                            def pinned_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+                                target_host, target_port = address
+                                if target_port != 443:
+                                    raise Blocked("Kick medya adresi herkese açık HTTPS olmalı")
+                                target_ips = (getattr(outer, "_pinned_hosts", None) or {}).get((target_host or "").lower()) or ips
+                                last_err = None
+                                for ip in target_ips:
+                                    if not _is_public_ip(ipaddress.ip_address(ip)):
+                                        raise Blocked("Kick medya adresi herkese açık HTTPS olmalı")
+                                    try:
+                                        return socket.create_connection((ip, target_port), timeout=timeout, source_address=source_address)
+                                    except OSError as exc:
+                                        last_err = exc
+                                if last_err is not None:
+                                    raise last_err
+                                raise Blocked("Kick medya adresi herkese açık HTTPS olmalı")
+
+                            hc._create_connection = pinned_create_connection
+                            return hc
+
+                        return self_h.do_open(make_conn, req, context=self_h._context)
+
+                def safe_create_instance(proxies, cookiejar, legacy_ssl_support=None):
+                    opener = urllib.request.OpenerDirector()
+                    for item in (
+                        SafeHTTPHandler(
+                            debuglevel=int(bool(handler.verbose)),
+                            context=handler._make_sslcontext(legacy_ssl_support=legacy_ssl_support),
+                            source_address=handler.source_address),
+                        HTTPCookieProcessor(cookiejar),
+                        UnknownHandler(),
+                        HTTPDefaultErrorHandler(),
+                        HTTPErrorProcessor(),
+                        SafeRedirectHandler(),
+                    ):
+                        opener.add_handler(item)
+                    opener.addheaders = []
+                    return opener
+
+                handler._create_instance = safe_create_instance
+            return director
 
         def urlopen(self, request):
             _check_deadline(deadline)
             value = request if isinstance(request, str) else request.url
-            host = urlsplit(value).hostname
-            checked = getattr(self, "_checked_public_hosts", set())
-            _remote_url(value, resolve=host not in checked)
-            checked.add(host)
-            self._checked_public_hosts = checked
+            self._validate_and_pin(value)
             extensions = getattr(request, "extensions", {}) or {}
             if extensions.get("impersonate"):
                 raise Blocked("Kick isteği tarayıcı taklidi gerektiriyor; otomatik aşma uygulanmadı")
             headers = getattr(request, "headers", {}) or {}
             if any(str(key).lower() in ("authorization", "cookie") for key in headers):
                 raise Blocked("Kick VOD yalnızca oturumsuz herkese açık erişimi destekliyor")
-            response = super().urlopen(request)
+            try:
+                response = super().urlopen(request)
+            except Exception as exc:
+                for inner in getattr(exc, "unexpected_errors", ()) or ():
+                    if isinstance(inner, (Blocked, Retry, Paused)):
+                        raise inner from None
+                raise
             try:
                 _check_deadline(deadline)
             except Retry:
@@ -222,7 +368,7 @@ def _options(cfg, *, folder=None, hook=None, listing=False):
         "cachedir": False, "noplaylist": not listing,
         "extract_flat": True if listing else False,
         "cookiefile": None, "cookiesfrombrowser": None, "usenetrc": False,
-        "geo_bypass": False, "impersonate": None, "enable_file_urls": False,
+        "proxy": "", "geo_bypass": False, "impersonate": None, "enable_file_urls": False,
         "nocheckcertificate": False, "ignoreerrors": False,
         "js_runtimes": {}, "remote_components": [],
         "http_headers": {"User-Agent": "VOD-Automation-Studio/0.2 (public VOD archive)"},
@@ -299,6 +445,7 @@ def _disk_full(exc):
                 current.errno == errno.ENOSPC or getattr(current, "winerror", None) in (39, 112)):
             return True
         pending.extend(getattr(current, name, None) for name in ("__cause__", "__context__", "cause"))
+        pending.extend(getattr(current, "unexpected_errors", None) or ())
         original = getattr(current, "exc_info", None)
         if isinstance(original, tuple) and len(original) == 3:
             pending.append(original[1])
@@ -322,6 +469,7 @@ def _error(exc):
                 deferred.setdefault(kind, current)
                 break
         pending.extend(getattr(current, name, None) for name in ("__cause__", "__context__", "cause"))
+        pending.extend(getattr(current, "unexpected_errors", None) or ())
         original = getattr(current, "exc_info", None)
         if isinstance(original, tuple) and len(original) == 3:
             pending.append(original[1])
@@ -461,13 +609,16 @@ def download(cfg, job, folder, progress=None):
     """Return (local source Path, safe metadata), preserving original media."""
     require_active(cfg)
     url = _check_url(cfg, job["source"])
-    folder = Path(folder).resolve()
+    raw_folder = Path(folder)
+    if _is_link_or_reparse(raw_folder):
+        raise Blocked("Kick çıktı klasörü bağlantı dosyası olamaz")
+    folder = raw_folder.resolve()
     folder.mkdir(parents=True, exist_ok=True)
     marker = folder / "kick-source-state.json"
     cap = cfg.get("max_download_bytes", 256_000_000_000)
     if type(cap) is not int or cap <= 0:
         raise Blocked("Kick indirme boyut sınırı geçersiz")
-    if any(p.is_symlink() or not p.resolve().is_relative_to(folder) for p in folder.glob("kick-source*")):
+    if any(not _is_ordinary_file(p) or not p.resolve().is_relative_to(folder) for p in folder.glob("kick-source*")):
         raise Blocked("Kick çıktı klasöründe beklenmeyen dosya bağlantısı var")
     state = _read_state(marker) if marker.exists() else None
     if state and (state.get("version") != 1 or type(state.get("complete")) is not bool
@@ -481,7 +632,7 @@ def download(cfg, job, folder, progress=None):
         if state.get("format") != _format_identity(metadata):
             raise Blocked("Kaydedilmiş Kick VOD formatı doğrulanamadı")
         cached = folder / name
-        if (not cached.is_file() or cached.is_symlink() or cached.stat().st_size != state.get("size")
+        if (not _is_ordinary_file(cached) or cached.stat().st_size != state.get("size")
                 or cached.stat().st_mtime_ns != state.get("mtime_ns") or cached.stat().st_size > cap):
             raise Blocked("Kaydedilmiş Kick VOD eksik veya değiştirilmiş")
         digest = state.get("sha256")
@@ -495,6 +646,7 @@ def download(cfg, job, folder, progress=None):
     reserve = cfg.get("minimum_free_gb", 5)
     check_space(folder, 1024 * 1024, reserve)
     last_notice = 0.0
+    estimated = None
 
     def hook(update):
         nonlocal last_notice
@@ -516,12 +668,12 @@ def download(cfg, job, folder, progress=None):
             if state and state.get("format") != selected:
                 raise Blocked("Kısmi Kick VOD formatı değişmiş; yeni iş oluşturun")
             final = folder / f"kick-source.{metadata['ext']}"
-            if final.is_symlink():
+            if _is_link_or_reparse(final) or (final.exists() and not _is_ordinary_file(final)):
                 raise Blocked("Kick çıktı yolu bağlantı dosyası olamaz")
             estimated = metadata.get("estimated_size")
             if estimated and estimated > cap:
                 raise Blocked("Kick VOD tahmini boyutu indirme sınırını aşıyor")
-            partial_bytes = sum(p.stat().st_size for p in folder.glob("kick-source.*") if p.is_file() and not p.is_symlink())
+            partial_bytes = sum(p.stat().st_size for p in folder.glob("kick-source.*") if _is_ordinary_file(p))
             # Reserve the source plus prepared copy and small working margin.
             # Unknown size still has per-chunk disk/cap guards.
             check_space(folder, max(1024 * 1024, int((estimated or 0) * 2.3) - partial_bytes), reserve)
@@ -536,7 +688,7 @@ def download(cfg, job, folder, progress=None):
             # re-run here and no lower-quality fallback or recode is configured.
             client.process_ie_result(raw, download=True)
             _check_deadline(deadline)
-            if not final.is_file() or final.is_symlink() or not 0 < final.stat().st_size <= cap:
+            if not _is_ordinary_file(final) or not 0 < final.stat().st_size <= cap:
                 raise Blocked("Kick indirmesi geçerli tam dosya üretmedi")
             actual = probe(final)
             expected = metadata.get("duration")
@@ -559,5 +711,11 @@ def download(cfg, job, folder, progress=None):
             return final, metadata
     except Exception as exc:
         if not isinstance(exc, (Blocked, Retry)) and _disk_full(exc):
-            raise storage_wait(folder, reserve) from None
+            wait = storage_wait(folder, reserve)
+            if estimated:
+                partial_after = sum(p.stat().st_size for p in folder.glob("kick-source.*") if _is_ordinary_file(p))
+                remaining = max(1024 * 1024, int(estimated * 2.3) - partial_after)
+                required = max(wait.required_bytes, wait.reserve_bytes + remaining)
+                raise WaitingForSpace(required, wait.free_bytes, reserve_bytes=wait.reserve_bytes) from None
+            raise wait from None
         raise _error(exc) from None
