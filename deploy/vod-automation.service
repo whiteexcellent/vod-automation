@@ -1,0 +1,26 @@
+[Unit]
+Description=VOD Automation Studio Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vod
+Group=vod
+WorkingDirectory=/opt/vod-automation
+ExecStart=/opt/vod-automation/.venv/bin/python -u -m vod.app --config /opt/vod-automation/config.json serve
+Restart=on-failure
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/opt/vod-automation/data
+
+[Install]
+WantedBy=multi-user.target

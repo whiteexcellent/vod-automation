@@ -1,0 +1,20 @@
+services:
+  vod-automation:
+    build:
+      context: .
+      args:
+        INSTALL_AI: "${INSTALL_AI:-0}"
+    container_name: vod-automation
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
+    environment:
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
