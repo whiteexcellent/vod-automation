@@ -15,6 +15,7 @@ import os
 import re
 import stat
 import tempfile
+import wave
 from pathlib import Path
 
 from .errors import Blocked
@@ -54,20 +55,22 @@ def _model(cfg, *, db=None):
 
 
 def _normalize_chunk(segments, offset, lo, hi):
+    offset, lo, hi = float(offset), float(lo), float(hi)
     rows = []
     for segment in segments:
-        if not math.isfinite(float(segment.start)) or not math.isfinite(float(segment.end)):
+        seg_start, seg_end = float(segment.start), float(segment.end)
+        if not math.isfinite(seg_start) or not math.isfinite(seg_end):
             continue
-        original_start, original_end = offset + segment.start, offset + segment.end
+        original_start, original_end = offset + seg_start, offset + seg_end
         words = []
         for word in getattr(segment, "words", None) or []:
-            a, b = offset + word.start, offset + word.end
+            a, b = offset + float(word.start), offset + float(word.end)
             # The overlap belongs to exactly one chunk by word midpoint.
             if math.isfinite(a) and math.isfinite(b) and lo <= (a + b) / 2 < hi:
-                a, b = max(lo, a), min(hi, b)
+                ra, rb = round(float(max(lo, a)), 3), round(float(min(hi, b)), 3)
                 text = clean_text(word.word, 100)
-                if b > a and text:
-                    words.append({"start": round(a, 3), "end": round(b, 3), "word": text})
+                if rb > ra and text:
+                    words.append({"start": ra, "end": rb, "word": text})
         if getattr(segment, "words", None):
             if not words:
                 continue
@@ -78,8 +81,9 @@ def _normalize_chunk(segments, offset, lo, hi):
                 continue
             start, end = max(lo, original_start), min(hi, original_end)
             text = clean_text(segment.text, 2000)
-        if end > start and text and float(getattr(segment, "no_speech_prob", 0)) < 0.9:
-            rows.append({"start": round(start, 3), "end": round(end, 3), "text": text, "words": words})
+        rs, re_ = round(float(start), 3), round(float(end), 3)
+        if re_ > rs and text and float(getattr(segment, "no_speech_prob", 0)) < 0.9:
+            rows.append({"start": rs, "end": re_, "text": text, "words": words})
     return rows
 
 
@@ -243,6 +247,33 @@ def _write_transcript_output(folder, stamp, rows):
         _commit_transcript_file(draft_meta, meta)
 
 
+def _pcm16_wav_samples(path):
+    """Decode ffmpeg's 16 kHz mono PCM16 WAV when PyAV rejects faster-whisper's av.open kwargs."""
+    import numpy as np
+    with wave.open(str(path), "rb") as wav:
+        if (wav.getcomptype() != "NONE" or wav.getnchannels() != 1
+                or wav.getsampwidth() != 2 or wav.getframerate() != 16000):
+            raise Blocked("Extracted transcription WAV format is invalid")
+        frames = wav.readframes(wav.getnframes())
+    return np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+
+
+def _transcribe_wav(model, wav, language):
+    kwargs = {
+        "language": language,
+        "vad_filter": True,
+        "word_timestamps": True,
+        "beam_size": 5,
+        "condition_on_previous_text": False,
+    }
+    try:
+        return model.transcribe(str(wav), **kwargs)
+    except TypeError as exc:
+        if "metadata_errors" not in str(exc):
+            raise
+        return model.transcribe(_pcm16_wav_samples(wav), **kwargs)
+
+
 def transcribe(src, folder, cfg, *, db=None):
     """Recognize bounded audio chunks with pause checks and verified checkpoints.
 
@@ -326,11 +357,7 @@ def transcribe(src, folder, cfg, *, db=None):
                     "-ss", offset, *INPUT_OPTIONS, "-i", src, "-t", finish - offset,
                     "-map", f"0:a:{audio_index}", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav)
                 require_active(cfg, db)
-                segments, _ = model.transcribe(
-                    str(wav), language=cfg.get("whisper_language", "tr") or None,
-                    vad_filter=True, word_timestamps=True, beam_size=5,
-                    condition_on_previous_text=False,
-                )
+                segments, _ = _transcribe_wav(model, wav, cfg.get("whisper_language", "tr") or None)
                 part = _normalize_chunk(_transcript_segments(segments, cfg, db), offset, lo, hi)
             part.sort(key=lambda item: (item["start"], item["end"]))
             _transcript_rows(part, lo, hi)
@@ -364,11 +391,11 @@ def _fold(text):
 
 # Word boundaries avoid false positives such as "plan" triggering "lan".
 _CUES = {
-    "polis": (2.0, re.compile(r"\b(?:polis\w*|kelepce\w*|tutuk\w*)\b")),
-    "kovalamaca": (3.0, re.compile(r"\b(?:kovala\w*|kaciyor\w*|kacis\w*|kacin|kac|pesimiz\w*)\b")),
-    "tehlike": (2.5, re.compile(r"\b(?:silah\w*|vurdu\w*|ates|yardim\w*|soygun\w*|rehin\w*)\b")),
-    "tepki": (2.0, re.compile(r"\b(?:inanam\w*|imkansiz|yapma|hayir|nasil ya|ne oluyor|saka mi)\b")),
-    "mizah_adayi": (2.0, re.compile(r"\b(?:kahkaha\w*|guldur\w*|komik|guluyorum|saka yaptim)\b")),
+    "polis": (2.0, re.compile(r"\b(?:polis\w*|kelepce\w*|tutuk\w*|gozalti\w*|siren\w*)\b")),
+    "kovalamaca": (3.0, re.compile(r"\b(?:kovala\w*|kaciyor\w*|kacis\w*|kacma\w*|kacin|kac|pesimiz\w*|pesindey\w*|yakala\w*|gazla\w*|bas gaza)\b")),
+    "tehlike": (2.5, re.compile(r"\b(?:silah\w*|vurdu\w*|ates|yardim\w*|soygun\w*|rehin\w*|bomba\w*|catis\w*|yarali\w*|saldir\w*|kurtar\w*)\b")),
+    "tepki": (2.0, re.compile(r"\b(?:inanam\w*|imkansiz|yapma|hayir|nasil ya|ne oluyor|saka mi|ciddi misin\w*|olamaz\w*|eyvah|mahvol\w*|yuh|oha|helal)\b")),
+    "mizah_adayi": (2.0, re.compile(r"\b(?:kahkaha\w*|guldur\w*|komik|guluyorum|saka yaptim|delirdim|kafayi yedi\w*|rezil\w*)\b")),
 }
 
 

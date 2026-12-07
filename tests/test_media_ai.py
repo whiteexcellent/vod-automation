@@ -36,6 +36,25 @@ class HighlightTests(unittest.TestCase):
             self.assertTrue(clip["reasons"])
         self.assertEqual(ai.candidates(segments, 150, count=0), [])
 
+    def test_fivem_rp_cues_match_expected_categories_without_plain_chat_false_positives(self):
+        cases = [
+            ("Siren sesi geliyor, gözaltı yapıyorlar!", "polis"),
+            ("Gazla bas gaza, yakalanma!", "kovalamaca"),
+            ("Çatışma çıktı, bomba kurmuşlar, kurtar!", "tehlike"),
+            ("Ciddi misin, eyvah mahvolduk!", "tepki"),
+            ("Kafayı yedi, rezil olduk!", "mizah_adayi"),
+        ]
+        for text, expected_reason in cases:
+            with self.subTest(expected=expected_reason):
+                clips = ai.candidates([{"start": 20, "end": 25, "text": text}], 90, count=1, length=30)
+                self.assertEqual(len(clips), 1)
+                self.assertIn(expected_reason, clips[0]["reasons"])
+        calm = [
+            {"start": 5, "end": 12, "text": "Bugün hava çok güzel, haritada öylesine geziyoruz."},
+            {"start": 20, "end": 26, "text": "Bu plan için alan seçelim, abi sonra orada buluşalım."},
+        ]
+        self.assertEqual(ai.candidates(calm, 90, count=3, length=30), [])
+
     def test_invalid_bounds_are_rejected(self):
         for value in (float("nan"), float("inf"), -1):
             with self.assertRaises(ValueError):

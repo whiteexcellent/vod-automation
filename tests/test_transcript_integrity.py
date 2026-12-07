@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -306,6 +307,70 @@ class TranscriptIntegrityTests(unittest.TestCase):
                 self.execute()
         finally:
             sub_alias.unlink()
+
+    def test_non_builtin_float_timestamps_and_submillisecond_words_normalize_safely(self):
+        class ScalarFloat:
+            def __init__(self, value):
+                self._value = float(value)
+
+            def __float__(self):
+                return self._value
+
+        words = [
+            SimpleNamespace(start=ScalarFloat(5.0001), end=ScalarFloat(5.0004), word="kisa"),
+            SimpleNamespace(start=ScalarFloat(5.05), end=ScalarFloat(5.85), word="Polis"),
+        ]
+        self.info["duration"] = 30
+        self.model = SimpleNamespace(
+            transcribe=lambda *args, **kwargs: (
+                iter([SimpleNamespace(start=ScalarFloat(5.0), end=ScalarFloat(5.9),
+                                      text="kisa Polis", words=words, no_speech_prob=0)]),
+                None,
+            )
+        )
+        rows = self.execute()
+        self.assertEqual(len(rows), 1)
+        self.assertIs(type(rows[0]["start"]), float)
+        self.assertIs(type(rows[0]["end"]), float)
+        self.assertEqual(rows[0]["text"], "Polis")
+        self.assertIs(type(rows[0]["words"][0]["start"]), float)
+
+    def test_pyav_metadata_errors_fallback_decodes_pcm16_wav_and_reraises_other_typeerrors(self):
+        seen_inputs = []
+
+        def write_wav(*args, **kwargs):
+            with wave.open(str(args[-1]), "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(16000)
+                handle.writeframes(b"\x00\x10" * 160)
+            return ""
+
+        def fake_transcribe(audio_input, **kwargs):
+            seen_inputs.append(type(audio_input).__name__)
+            if isinstance(audio_input, str):
+                raise TypeError("open() got an unexpected keyword argument 'metadata_errors'")
+            return iter([SimpleNamespace(start=5, end=6, text="Polis", words=[], no_speech_prob=0)]), None
+
+        self.info["duration"] = 30
+        self.model = SimpleNamespace(transcribe=fake_transcribe)
+        with patch.object(ai, "probe", return_value=self.info), \
+                patch.object(ai, "run", side_effect=write_wav), \
+                patch.object(ai, "_model", side_effect=self.load_model):
+            try:
+                import numpy  # noqa: F401
+                rows = ai.transcribe(self.source, self.folder, self.cfg, db=self.db)
+                self.assertEqual(rows[0]["text"], "Polis")
+                self.assertEqual(seen_inputs, ["str", "ndarray"])
+            except ImportError:
+                with patch.object(ai, "_pcm16_wav_samples", return_value=[0.0] * 160) as decoder:
+                    rows = ai.transcribe(self.source, self.folder, self.cfg, db=self.db)
+                    self.assertEqual(rows[0]["text"], "Polis")
+                    decoder.assert_called_once()
+
+        broken = SimpleNamespace(transcribe=lambda *args, **kwargs: (_ for _ in ()).throw(TypeError("unrelated")))
+        with self.assertRaisesRegex(TypeError, "unrelated"):
+            ai._transcribe_wav(broken, self.root / "missing.wav", "tr")
 
 
 if __name__ == "__main__":
