@@ -9,6 +9,7 @@ from pathlib import Path
 from . import runtime
 from .errors import Blocked
 from .profiles import ensure_database_profile, require_sample, sample_only
+from .secrets import read_secret_json
 
 
 def readiness(cfg, db):
@@ -17,15 +18,14 @@ def readiness(cfg, db):
     yt = youtube_setup(cfg, db)
     client_valid = False
     try:
-        with Path(cfg["youtube_client_secrets"]).open("rb") as handle:
-            raw = handle.read(65537)
-        client = json.loads(raw.decode("utf-8-sig")) if len(raw) <= 65536 else {}
+        secret_path = Path(cfg["youtube_client_secrets"])
+        client = read_secret_json(secret_path) if secret_path.is_file() and secret_path.stat().st_size <= 65536 else {}
         installed = client.get("installed", {}) if isinstance(client, dict) else {}
         client_valid = (isinstance(installed, dict)
                         and all(isinstance(installed.get(k), str) and installed[k] for k in ("client_id", "client_secret"))
                         and installed.get("auth_uri") == "https://accounts.google.com/o/oauth2/auth"
                         and installed.get("token_uri") == "https://oauth2.googleapis.com/token")
-    except (OSError, ValueError, TypeError, UnicodeError):
+    except (Blocked, OSError, ValueError, TypeError, UnicodeError):
         pass
     checks = []
 

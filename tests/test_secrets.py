@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from cryptography.fernet import Fernet
 
-from vod import app, config, secrets as vod_secrets, youtube
+from vod import app, config, maintenance, secrets as vod_secrets, youtube
 from vod.db import DB
 from vod.errors import Blocked
 
@@ -268,6 +268,32 @@ class SecretStorageTests(unittest.TestCase):
             loaded = config.load(cfg_file)
             self.assertEqual(loaded["kick_client_secret"], "plain-kick-secret")
             self.assertEqual(loaded["admin_token"], "stdin-admin-secret")
+
+    def test_maintenance_readiness_accepts_encrypted_oauth_client(self):
+        client_file = self.root / "client_secret.json"
+        payload = {
+            "installed": {
+                "client_id": "123456.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-synthetic-secret",
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        }
+        data_dir = self.root / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        cfg = dict(config.DEFAULTS)
+        cfg.update({
+            "data_dir": str(data_dir),
+            "channel_slug": "jantoo",
+            "youtube_client_secrets": str(client_file),
+            "youtube_token": str(self.root / "token.json"),
+        })
+        db = DB(data_dir / "queue.sqlite")
+        with patch.dict(os.environ, {"VOD_SECRETS_KEY": self.fernet_key}):
+            vod_secrets.write_secret_json(client_file, payload, scheme="fernet")
+            report = maintenance.readiness(cfg, db)
+            checks = {row["id"]: row for row in report["checks"]}
+            self.assertTrue(checks["oauth_client"]["ok"])
 
 
 if __name__ == "__main__":
