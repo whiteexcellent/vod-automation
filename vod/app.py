@@ -338,10 +338,12 @@ def create_server(cfg, db, kick=None, channels=None, worker_lock=None):
                     return self.reply(404, {})
                 p = Path(cfg["data_dir"]) / "jobs" / parts[2] / name
             size = p.stat().st_size
-            begin, end, status = 0, size - 1, 200
+            begin, end, status = 0, max(0, size - 1), 200
             extra = {"Accept-Ranges": "bytes"}
-            value = self.headers.get("Range")
+            value = (self.headers.get("Range") or "").strip()
             if value:
+                if size == 0:
+                    return self.reply(416, {}, extra={"Content-Range": "bytes */0"})
                 match = re.fullmatch(r"bytes=(\d*)-(\d*)", value)
                 if not match or not any(match.groups()):
                     return self.reply(416, {}, extra={"Content-Range": f"bytes */{size}"})
@@ -355,18 +357,28 @@ def create_server(cfg, db, kick=None, channels=None, worker_lock=None):
                     return self.reply(416, {}, extra={"Content-Range": f"bytes */{size}"})
                 status = 206
                 extra["Content-Range"] = f"bytes {begin}-{end}/{size}"
-            length = max(0, end - begin + 1)
-            self.headers_out(status, length, mimetypes.guess_type(name)[0] or "application/octet-stream", extra)
-            if self.command != "HEAD":
-                with p.open("rb") as f:
-                    f.seek(begin)
-                    remaining = length
-                    while remaining:
-                        block = f.read(min(1024 * 1024, remaining))
-                        if not block:
-                            break
-                        self.wfile.write(block)
-                        remaining -= len(block)
+            length = (end - begin + 1) if size else 0
+            ext_mime = {
+                ".mp4": "video/mp4", ".mkv": "video/x-matroska", ".mov": "video/quicktime",
+                ".webm": "video/webm", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".png": "image/png", ".webp": "image/webp", ".json": "application/json",
+                ".srt": "application/x-subrip",
+            }.get(Path(name).suffix.lower())
+            ctype = ext_mime or mimetypes.guess_type(name)[0] or "application/octet-stream"
+            self.headers_out(status, length, ctype, extra)
+            if self.command != "HEAD" and length:
+                try:
+                    with p.open("rb") as f:
+                        f.seek(begin)
+                        remaining = length
+                        while remaining:
+                            block = f.read(min(1024 * 1024, remaining))
+                            if not block:
+                                break
+                            self.wfile.write(block)
+                            remaining -= len(block)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
         def do_PUT(self):
             try:
