@@ -23,6 +23,7 @@ import (
 const (
 	formatVersion          = 1
 	policyVersion          = "offline-sanitized-v1"
+	catalogPolicy          = "offline-catalog-v2"
 	bufferSize             = 64 * 1024
 	maxAssets              = 20000
 	maxEntries             = maxAssets + 3
@@ -44,12 +45,13 @@ type OrphanReport struct {
 	OtherEntries   int      `json:"other_entries"`
 }
 type Manifest struct {
-	Version    int          `json:"version"`
-	Policy     string       `json:"policy"`
-	CreatedUTC string       `json:"created_utc"`
-	Files      []Entry      `json:"files"`
-	Redactions Redactions   `json:"redactions"`
-	Orphans    OrphanReport `json:"orphan_media"`
+	Version       int          `json:"version"`
+	Policy        string       `json:"policy"`
+	CreatedUTC    string       `json:"created_utc"`
+	Files         []Entry      `json:"files"`
+	Redactions    Redactions   `json:"redactions"`
+	Orphans       OrphanReport `json:"orphan_media"`
+	ExternalMedia []Entry      `json:"external_media,omitempty"`
 }
 
 func hexDigest(s string) bool {
@@ -98,6 +100,16 @@ func privateTemp() (string, error) {
 // copies are private temporary files, never ZIP members. Ordinary failures
 // remove them. A process crash can leave scratch data; see README.
 func Backup(ctx context.Context, dataDir, archivePath string) (Manifest, error) {
+	return backup(ctx, dataDir, archivePath, true)
+}
+
+// BackupCatalog preserves the catalog, projects and chat when media is
+// stored separately. The manifest lists the files needed for playback.
+func BackupCatalog(ctx context.Context, dataDir, archivePath string) (Manifest, error) {
+	return backup(ctx, dataDir, archivePath, false)
+}
+
+func backup(ctx context.Context, dataDir, archivePath string, includeMedia bool) (Manifest, error) {
 	var zero Manifest
 	if ctx == nil {
 		return zero, ErrPath
@@ -150,18 +162,20 @@ func Backup(ctx context.Context, dataDir, archivePath string) (Manifest, error) 
 		return zero, err
 	}
 	media := filepath.Join(data, "media")
-	mediaExists, err := checkDirectory(media)
-	if err != nil {
-		return zero, err
-	}
-	if len(catalog) > 0 && !mediaExists {
-		return zero, ErrIntegrity
-	}
 	orphans := OrphanReport{CanonicalNames: []string{}}
-	if mediaExists {
-		orphans, err = reportOrphans(ctx, media, catalog)
+	if includeMedia {
+		mediaExists, err := checkDirectory(media)
 		if err != nil {
 			return zero, err
+		}
+		if len(catalog) > 0 && !mediaExists {
+			return zero, ErrIntegrity
+		}
+		if mediaExists {
+			orphans, err = reportOrphans(ctx, media, catalog)
+			if err != nil {
+				return zero, err
+			}
 		}
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(dest), ".vod-backup-*.part")
@@ -173,6 +187,9 @@ func Backup(ctx context.Context, dataDir, archivePath string) (Manifest, error) 
 	zw := zip.NewWriter(tmp)
 	defer zw.Close()
 	m := Manifest{Version: formatVersion, Policy: policyVersion, CreatedUTC: time.Now().UTC().Format(time.RFC3339Nano), Files: []Entry{}, Redactions: red, Orphans: orphans}
+	if !includeMedia {
+		m.Version, m.Policy = 2, catalogPolicy
+	}
 	var total int64
 	add := func(source, path string, record *assetRecord) error {
 		f, e := openRegular(source)
@@ -223,6 +240,10 @@ func Backup(ctx context.Context, dataDir, archivePath string) (Manifest, error) 
 	}
 	for i := range catalog {
 		a := &catalog[i]
+		if !includeMedia {
+			m.ExternalMedia = append(m.ExternalMedia, Entry{Path: "media/" + a.Filename, Bytes: a.Bytes, SHA256: a.SHA256})
+			continue
+		}
 		if err = add(filepath.Join(media, a.Filename), "media/"+a.Filename, a); err != nil {
 			return zero, err
 		}
@@ -343,6 +364,12 @@ func Verify(ctx context.Context, archivePath string) (Manifest, error) {
 // destination must not exist. A native no-replace rename publishes the entire
 // verified directory; neither merge nor overwrite is supported.
 func Restore(ctx context.Context, archivePath, dataDir string) (Manifest, error) {
+	return RestoreWithMedia(ctx, archivePath, dataDir, "")
+}
+
+// RestoreWithMedia optionally fills a catalog backup from a separate media
+// directory. Every external file must match before the new directory is published.
+func RestoreWithMedia(ctx context.Context, archivePath, dataDir, mediaDir string) (Manifest, error) {
 	var zero Manifest
 	if ctx == nil {
 		return zero, ErrPath
@@ -366,6 +393,34 @@ func Restore(ctx context.Context, archivePath, dataDir string) (Manifest, error)
 	m, err := verifyArchive(ctx, archive, stage, true)
 	if err != nil {
 		return zero, err
+	}
+	if mediaDir != "" {
+		if m.Policy != catalogPolicy {
+			return zero, errors.New("external media requires a metadata-only backup")
+		}
+		source, err := existingPath(mediaDir, true)
+		if err != nil {
+			return zero, err
+		}
+		var total int64
+		for _, e := range m.Files {
+			total += e.Bytes
+		}
+		for _, e := range m.ExternalMedia {
+			if e.Bytes > maxTotalBytes-total {
+				return zero, ErrLimit
+			}
+			total += e.Bytes
+			f, err := openRegular(filepath.Join(source, filepath.Base(e.Path)))
+			if err != nil {
+				return zero, err
+			}
+			err = copyVerified(ctx, f, e, filepath.Join(stage, filepath.FromSlash(e.Path)))
+			f.Close()
+			if err != nil {
+				return zero, err
+			}
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return zero, err
@@ -395,7 +450,13 @@ func parseManifest(raw []byte) (Manifest, error) {
 	if err != nil || !bytes.Equal(raw, canonical) {
 		return m, ErrArchive
 	}
-	if m.Version != formatVersion || m.Policy != policyVersion || len(m.Files) < 1 || len(m.Files) > maxAssets+2 {
+	switch {
+	case m.Version == formatVersion && m.Policy == policyVersion && len(m.ExternalMedia) == 0:
+	case m.Version == 2 && m.Policy == catalogPolicy && len(m.ExternalMedia) <= maxAssets && len(m.Orphans.CanonicalNames) == 0 && m.Orphans.OtherEntries == 0:
+	default:
+		return m, ErrArchive
+	}
+	if len(m.Files) < 1 || len(m.Files) > maxAssets+2 {
 		return m, ErrArchive
 	}
 	if _, err = time.Parse(time.RFC3339Nano, m.CreatedUTC); err != nil || !strings.HasSuffix(m.CreatedUTC, "Z") {
@@ -410,6 +471,9 @@ func parseManifest(raw []byte) (Manifest, error) {
 	studio := false
 	for _, e := range m.Files {
 		limit := entryLimit(e.Path)
+		if m.Policy == catalogPolicy && strings.HasPrefix(e.Path, "media/") {
+			return m, ErrArchive
+		}
 		if limit == 0 || e.Path <= last || e.Bytes < 1 || e.Bytes > limit || e.Bytes > maxTotalBytes-total || !hexDigest(e.SHA256) {
 			return m, ErrArchive
 		}
@@ -525,6 +589,17 @@ func verifyArchive(ctx context.Context, path, stage string, restore bool) (Manif
 			return zero, err
 		}
 	}
+	if m.Policy == catalogPolicy {
+		if len(m.ExternalMedia) != len(assets) {
+			return zero, ErrIntegrity
+		}
+		for i, a := range assets {
+			if m.ExternalMedia[i] != (Entry{Path: "media/" + a.Filename, Bytes: a.Bytes, SHA256: a.SHA256}) {
+				return zero, ErrIntegrity
+			}
+		}
+		return m, nil
+	}
 	nMedia := 0
 	byPath := make(map[string]Entry, len(m.Files))
 	for _, e := range m.Files {
@@ -556,10 +631,15 @@ func verifyEntry(ctx context.Context, z *zip.File, e Entry, dest string) error {
 		return ErrArchive
 	}
 	defer r.Close()
+	return copyVerified(ctx, r, e, dest)
+}
+
+func copyVerified(ctx context.Context, r io.Reader, e Entry, dest string) error {
 	hash := sha256.New()
 	var w io.Writer = hash
 	var out *os.File
 	if dest != "" {
+		var err error
 		out, err = os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			return err

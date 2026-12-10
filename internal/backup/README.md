@@ -9,6 +9,13 @@ local paths and destination parents must already exist.
     vod-maintenance verify  --archive C:\backups\studio.zip
     vod-maintenance restore --archive C:\backups\studio.zip --data-dir C:\path\to\new-data
 
+For a separate copy of the media volume, add `--metadata-only` to backup.
+Its v2 manifest lists the relative path, size and SHA-256 of each external
+asset from the saved catalog. This mode skips the media volume, including
+orphan scanning. Restore can open the catalog with media offline. Add
+`--media-from C:\backups\media` to copy and verify the external files before
+publishing the restored directory. Full archives keep their v1 format.
+
 Each successful command prints the versioned JSON manifest. Backup will not
 replace an archive; restore will not merge or overwrite an existing directory,
 including an empty one. Restoring produces a directory ready to select manually

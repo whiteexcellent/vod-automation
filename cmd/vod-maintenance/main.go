@@ -28,9 +28,9 @@ func main() {
 
 func usage(w io.Writer) {
 	fmt.Fprintln(w, "Usage (Core must be stopped; paths must be absolute):")
-	fmt.Fprintln(w, "  vod-maintenance backup  --data-dir PATH --archive NEW.zip")
+	fmt.Fprintln(w, "  vod-maintenance backup  --data-dir PATH --archive NEW.zip [--metadata-only]")
 	fmt.Fprintln(w, "  vod-maintenance verify  --archive BACKUP.zip")
-	fmt.Fprintln(w, "  vod-maintenance restore --archive BACKUP.zip --data-dir NEW_DIRECTORY")
+	fmt.Fprintln(w, "  vod-maintenance restore --archive BACKUP.zip --data-dir NEW_DIRECTORY [--media-from DIRECTORY]")
 	fmt.Fprintln(w, "  vod-maintenance verify-update --manifest FILE --signature FILE --public-key FILE --package FILE")
 	fmt.Fprintln(w, "Backups exclude account credentials, operational job payloads/results and unregistered media. Restored jobs require review; the queue is paused.")
 }
@@ -73,6 +73,14 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	archive := fs.String("archive", "", "explicit absolute archive path")
+	var metadataOnly bool
+	var mediaFrom string
+	if cmd == "backup" {
+		fs.BoolVar(&metadataOnly, "metadata-only", false, "include catalog, projects and chat; keep media on separate storage")
+	}
+	if cmd == "restore" {
+		fs.StringVar(&mediaFrom, "media-from", "", "copy and verify external assets from this absolute media directory")
+	}
 	var data *string
 	if cmd != "verify" {
 		data = fs.String("data-dir", "", "explicit absolute application data directory")
@@ -92,11 +100,15 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	var err error
 	switch cmd {
 	case "backup":
-		manifest, err = backup.Backup(ctx, *data, *archive)
+		if metadataOnly {
+			manifest, err = backup.BackupCatalog(ctx, *data, *archive)
+		} else {
+			manifest, err = backup.Backup(ctx, *data, *archive)
+		}
 	case "verify":
 		manifest, err = backup.Verify(ctx, *archive)
 	case "restore":
-		manifest, err = backup.Restore(ctx, *archive, *data)
+		manifest, err = backup.RestoreWithMedia(ctx, *archive, *data, mediaFrom)
 	}
 	if err != nil {
 		return err

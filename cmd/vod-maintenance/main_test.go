@@ -51,6 +51,12 @@ func TestCLIOfflineRoundTrip(t *testing.T) {
 	if _, err = os.Stat(filepath.Join(dest, "studio.sqlite")); err != nil {
 		t.Fatal(err)
 	}
+	var summary bytes.Buffer
+	err = run(ctx, []string{"backup", "--metadata-only", "--archive", filepath.Join(root, "catalog.zip"), "--data-dir", data}, &summary, &bytes.Buffer{})
+	var catalog backup.Manifest
+	if err != nil || json.Unmarshal(summary.Bytes(), &catalog) != nil || catalog.Policy != "offline-catalog-v2" {
+		t.Fatalf("metadata-only CLI: %s, %v", summary.String(), err)
+	}
 	for _, args := range [][]string{
 		{}, {"backup", "--data-dir", data}, {"verify", "--archive", "relative.zip"},
 		{"restore", "--archive", archive, "--data-dir", dest}, {"verify", "--archive", archive, "extra"},

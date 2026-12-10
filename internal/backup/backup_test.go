@@ -228,6 +228,66 @@ func TestBackupVerifyRestoreWALAndRedaction(t *testing.T) {
 	chatStore.Close()
 }
 
+func TestCatalogBackupWithOfflineMedia(t *testing.T) {
+	ctx := context.Background()
+	f := makeFixture(t)
+	// Simulate an archive volume being offline. A full backup still requires every asset.
+	if err := os.Rename(filepath.Join(f.data, "media"), filepath.Join(f.root, "offline-media")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Backup(ctx, f.data, f.archive); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("full backup with missing media: %v", err)
+	}
+	m, err := BackupCatalog(ctx, f.data, f.archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(f.media)
+	want := Entry{Path: "media/" + assetFile, Bytes: int64(len(f.media)), SHA256: hex.EncodeToString(digest[:])}
+	if m.Policy != catalogPolicy || len(m.Files) != 2 || len(m.ExternalMedia) != 1 || m.ExternalMedia[0] != want {
+		t.Fatalf("unexpected manifest: %+v", m)
+	}
+	dest := filepath.Join(f.root, "restore")
+	restored, err := Restore(ctx, f.archive, dest)
+	if err != nil || len(restored.ExternalMedia) != 1 || restored.ExternalMedia[0] != want {
+		t.Fatalf("restore: %+v, %v", restored, err)
+	}
+	if files, err := os.ReadDir(filepath.Join(dest, "media")); err != nil || len(files) != 0 {
+		t.Fatalf("unexpected restored media: %v, %v", files, err)
+	}
+	volume := filepath.Join(f.root, "offline-media")
+	hydrated := filepath.Join(f.root, "with-media")
+	if _, err := RestoreWithMedia(ctx, f.archive, hydrated, volume); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(mustRead(t, filepath.Join(hydrated, "media", assetFile)), f.media) {
+		t.Fatal("external media bytes changed")
+	}
+	mustWrite(t, filepath.Join(volume, assetFile), bytes.Repeat([]byte{'x'}, len(f.media)))
+	broken := filepath.Join(f.root, "wrong-media")
+	if _, err := RestoreWithMedia(ctx, f.archive, broken, volume); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("changed external media: %v", err)
+	}
+	if _, err := os.Stat(broken); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("incomplete restore published: %v", err)
+	}
+	items := readItems(t, f.archive)
+	for i := range items {
+		if items[i].name == "manifest.json" {
+			m.ExternalMedia[0].Bytes++
+			items[i].body, err = json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	bad := filepath.Join(f.root, "altered.zip")
+	writeItems(t, bad, items)
+	if _, err := Verify(ctx, bad); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("mismatched catalog entry: %v", err)
+	}
+}
+
 func TestLockedSourceAndNoOverwrite(t *testing.T) {
 	f := makeFixture(t)
 	ctx := context.Background()
