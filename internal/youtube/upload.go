@@ -340,6 +340,14 @@ func (c *Client) Upload(ctx context.Context, req UploadRequest, store Checkpoint
 			result, err = c.probe(ctx, cp.SessionURL, total)
 		} else {
 			result, err = readUploadResult(resp, total)
+			if errors.Is(err, ErrProtocol) && end == total-1 && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated) {
+				// A truncated success body can hide a committed video. Ask this
+				// session for its identity before handing the upload to review.
+				result, err = c.probe(ctx, cp.SessionURL, total)
+				if err == nil && result.video.ID == "" {
+					return Video{}, ErrProtocol
+				}
+			}
 		}
 		if err != nil {
 			return Video{}, err

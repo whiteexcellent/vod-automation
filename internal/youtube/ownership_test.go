@@ -98,6 +98,15 @@ func TestBoundClientRejectsForeignResourceBeforeWrite(t *testing.T) {
 }
 
 func TestAmbiguousFinalResponseResumesExistingSession(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deferred_confirmation_%t", delayed), func(t *testing.T) {
+			testAmbiguousCompletion(t, delayed)
+		})
+	}
+}
+
+func testAmbiguousCompletion(t *testing.T, delayed bool) {
+	t.Helper()
 	ctx := context.Background()
 	path, data := fixture(t, 33)
 	store := &memoryStore{data: map[string]Checkpoint{}}
@@ -111,6 +120,13 @@ func TestAmbiguousFinalResponseResumesExistingSession(t *testing.T) {
 		}
 		if strings.HasPrefix(r.Header.Get("Content-Range"), "bytes */") {
 			probes++
+			if r.URL.Query().Get("upload_id") != "mock-session" || r.ContentLength != 0 {
+				t.Error("expected empty status request on the original session")
+			}
+			if delayed && probes == 1 {
+				ack(w, 0)
+				return
+			}
 			fmt.Fprintf(w, `{"id":%q,"snippet":{"channelId":%q},"status":{"privacyStatus":"private"}}`, ownedVideoID, ownedChannel)
 			return
 		}
@@ -123,19 +139,27 @@ func TestAmbiguousFinalResponseResumesExistingSession(t *testing.T) {
 	defer s.Close()
 	c := boundClient(t, s)
 	req := UploadRequest{Key: "job", Path: path, Metadata: Metadata{Title: "Synthetic"}}
-	if _, err := c.Upload(ctx, req, store); !errors.Is(err, ErrProtocol) {
-		t.Fatalf("ambiguous completion: %v", err)
+	v, err := c.Upload(ctx, req, store)
+	if delayed {
+		if !errors.Is(err, ErrProtocol) || puts != 1 || probes != 1 {
+			t.Fatalf("unconfirmed completion: err=%v puts=%d probes=%d", err, puts, probes)
+		}
+		if cp := store.data["job"]; cp.SessionURL == "" || cp.Video.ID != "" {
+			t.Fatal("lost resumable checkpoint")
+		}
+		v, err = c.Upload(ctx, req, store)
 	}
-	if cp := store.data["job"]; cp.SessionURL == "" || cp.Video.ID != "" {
-		t.Fatal("lost resumable checkpoint")
-	}
-	if v, err := c.Upload(ctx, req, store); err != nil || v.ID != ownedVideoID {
+	if err != nil || v.ID != ownedVideoID {
 		t.Fatalf("resume: %v", err)
 	}
 	if cp := store.data["job"]; cp.SessionURL != "" || cp.Video.ID != ownedVideoID || cp.Offset != int64(len(data)) {
 		t.Fatal("completion not durable")
 	}
-	if posts != 1 || puts != 1 || probes != 1 {
+	wantProbes := 1
+	if delayed {
+		wantProbes++
+	}
+	if posts != 1 || puts != 1 || probes != wantProbes {
 		t.Fatalf("new or repeated upload: posts=%d puts=%d probes=%d", posts, puts, probes)
 	}
 }
