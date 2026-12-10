@@ -2,7 +2,7 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
-version="${1:-0.3.1}"
+version="${1:-0.3.2}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version" >&2; exit 1; }
 export CGO_ENABLED=0 GOTOOLCHAIN=local GOWORK=off GOOS=linux GOARCH=amd64 GOAMD64=v1 GOFLAGS='' GOENV=off
 [[ "$(go version)" == "go version go1.27.5 linux/amd64" ]] || { echo "Go 1.27.5 Linux amd64 required" >&2; exit 1; }

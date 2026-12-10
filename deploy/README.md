@@ -1,6 +1,6 @@
 # Linux server bundle
 
-Development candidate 0.3.1-dev (numeric package 0.3.1). **HOLD for real
+Development candidate 0.3.2-dev (numeric package 0.3.2). **HOLD for real
 service activation, multi-host rollout, provider operations and public release.**
 The current source has not yet passed final candidate acceptance. See the
 repository's docs/SETUP.md for TR/EN instructions and docs/CAPABILITIES.md
@@ -15,7 +15,7 @@ an explicitly provisioned private AES-GCM key file.
 After source stabilization and explicit build authorization, build on Linux
 amd64 with Go 1.27.5, Node 24.19.0 and npm 11.17.0:
 
-    bash scripts/build-linux.sh 0.3.1
+    bash scripts/build-linux.sh 0.3.2
 
 Unpack the resulting archive and verify its SHA-256 manifest. A non-service
 local test can run without root:

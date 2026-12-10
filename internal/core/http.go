@@ -24,7 +24,7 @@ import (
 	"github.com/whiteexcellent/vod-automation/internal/remote"
 )
 
-const Version = "0.3.1-dev"
+const Version = "0.3.2-dev"
 
 type Capability struct {
 	Available bool   `json:"available"`

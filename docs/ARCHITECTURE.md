@@ -1,6 +1,6 @@
 # Architecture and V1 acceptance gates
 
-Development source, 0.3.1-dev. See [capability matrix](CAPABILITIES.md)
+Development source, 0.3.2-dev. See [capability matrix](CAPABILITIES.md)
 and [TR/EN setup](SETUP.md). Earlier validation records apply only to
 their own snapshots. Live provider operations, automatic VOD discovery,
 production service deployment and public distribution remain HOLD.

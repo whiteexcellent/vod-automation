@@ -55,11 +55,11 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $name = 'vod-automation-studio-0.3.1-windows-amd64'
-          node packaging/bundle.mjs verify "dist/$name" windows-amd64 0.3.1
+          $name = 'vod-automation-studio-0.3.2-windows-amd64'
+          node packaging/bundle.mjs verify "dist/$name" windows-amd64 0.3.2
           $out = Join-Path $env:RUNNER_TEMP ('vod-zip-' + [Guid]::NewGuid().ToString('N'))
           Expand-Archive -LiteralPath "dist/$name.zip" -DestinationPath $out
-          node packaging/bundle.mjs verify $out windows-amd64 0.3.1
+          node packaging/bundle.mjs verify $out windows-amd64 0.3.2
           $manifest = Get-Content -LiteralPath (Join-Path $out 'MANIFEST.json') -Raw | ConvertFrom-Json
           if ($manifest.webBuild -ne 'fresh' -or !$manifest.installer) { throw 'Incomplete release build' }
           $expected = @("$name.zip","$name-setup.exe")
@@ -116,12 +116,13 @@ jobs:
       - name: Verify staged bundle, archive contents and release checksums
         run: |
           set -euo pipefail
-          name=vod-automation-studio-0.3.1-linux-amd64
-          node packaging/bundle.mjs verify "dist/$name" linux-amd64 0.3.1
+          name=vod-automation-studio-0.3.2-linux-amd64
+          node packaging/bundle.mjs verify "dist/$name" linux-amd64 0.3.2
           (cd dist && sha256sum -c "$name-SHA256SUMS.txt")
           extracted="$(mktemp -d "$RUNNER_TEMP/vod-archive-XXXXXXXX")"
           tar -xzf "dist/$name.tar.gz" -C "$extracted"
-          node packaging/bundle.mjs verify "$extracted/$name" linux-amd64 0.3.1
+          node packaging/bundle.mjs verify "$extracted/$name" linux-amd64 0.3.2
+          node scripts/Test-PackagedCore.mjs "$extracted/$name" 0.3.2-dev
           test -x "$extracted/$name/vod-core"
           test -x "$extracted/$name/vod-maintenance"
           (cd "$extracted/$name" && sha256sum -c SHA256SUMS.txt)

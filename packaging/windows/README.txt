@@ -1,8 +1,8 @@
 VOD Automation Studio - Windows x64
 ===================================
 
-Unsigned development bundle. Source candidate 0.3.1-dev; numeric package
-version 0.3.1. Real provider operations, installed lifecycle acceptance
+Unsigned development bundle. Source candidate 0.3.2-dev; numeric package
+version 0.3.2. Real provider operations, installed lifecycle acceptance
 and public distribution are HOLD. Verify the provided SHA-256 checksums.
 
 Run vod-tray.exe (or the Start menu shortcut).

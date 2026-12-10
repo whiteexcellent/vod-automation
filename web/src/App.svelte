@@ -957,4 +957,4 @@
     </section><ResourcePanel {lang} allowed={can('resource_profiles')} plan={health?.resources} onSaved={value => {if(health) health={...health,resources:value};scheduleRefresh()}} /><WorkflowPanel {lang} {online} {demo} {health} {channels} {assets} refreshKey={jobs.map(j=>j.id+':'+j.state).join(',')} onChanged={scheduleRefresh}/></div>
   {/if}
 </main>
-<footer><span>VOD Automation Studio · {health?.version || '0.3.1-dev'} · {demo ? 'DEMO' : health?.mode || t('Local', 'Yerel')}</span><span>{t('Local-first · Original media preserved', 'Yerel odaklı · Kaynak medya korunur')}</span></footer>
+<footer><span>VOD Automation Studio · {health?.version || '0.3.2-dev'} · {demo ? 'DEMO' : health?.mode || t('Local', 'Yerel')}</span><span>{t('Local-first · Original media preserved', 'Yerel odaklı · Kaynak medya korunur')}</span></footer>

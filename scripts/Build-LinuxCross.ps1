@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$GoExe = 'go.exe',
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.3.1',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.3.2',
     [string]$NodeDir = ''
 )
 $ErrorActionPreference = 'Stop'

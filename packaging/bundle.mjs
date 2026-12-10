@@ -155,6 +155,18 @@ function run(tool, args) {
   return execFileSync(tool, args, { cwd: project, encoding: utf8, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }).trim()
 }
 
+function sourceRevision() {
+  try {
+    if (resolve(run('git', ['rev-parse', '--show-toplevel'])) !== resolve(project)) return null
+    const commit = run('git', ['rev-parse', '--verify', 'HEAD'])
+    const dirty = run('git', ['status', '--porcelain=v1', '--untracked-files=normal']) !== ''
+    return { commit, dirty }
+  } catch {
+    // Source archives can be built without a Git checkout.
+    return null
+  }
+}
+
 async function inspectBinaries(stage, target, go) {
   const result = []
   const modules = new Map()
@@ -275,7 +287,7 @@ async function finalize(stage, target, version, webBuild, go, nsis) {
   for (const path of lockfiles) inputLocks[path] = await digest(join(project, path))
   await writeManifest(stage, {
     target, version, webBuild, node: process.version, installer: Boolean(nsis),
-    inputLocks, binaries, notices
+    sourceRevision: sourceRevision(), inputLocks, binaries, notices
   })
   if (!notices.projectLicenseFound || notices.missingText.length) {
     console.warn('Development artifact: unresolved licensing review items are recorded in MANIFEST.json and THIRD-PARTY-NOTICES.txt.')

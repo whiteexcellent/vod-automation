@@ -1,6 +1,6 @@
 # Kurulum / Setup
 
-**Durum / Status: 0.3.1-dev — local development only.** Existing binaries are historical development artifacts. Real Kick/Google access, external-media download, production service activation, installation acceptance and public distribution remain **HOLD** until separately authorized and validated. This guide documents available setup interfaces; following the guide is not itself a test result.
+**Durum / Status: 0.3.2-dev — local development only.** Existing binaries are historical development artifacts. Real Kick/Google access, external-media download, production service activation, installation acceptance and public distribution remain **HOLD** until separately authorized and validated. This guide documents available setup interfaces; following the guide is not itself a test result.
 
 - [Türkçe hızlı başlangıç](#türkçe-hızlı-başlangıç)
 - [English quick start](#english-quick-start)
@@ -222,23 +222,23 @@ node --test packaging/bundle.test.mjs
 Use a fresh output version to avoid collisions with existing historical artifacts. Windows:
 
 ~~~powershell
-powershell -NoProfile -File scripts/Build-Windows.ps1 -Version 0.3.1
+powershell -NoProfile -File scripts/Build-Windows.ps1 -Version 0.3.2
 ~~~
 
 For portable-only local artifact use `-SkipInstaller`; `-SkipWebBuild` reuses existing UI assets and labels the package as prebuilt, not a fresh release. To use the pinned portable tools explicitly pass `-GoExe`, `-NodeDir` and `-NsisExe` with their actual paths. Linux native build, or Windows cross-build after independently building/testing web assets:
 
 ~~~bash
-bash scripts/build-linux.sh 0.3.1
+bash scripts/build-linux.sh 0.3.2
 ~~~
 
 ~~~powershell
-powershell -NoProfile -File scripts/Build-LinuxCross.ps1 -Version 0.3.1
+powershell -NoProfile -File scripts/Build-LinuxCross.ps1 -Version 0.3.2
 ~~~
 
-The source version is 0.3.1-dev and the default numeric package/update-comparator version is 0.3.1. This is a development candidate, not an approved public release. Bundle scripts stage an allowlisted file set and record toolchain, lockfile and payload hashes in `MANIFEST.json` and `SHA256SUMS.txt`. Compare the outer archive checksum separately. For a fresh expanded bundle, use the manifest verification helper:
+The source version is 0.3.2-dev and the default numeric package/update-comparator version is 0.3.2. This is a development candidate, not an approved public release. Bundle scripts stage an allowlisted file set and record toolchain, lockfile and payload hashes in `MANIFEST.json` and `SHA256SUMS.txt`. Compare the outer archive checksum separately. For a fresh expanded bundle, use the manifest verification helper:
 
 ~~~powershell
-node packaging/bundle.mjs verify "dist/vod-automation-studio-0.3.1-windows-amd64" windows-amd64 0.3.1
+node packaging/bundle.mjs verify "dist/vod-automation-studio-0.3.2-windows-amd64" windows-amd64 0.3.2
 ~~~
 
 On Linux, `sha256sum -c SHA256SUMS.txt` in the extracted bundle checks the listed payloads; the Node helper also checks the exact inventory. This is integrity checking, not release-signature verification. Licensing gaps are recorded in the manifest/notices; no project root license has been selected. Public distribution remains HOLD.
@@ -258,10 +258,10 @@ Linux uses the same flags on `./vod-maintenance` with POSIX absolute paths. Revi
 Offline signed update check (only with a trusted operator-supplied key and independently signed package):
 
 ~~~powershell
-.\vod-maintenance.exe verify-update --manifest "C:\example\update-manifest.json" --signature "C:\example\update.sig" --public-key "C:\example\trusted-public-key.bin" --package "C:\example\vod-automation-studio-0.3.2-windows-amd64.zip"
+.\vod-maintenance.exe verify-update --manifest "C:\example\update-manifest.json" --signature "C:\example\update.sig" --public-key "C:\example\trusted-public-key.bin" --package "C:\example\vod-automation-studio-0.3.3-windows-amd64.zip"
 ~~~
 
-The verifier expects a raw 32-byte Ed25519 public key, raw 64-byte signature and exact JSON bytes. Its schema is separate from the distribution inventory. Fields: `schema` (1), `version` (strictly greater than compiled current version 0.3.1; 0.3.2 is only a hypothetical example), `os`, `arch`, `file` (canonical package basename), `bytes` and lowercase `sha256`. It accepts matching amd64 Windows ZIP/setup or Linux tar.gz, subject to the 2 GiB package ceiling. It never downloads, installs, replaces or rolls back a package. An unsigned build or a locally generated checksum is not a signed update.
+The verifier expects a raw 32-byte Ed25519 public key, raw 64-byte signature and exact JSON bytes. Its schema is separate from the distribution inventory. Fields: `schema` (1), `version` (strictly greater than compiled current version 0.3.2; 0.3.3 is only a hypothetical example), `os`, `arch`, `file` (canonical package basename), `bytes` and lowercase `sha256`. It accepts matching amd64 Windows ZIP/setup or Linux tar.gz, subject to the 2 GiB package ceiling. It never downloads, installs, replaces or rolls back a package. An unsigned build or a locally generated checksum is not a signed update.
 
 **Legacy / eski sistem:** `.legacy-local` korunur ve yeni veri/yapılandırma dizini olarak kullanılamaz. Otomatik eski veritabanı, token, iş kuyruğu veya checkpoint geçişi yoktur. Eski medyayı/veriyi taşımadan önce ayrı izin ve doğrulanmış dışa aktarım gerekir; yalnızca izinli medya ve JSONL yeni kütüphaneye aktarılmalıdır. Yeni uygulamanın önceki projelerdeki tek klip belge biçimini okuyabilmesi, eski sistemin tamamını taşıyabildiği anlamına gelmez.
 

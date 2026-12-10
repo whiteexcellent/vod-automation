@@ -1,6 +1,6 @@
 # VOD Automation Studio
 
-Windows-first Go/Svelte Studio for authorized media archiving, local editing and deliberate YouTube publishing, with an optional Linux Core. Current source version: **0.3.1-dev**; package version: **0.3.1**.
+Windows-first Go/Svelte Studio for authorized media archiving, local editing and deliberate YouTube publishing, with an optional Linux Core. Current source version: **0.3.2-dev**; package version: **0.3.2**.
 
 **Development / HOLD:** real provider operations, automatic Kick VOD discovery, production server or multi-host deployment, installed upgrade/uninstall acceptance, and public distribution are not approved release paths. Existing packages and validation records belong to earlier development snapshots; they do not prove the current worktree. No account is connected by default, and no public release is authorized.
 
@@ -50,6 +50,8 @@ The management API accepts explicit loopback IP addresses only; host/origin chec
 
 ## Offline maintenance
 
+A metadata-only backup fits on separate storage when the media archive is large. Restore can verify and reconnect a separate media copy. See the [recovery guide](docs/RECOVERY.md). V1 work and acceptance evidence are tracked in the [roadmap](docs/ROADMAP.md) and [test matrix](docs/TEST-MATRIX.md).
+
 Stop Core, then use the bundled `vod-maintenance` (Windows: `vod-maintenance.exe`):
 
     vod-maintenance backup --data-dir ABSOLUTE_DATA --archive NEW.zip
@@ -71,6 +73,6 @@ No supported documented automatic completed-VOD discovery/download or historical
 
 ## Verification and status
 
-The current [0.3.1-dev validation record](docs/VALIDATION-0.3.1.md) contains executed local regression and smoke results, new package paths, exact SHA-256 values and outstanding release gates. The earlier [0.3.0-dev record](docs/VALIDATION-0.3.0.md) belongs to a different snapshot. New changes require new evidence. Run `go test -p 2 -count=1 ./...`, `go vet ./...`, desktop module checks, `npm run check`, `npm test`, `npm run build`, and `node --test packaging/bundle.test.mjs` as appropriate. Additional synthetic FFmpeg checks use `VOD_CHATRENDER_FFMPEG_TEST=1` and `VOD_COMPOSITION_FFMPEG_TEST=1`.
+The previous [0.3.1-dev validation record](docs/VALIDATION-0.3.1.md) contains executed local regression and smoke results, new package paths, exact SHA-256 values and outstanding release gates. The earlier [0.3.0-dev record](docs/VALIDATION-0.3.0.md) belongs to a different snapshot. New changes require new evidence. Run `go test -p 2 -count=1 ./...`, `go vet ./...`, desktop module checks, `npm run check`, `npm test`, `npm run build`, and `node --test packaging/bundle.test.mjs` as appropriate. Additional synthetic FFmpeg checks use `VOD_CHATRENDER_FFMPEG_TEST=1` and `VOD_COMPOSITION_FFMPEG_TEST=1`.
 
 Account verification/removal, local download reconciliation and upload cancellation/resume passed bounded local Core/mock checks. The Windows portable bundle passed native lifecycle smoke; the installer is unexecuted and Linux is cross-built only. Keep real provider operations, service deployment, installer activation and public exposure on HOLD. No claim of V1.0 completion is made.

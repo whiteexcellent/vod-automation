@@ -19,7 +19,7 @@ import (
 	"unicode/utf8"
 )
 
-const CurrentVersion = "0.3.1"
+const CurrentVersion = "0.3.2"
 const maxPackage = 2 << 30
 
 var ErrInvalid = errors.New("invalid update manifest or unsafe file")

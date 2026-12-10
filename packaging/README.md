@@ -1,6 +1,6 @@
 # Distribution build
 
-Development source 0.3.1-dev; default numeric package version 0.3.1.
+Development source 0.3.2-dev; default numeric package version 0.3.2.
 Public redistribution and real installation/deployment remain HOLD.
 Build only after the source is stabilized and explicitly approved; the
 existing 0.3.0 outputs and their recorded hashes are historical.

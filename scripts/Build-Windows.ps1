@@ -3,7 +3,7 @@ param(
     [string]$GoExe = 'go.exe',
     [string]$NodeDir = '',
     [string]$NsisExe = '',
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.3.1',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.3.2',
     [switch]$SkipWebBuild,
     [switch]$SkipInstaller
 )
