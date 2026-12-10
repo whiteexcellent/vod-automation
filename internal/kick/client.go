@@ -121,11 +121,15 @@ func (c *Client) accessToken(ctx context.Context) (string, error) {
 	return c.token, nil
 }
 
+type BroadcasterID int64
+
+func (id BroadcasterID) String() string { return strconv.FormatInt(int64(id), 10) }
+
 type Channel struct {
-	BroadcasterID json.Number `json:"broadcaster_user_id"`
-	Slug          string      `json:"slug"`
-	Title         string      `json:"stream_title"`
-	Stream        *Stream     `json:"stream"`
+	BroadcasterID BroadcasterID `json:"broadcaster_user_id"`
+	Slug          string        `json:"slug"`
+	Title         string        `json:"stream_title"`
+	Stream        *Stream       `json:"stream"`
 }
 
 // Stream represents an observation, not a VOD. A nil Live means unknown;
@@ -209,7 +213,7 @@ func (c *Client) Channels(ctx context.Context, slugs []string) ([]Channel, error
 	if out.Data == nil {
 		return nil, errors.New("Kick response missing channel data")
 	}
-	seenIDs := make(map[string]bool, len(out.Data))
+	seenIDs := make(map[BroadcasterID]bool, len(out.Data))
 	for i := range out.Data {
 		row := &out.Data[i]
 		if !slugPattern.MatchString(row.Slug) {
@@ -220,12 +224,10 @@ func (c *Client) Channels(ctx context.Context, slugs []string) ([]Channel, error
 			return nil, errors.New("unexpected or duplicate Kick response channel")
 		}
 		delete(requested, row.Slug)
-		rawID := row.BroadcasterID.String()
-		id, err := strconv.ParseInt(rawID, 10, 64)
-		if err != nil || id <= 0 || strconv.FormatInt(id, 10) != rawID || seenIDs[rawID] {
+		if row.BroadcasterID <= 0 || seenIDs[row.BroadcasterID] {
 			return nil, errors.New("invalid or duplicate Kick response broadcaster ID")
 		}
-		seenIDs[rawID] = true
+		seenIDs[row.BroadcasterID] = true
 		if row.Stream != nil && row.Stream.Live != nil && *row.Stream.Live && row.Stream.Start.After(time.Now().Add(2*time.Minute)) {
 			return nil, errors.New("Kick live stream start time is in the future")
 		}

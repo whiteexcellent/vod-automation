@@ -96,6 +96,7 @@ func TestChannelsObservationBoundary(t *testing.T) {
 		{name: "duplicate conflicting slug", body: `{"data":[{"broadcaster_user_id":1,"slug":"example","stream":{"is_live":false}},{"broadcaster_user_id":2,"slug":"EXAMPLE","stream":{"is_live":true,"start_time":"2026-01-01T00:00:00Z"}}]}`, wantErr: true},
 		{name: "duplicate broadcaster", body: `{"data":[{"broadcaster_user_id":1,"slug":"example"},{"broadcaster_user_id":1,"slug":"second"}]}`, wantErr: true},
 		{name: "missing broadcaster", body: `{"data":[{"slug":"example","stream":{"is_live":false}}]}`, wantErr: true},
+		{name: "quoted broadcaster invalidates entire batch", body: `{"data":[{"broadcaster_user_id":1,"slug":"example"},{"broadcaster_user_id":"2","slug":"second"}]}`, wantErr: true},
 		{name: "zero broadcaster", body: `{"data":[{"broadcaster_user_id":0,"slug":"example"}]}`, wantErr: true},
 		{name: "negative broadcaster", body: `{"data":[{"broadcaster_user_id":-1,"slug":"example"}]}`, wantErr: true},
 		{name: "fractional broadcaster", body: `{"data":[{"broadcaster_user_id":1.5,"slug":"example"}]}`, wantErr: true},
