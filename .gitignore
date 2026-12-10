@@ -34,3 +34,12 @@ coverage.out
 core.lock
 kick-client.local.json
 kick-webhook.local.json
+*.log
+/%LOG%
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.pfx
+*.p12
+*.key
+credentials*.json
