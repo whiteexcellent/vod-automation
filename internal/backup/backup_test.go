@@ -112,7 +112,7 @@ func makeFixture(t *testing.T) fixture {
 	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version == 3 {
+	if version >= 3 {
 		mustExec(t, db, "INSERT INTO workflows(id,channel,source_id,spec,download_job_id,error,created_ms,updated_ms) VALUES(?,?,?,?,?,?,?,?)", "workflow-id", "synthetic", "source-1", payload, fmt.Sprintf("%032x", 1), secret, 123, 456)
 	}
 	media := bytes.Repeat([]byte("synthetic media bytes "), 3500)
@@ -126,9 +126,142 @@ func makeFixture(t *testing.T) fixture {
 	return fixture{root, data, filepath.Join(root, "backup.zip"), media, db}
 }
 
+func legacyQueue(t *testing.T, path string, version int) *sql.DB {
+	t.Helper()
+	ctx := context.Background()
+	db, err := openDB(ctx, path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	// v1 predates the account table and the portable backup format.
+	if err := createSchema(ctx, db, true, max(version, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if version == 1 {
+		mustExec(t, db, "DROP TABLE youtube_accounts")
+		mustExec(t, db, "PRAGMA user_version=1")
+	}
+	mustExec(t, db, "PRAGMA journal_mode=WAL")
+	mustExec(t, db, "PRAGMA wal_autocheckpoint=0")
+	mustExec(t, db, "INSERT INTO settings VALUES('paused','1')")
+	mustExec(t, db, "INSERT INTO jobs(id,kind,idem_key,payload,state,created_ms,updated_ms) VALUES(?,'media_probe','old','{}','queued',123,123)", assetID)
+	return db
+}
+
+func TestUpgradeKeepsVerifiedPreMigrationSnapshot(t *testing.T) {
+	for _, version := range []int{1, 2, 3} {
+		t.Run(fmt.Sprint(version), func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "studio.sqlite")
+			// Keep the writer open so committed WAL pages are present during the snapshot.
+			legacyQueue(t, path, version)
+			s, err := jobs.Open(ctx, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			j, err := s.Get(ctx, assetID)
+			s.Close()
+			if err != nil || j.Priority != 0 || j.NotBefore != nil || j.State != jobs.Queued {
+				t.Fatalf("upgraded job: %+v, %v", j, err)
+			}
+			s, err = jobs.Open(ctx, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Close()
+			copies, err := filepath.Glob(filepath.Join(dir, "before-schema-*", "studio.sqlite"))
+			if err != nil || len(copies) != 1 {
+				t.Fatalf("snapshots %v, %v", copies, err)
+			}
+			copyDB, err := openDB(ctx, copies[0], true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer copyDB.Close()
+			var original, count int
+			if err := copyDB.QueryRow("PRAGMA user_version").Scan(&original); err != nil || original != version {
+				t.Fatalf("previous schema %d, %v", original, err)
+			}
+			if err := copyDB.QueryRow("SELECT count(*) FROM jobs WHERE id=? AND state='queued'", assetID).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("original job: %d, %v", count, err)
+			}
+		})
+	}
+}
+
+func TestFailedScheduleMigrationRollsBack(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "studio.sqlite")
+	db := legacyQueue(t, path, 3)
+	// Fail index creation after both ALTER TABLE statements have run.
+	mustExec(t, db, "CREATE INDEX jobs_dispatch ON jobs(state)")
+	if store, err := jobs.Open(ctx, path); err == nil {
+		store.Close()
+		t.Fatal("expected schema migration to fail")
+	}
+	var version, added, count int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 3 {
+		t.Fatalf("version after rollback %d: %v", version, err)
+	}
+	if err := db.QueryRow("SELECT count(*) FROM pragma_table_info('jobs') WHERE name IN ('priority','not_before_ms')").Scan(&added); err != nil || added != 0 {
+		t.Fatalf("partially migrated columns %d: %v", added, err)
+	}
+	if err := db.QueryRow("SELECT count(*) FROM jobs WHERE id=? AND state='queued' AND idem_key='old'", assetID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("job after rollback %d: %v", count, err)
+	}
+	mustExec(t, db, "DROP INDEX jobs_dispatch")
+	s, err := jobs.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if j, err := s.Get(ctx, assetID); err != nil || j.Priority != 0 || j.NotBefore != nil {
+		t.Fatalf("retried migration: %+v, %v", j, err)
+	}
+}
+
+func TestLegacyQueueArchiveRestoresIntoCurrentCore(t *testing.T) {
+	for _, version := range []int{2, 3} {
+		t.Run(fmt.Sprint(version), func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			data := filepath.Join(root, "old")
+			mustMkdir(t, data)
+			mustMkdir(t, filepath.Join(data, "media"))
+			db := legacyQueue(t, filepath.Join(data, "studio.sqlite"), version)
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			archive := filepath.Join(root, "old.zip")
+			if _, err := Backup(ctx, data, archive); err != nil {
+				t.Fatal(err)
+			}
+			dest := filepath.Join(root, "restored")
+			if _, err := Restore(ctx, archive, dest); err != nil {
+				t.Fatal(err)
+			}
+			s, err := jobs.Open(ctx, filepath.Join(dest, "studio.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			j, err := s.Get(ctx, assetID)
+			if err != nil || j.State != jobs.NeedsReview || j.Priority != 0 || j.NotBefore != nil {
+				t.Fatalf("restored job %+v: %v", j, err)
+			}
+			if paused, err := s.Paused(ctx); err != nil || !paused {
+				t.Fatalf("restored pause %t: %v", paused, err)
+			}
+		})
+	}
+}
+
 func TestBackupVerifyRestoreWALAndRedaction(t *testing.T) {
 	ctx := context.Background()
 	f := makeFixture(t)
+	mustExec(t, f.db, "UPDATE jobs SET priority=1,not_before_ms=1893456000000")
 	studio := filepath.Join(f.data, "studio.sqlite")
 	wal := studio + "-wal"
 	baseBytes := mustRead(t, studio)
@@ -148,7 +281,7 @@ func TestBackupVerifyRestoreWALAndRedaction(t *testing.T) {
 	if err = f.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version == 3 && m.Redactions.Workflows != 1 {
+	if version >= 3 && m.Redactions.Workflows != 1 {
 		t.Fatalf("workflow omitted count %+v", m.Redactions)
 	}
 	if !bytes.Equal(baseBytes, mustRead(t, studio)) || !bytes.Equal(walBytes, mustRead(t, wal)) {
@@ -187,6 +320,11 @@ func TestBackupVerifyRestoreWALAndRedaction(t *testing.T) {
 	}
 	var state, payload, paused, profileJSON, project string
 	var accounts int
+	var priority int
+	var notBefore int64
+	if err = db.QueryRow("SELECT priority,not_before_ms FROM jobs WHERE id=?", fmt.Sprintf("%032x", 2)).Scan(&priority, &notBefore); err != nil || priority != 1 || notBefore != 1893456000000 {
+		t.Fatalf("restored schedule %d %d: %v", priority, notBefore, err)
+	}
 	if err = db.QueryRow("SELECT state,payload FROM jobs WHERE id=?", fmt.Sprintf("%032x", 2)).Scan(&state, &payload); err != nil || state != "needs_review" || payload != "{}" {
 		t.Fatalf("unsafe restored running job %q %q %v", state, payload, err)
 	}

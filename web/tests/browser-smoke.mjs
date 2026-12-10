@@ -166,8 +166,25 @@ try {
   // Browser screenshot uses only synthetic content.
   const shot = await command('Page.captureScreenshot', { format: 'png' })
   await writeFile(join(work,'studio-smoke.png'), Buffer.from(shot.data,'base64'))
+  await evaluate("[...document.querySelectorAll('summary')].find(el => el.textContent.includes('Schedule next local job')).click()")
+  const tomorrow = new Date(Date.now() + 86400000)
+  const localStart = new Date(tomorrow.getTime() - tomorrow.getTimezoneOffset() * 60000).toISOString().slice(0,16)
+  await input('Priority', '1', 'change')
+  await input('Earliest start (local time)', localStart)
   await click('Queue MP4 export')
   await ui("document.body.innerText.includes('Task queue')", 'export queued')
+  const scheduled = await waitFor(async () => (await json(base + '/jobs')).items.find(j => j.kind === 'media_export' && j.state === 'queued'), 'scheduled export')
+  assert.equal(scheduled.priority, 1)
+  assert.equal(Date.parse(scheduled.not_before), new Date(localStart).getTime())
+  await click('Edit schedule')
+  await input('Priority', '-1', 'change')
+  await input('Earliest start (local time)', '')
+  await click('Save schedule')
+  await waitFor(async () => {
+    const job = await json(base + '/jobs/' + scheduled.id)
+    return job.priority === -1 && !job.not_before
+  }, 'edited dispatch settings')
+  console.log('PASS scheduled a local export from the editor and released the same queued job from the browser')
   const exportJob = await waitFor(async () => {
     const jobs = (await json(base + '/jobs')).items
     const job = jobs.find(x => x.kind === 'media_export')
@@ -183,6 +200,7 @@ try {
   await waitFor(async () => !(await json(base + '/health')).paused, 'resume')
   console.log('PASS real FFmpeg export at 60 FPS, SSE result, queue pause/resume')
   await click('Channels')
+  await ui("![...document.querySelectorAll('summary')].some(el => el.textContent.includes('Schedule next local job'))", 'workflow page hides single-job scheduling')
   await input('Channel name or URL','studio_smoke')
   await click('Add channel')
   await waitFor(async () => (await json(base + '/channels')).items.some(x => x.slug === 'studio_smoke'), 'channel registered')

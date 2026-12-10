@@ -19,3 +19,25 @@
 0.3.2 paket ve süreç testlerinin hash ve commit kayıtları [aday raporunda](VALIDATION-0.3.2.md) bulunur.
 
 Son aday commit'i `f014f46` üzerinde kök Go paketi, iki FFmpeg ve iki performans seçeneği etkinleştirilerek `-count=1 -p 1` ile tekrar çalıştırıldı. 174 üst düzey test, alt testlerle 458 başarılı sonuç ve sıfır hata kaydedildi. Windows bu kullanıcıya dosya sembolik bağlantısı oluşturma yetkisi vermediği için `TestUnsafeInputPaths/file-symlink` atlandı. Kök ve desktop vet, desktop production testleri, 14 tarayıcı kontrolü ve 6 paket aracı testi geçti. Paket derlemesinde 41 web testi tekrar geçti. Kanıt dosyaları aynı kayıt dizinindeki `final-go-test.jsonl` ve `final-browser.txt`.
+
+## Kalıcı kuyruk planlaması ve şema 4
+
+10 Aralık 2026, Windows x64, `develop/v1` üzerinde 0.3.2 paketinden sonraki kaynaklar. Denemeler ayrı veri dizinlerinde çalıştırıldı.
+
+| Deney | Sonuç |
+| --- | --- |
+| Görev seçimi ve yeniden başlatma | Gelecekteki yüksek öncelikli görev bekledi. Hazır görevler öncelik sırasıyla alındı. Yeniden açılan kuyruk zaman ve önceliği korudu. Eski planla ve iş başladıktan sonra yapılan düzenleme reddedildi. |
+| Şema yükseltmesi | Şema 1, 2 ve 3 için işlemden önce alınan kopya, WAL içindeki kaydı ve eski sürüm numarasını korudu. İndeks oluşturma adımında tetiklenen hata iki yeni sütunu da geri aldı. Sorun giderilince aynı görev yükseltildi. |
+| Eski ZIP ve medya | Şema 2 ve 3 ZIP testleri geçti. Ayrıca paketlenmiş 0.3.2 Core ve bakım aracıyla oluşturulan gerçek ZIP, yeni araçla doğrulanıp geri yüklendi. Medya SHA-256 değeri eşleşti, kuyruk duraklatıldı ve eski görev incelemeye alındı. Ayrı yerinde yükseltmede aynı iş kimliği ve milisaniyeli tarih süreç yeniden başlatıldıktan sonra korundu. |
+| Arayüz | 43 web testi, 15 tarayıcı kontrolü ve 6 paket aracı testi geçti. Svelte kontrolünde 0 hata ve 0 uyarı çıktı. Tarayıcıda ileri tarihli dışa aktarım oluşturuldu, aynı işin planı değiştirildi ve gerçek FFmpeg çıktısı 60 FPS olarak doğrulandı. |
+| Go | Dört isteğe bağlı FFmpeg/performans seçeneği açıkken 180 üst düzey test dahil 469 sonuç başarılı. Windows dosya sembolik bağlantısı yetkisi nedeniyle bir alt test atlandı. |
+
+Görev alma ölçümünde `go test ./internal/jobs -run '^$' -bench '^BenchmarkScheduledDispatch$' -benchtime=25x -count=1` kullanıldı. Her ölçümde ileri tarihli yüksek öncelikli birikim arasından bir hazır görev alındı. Milisaniye değerleri 25 işlemin ortalamasıdır.
+
+| Kuyruktaki ileri tarihli görev | Önce (ms) | Sonra (ms) |
+| ---: | ---: | ---: |
+| 1.000 | 1,79 | 1,69 |
+| 10.000 | 3,83 | 1,70 |
+| 100.000 | 55,27 | 2,67 |
+
+SQLite sorgu planında `jobs_dispatch` hem öncelik hem zaman aralığı üzerinden aranır. `TestDispatchIndexBoundsIncludeEligibilityTime` bu iki koşulu ve ek sıralama gerekmemesini kontrol eder. Yerel kayıtlar `.cache/p0-schedule-3f6955f4ad6e4c7a9df8ec63ef7f8f0b/` altındaki `go-test.jsonl`, `browser.txt` ve `legacy.txt` dosyalarındadır.

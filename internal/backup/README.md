@@ -23,7 +23,7 @@ when launching Core; it does not change the current data directory or settings.
 
 ## Included and excluded data
 
-- Studio SQLite schema 2 or 3 and, if present, the known chat SQLite schema
+- Studio SQLite schemas 2, 3 and 4 and, if present, the known chat SQLite schema
   (user_version 0). Unknown schemas are rejected. Missing Studio is an error;
   missing chat is recorded by its absence and never created in the source.
 - Channel records, project documents and user chat/stream data are preserved.

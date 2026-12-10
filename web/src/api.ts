@@ -7,7 +7,8 @@ export interface Asset { id: string; name: string; bytes: number; sha256: string
 export interface Channel { id: string; platform: string; slug: string; created_at: string }
 export interface Project { id: string; name: string; document: unknown; revision: number; created_at: string; updated_at: string }
 export type JobState = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled' | 'needs_review' | 'waiting_space'
-export interface Job { id: string; kind: string; state: JobState; progress: number; attempts: number; payload: unknown; result?: unknown; error?: string; cancel_requested: boolean; created_at: string; updated_at: string }
+export interface JobSchedule { priority: number; not_before?: string | null }
+export interface Job extends JobSchedule { id: string; kind: string; state: JobState; progress: number; attempts: number; payload: unknown; result?: unknown; error?: string; cancel_requested: boolean; created_at: string; updated_at: string }
 export interface Storage { free_bytes: number; reserve_bytes: number; max_import_bytes: number }
 export interface YouTubeAccount { id:string;label:string;channel_id:string;created_at:string }
 export interface Workflow {id:string;spec:{channel:string;source_id:string;source_title:string;name:string;account_id?:string};download_job_id:string;upload_job_id?:string;download_state:JobState;upload_state?:JobState;canceled:boolean;error?:string;created_at:string;updated_at:string}
@@ -57,8 +58,9 @@ export const api = {
   createProject: (name: string, document: unknown) => request<Project>('/projects', 'POST', { name, document }),
   saveProject: (id: string, name: string, document: unknown, revision: number) =>
     request<Project>(`/projects/${idPath(id)}`, 'PUT', { name, document, revision }),
-  createJob: (kind: string, key: string, payload: unknown) =>
-    request<Job>('/jobs', 'POST', { kind, idempotency_key: key, payload }),
+  createJob: (kind: string, key: string, payload: unknown, schedule?: JobSchedule) =>
+    request<Job>('/jobs', 'POST', { kind, idempotency_key: key, payload, ...schedule }),
+  setJobSchedule: (id: string, schedule: JobSchedule, expected: JobSchedule) => request<Job>(`/jobs/${idPath(id)}/schedule`, 'PUT', { ...schedule, expected }),
   cancelJob: (id: string) => request<Job>(`/jobs/${idPath(id)}/cancel`, 'POST'),
   resumeJob: (id: string) => request<Job>(`/jobs/${idPath(id)}/resume`, 'POST'),
   pause: (paused: boolean) => request<{ paused: boolean }>(`/automation/${paused ? 'pause' : 'resume'}`, 'POST'),

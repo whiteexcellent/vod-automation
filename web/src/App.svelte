@@ -11,6 +11,8 @@
   import CompositionPanel from './CompositionPanel.svelte'
   import WorkflowPanel from './WorkflowPanel.svelte'
   import RemotePanel from './RemotePanel.svelte'
+  import JobScheduleFields from './JobScheduleFields.svelte'
+  import { localInput, scheduledInstant } from './job-schedule'
   import { isCompositionProject } from './composition'
   import { validHLS } from './extra-jobs'
 
@@ -533,15 +535,53 @@
   let submitting = $state(false)
   let automationBusy = $state(false)
   let canceling = $state<string[]>([])
+  let nextPriority = $state(0)
+  let nextTime = $state('')
+  let nextTimeValid = $state(true)
+  let editingSchedule = $state('')
+  let editPriority = $state(0)
+  let editTime = $state('')
+  let editTimeValid = $state(true)
+  let originalTime = $state<string | undefined>()
+  let originalPriority = $state(0)
+  const priorityLabel = (v: number) => v === 1 ? t('High', 'Yüksek') : v === -1 ? t('Low', 'Düşük') : t('Normal', 'Normal')
+  function scheduleError(err: unknown) {
+    return err instanceof RangeError ? t('Choose a valid local date and time.', 'Geçerli bir yerel tarih ve saat seçin.') : message(err)
+  }
+  function editSchedule(job: Job) {
+    editingSchedule = job.id
+    editPriority = job.priority
+    originalPriority = job.priority
+    originalTime = job.not_before ?? undefined
+    editTime = localInput(originalTime)
+    editTimeValid = true
+  }
+  async function saveSchedule(job: Job) {
+    if (!can('job_queue') || !editTimeValid || job.state !== 'queued' || canceling.includes(job.id)) return
+    canceling = [...canceling, job.id]
+    try {
+      updateJobs([await api.setJobSchedule(job.id, { priority: editPriority, not_before: scheduledInstant(editTime, originalTime) }, { priority: originalPriority, not_before: originalTime })])
+      editingSchedule = ''
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        editingSchedule = ''
+        tell(t('The job changed. Review the current schedule.', 'İş değişti. Güncel planı kontrol edin.'), true)
+      } else tell(scheduleError(err), true)
+    }
+    finally { canceling = canceling.filter(id => id !== job.id); scheduleRefresh() }
+  }
   const pendingKeys = new Map<string, string>()
   async function submit(kind: 'media_probe' | 'media_export' | 'media_download' | 'media_hls_download' | 'chat_overlay' | 'youtube_upload' | 'youtube_metadata' | 'youtube_thumbnail' | 'composition_export' | 'youtube_playlist_add', payload: unknown) {
     if (submitting || !can(kind)) return
+    if (!nextTimeValid) { tell(t('Complete or clear the earliest start time.', 'Başlangıç saatini tamamlayın veya temizleyin.'), true); return }
     submitting = true
     const key = JSON.stringify({ kind, payload })
     const idem = pendingKeys.get(key) || newID()
     pendingKeys.set(key, idem)
     try {
-      const job = await api.createJob(kind, idem, payload)
+      const job = await api.createJob(kind, idem, payload, { priority: nextPriority, not_before: scheduledInstant(nextTime) })
+      nextPriority = 0
+      nextTime = ''
       pendingKeys.delete(key)
       updateJobs([job]); navigate('queue')
       tell(t('Task added to the queue.', 'İş kuyruğa eklendi.'))
@@ -549,7 +589,7 @@
     } catch (error) {
       // Keep the key after ambiguous network/5xx failures to avoid duplicate jobs.
       if (error instanceof ApiError && error.status >= 400 && error.status < 500) pendingKeys.delete(key)
-      tell(message(error), true)
+      tell(scheduleError(error), true)
       scheduleRefresh()
     } finally { submitting = false }
   }
@@ -765,6 +805,12 @@
 </header>
 
 <main>
+  {#if can('job_queue') && ['studio', 'composition', 'chat', 'youtube'].includes(section)}
+    <details class="panel">
+      <summary>{t('Schedule next local job', 'Sonraki yerel işi planla')}{nextTime || nextPriority ? ' · ' + priorityLabel(nextPriority) + (nextTime ? ' · ' + nextTime.replace('T', ' ') : '') : ''}</summary>
+      <JobScheduleFields {lang} bind:priority={nextPriority} bind:localTime={nextTime} bind:valid={nextTimeValid} disabled={submitting} />
+    </details>
+  {/if}
   {#if demo}
     <div class="banner demo">{t('Offline demo: sample timeline only. No real media, queue submissions, project writes, or connected accounts.', 'Çevrimdışı demo: yalnızca örnek kurgu. Gerçek medya, kuyruk işlemi, proje kaydı veya bağlı hesap kullanılmaz.')}</div>
   {:else if connectionWarning}
@@ -923,6 +969,16 @@
           {@const overlayStats = job.kind === 'chat_overlay' ? (job.result as {chat?: {rendered?: number; seen?: number; skipped?: number; replaced?: number; text_truncated?: number}; coverage_complete?: boolean} | null) : null}
           <article class="job-row"><div class="job-main"><div><strong>{jobLabel(job.kind)}</strong><small>{job.id.slice(0,8)} · {dateLabel(job.created_at)}</small></div><span class="status-pill" data-state={job.state}>{job.cancel_requested && job.state === 'running' ? t('Cancel requested', 'İptal istendi') : statusLabel(job.state)}</span></div>
             <div class="job-progress"><progress value={job.progress} max="100"></progress><span>{job.progress}%</span>{#if cancelEligible(job)}<button class="secondary" disabled={!can('job_queue') || canceling.includes(job.id)} onclick={() => cancelJob(job)}>{t('Cancel', 'İptal')}</button>{/if}{#if resumeEligible(job)}<button class="secondary" disabled={!can(job.kind) || canceling.includes(job.id)} onclick={() => resumeJob(job)}>{job.state === 'needs_review' ? (job.kind === 'youtube_upload' ? t('Resume checkpoint', 'Kontrol noktasından sürdür') : t('Verify local file', 'Yerel dosyayı doğrula')) : t('Resume', 'Sürdür')}</button>{/if}</div>
+            {#if job.state === 'queued'}
+              {#if editingSchedule === job.id}
+                <JobScheduleFields {lang} bind:priority={editPriority} bind:localTime={editTime} bind:valid={editTimeValid} disabled={canceling.includes(job.id)} />
+                <button class="secondary" disabled={!can('job_queue') || !editTimeValid || canceling.includes(job.id)} onclick={() => saveSchedule(job)}>{t('Save schedule', 'Planı kaydet')}</button>
+                <button class="quiet" disabled={canceling.includes(job.id)} onclick={() => editingSchedule = ''}>{t('Discard changes', 'Değişiklikleri bırak')}</button>
+              {:else}
+                <small>{t('Priority', 'Öncelik')} · {priorityLabel(job.priority)}{job.not_before ? ' · ' + t('Earliest start', 'En erken başlangıç') + ' ' + dateLabel(job.not_before) : ''}</small>
+                <button class="secondary" disabled={!can('job_queue') || canceling.length > 0} onclick={() => editSchedule(job)}>{t('Edit schedule', 'Planı düzenle')}</button>
+              {/if}
+            {/if}
             {#if job.error}<p class="hint error-text">{job.error}</p>{/if}
             {#if media}<p class="result">{summarizeMedia(media)}</p>{/if}
             {#if downloaded}<div class="job-output"><div><strong>{downloaded.asset.name}</strong><p class="hint">{summarizeMedia(downloaded.source)} · {t('Downloaded, not re-encoded', 'İndirildi, yeniden kodlanmadı')}</p></div><button class="secondary" disabled={!can('local_assets')} onclick={() => openOutput(downloaded)}>{t('Open media', 'Medyayı aç')}</button></div>{/if}

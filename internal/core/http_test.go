@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/whiteexcellent/vod-automation/internal/assets"
 	"github.com/whiteexcellent/vod-automation/internal/jobs"
@@ -81,5 +82,27 @@ func TestHTTPAndMediaArchive(t *testing.T) {
 	}
 	if w = req("POST", "/api/v1/jobs", `{"kind":"media_probe","idempotency_key":"one","payload":{}}`, host, "", "application/json", nil); w.Code != 200 {
 		t.Fatalf("idempotent create: %d %s", w.Code, w.Body.String())
+	}
+	var job jobs.Job
+	if err := json.Unmarshal(w.Body.Bytes(), &job); err != nil {
+		t.Fatal(err)
+	}
+	url := "/api/v1/jobs/" + job.ID + "/schedule"
+	for _, tc := range []struct {
+		body   string
+		status int
+	}{
+		{`{}`, 400}, {`{"priority":2}`, 400}, {`{"priority":1,"not_before":"tomorrow"}`, 400},
+		{`{"priority":1,"expected":{}}`, 400}, {`{"priority":1,"expected":{"priority":null}}`, 400},
+		{`{"priority":1,"not_before":"2035-01-01T12:00:00+03:00","expected":{"priority":0}}`, 200},
+		{`{"priority":0,"expected":{"priority":0}}`, 409},
+	} {
+		if result := req("PUT", url, tc.body, host, "", "application/json", nil); result.Code != tc.status {
+			t.Fatalf("schedule %s: %d %s", tc.body, result.Code, result.Body.String())
+		}
+	}
+	w = req("GET", "/api/v1/jobs/"+job.ID, "", host, "", "", nil)
+	if err := json.Unmarshal(w.Body.Bytes(), &job); err != nil || job.Priority != 1 || job.NotBefore == nil || job.NotBefore.Format(time.RFC3339) != "2035-01-01T09:00:00Z" {
+		t.Fatalf("stored plan: %s, %v", w.Body.String(), err)
 	}
 }

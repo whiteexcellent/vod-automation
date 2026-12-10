@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/whiteexcellent/vod-automation/internal/jobschema"
 	_ "modernc.org/sqlite"
 )
 
@@ -135,12 +136,15 @@ func openDB(ctx context.Context, path string, readOnly bool) (*sql.DB, error) {
 func createSchema(ctx context.Context, db *sql.DB, studio bool, version int) error {
 	queries := chatSchema
 	if studio {
-		if version != 2 && version != 3 {
+		if version < 2 || version > 4 {
 			return ErrDatabase
 		}
 		queries = append([]string{}, studioSchema...)
-		if version == 3 {
+		if version >= 3 {
 			queries = append(queries, workflowSchema, workflowIndex)
+		}
+		if version >= 4 {
+			queries = append(queries, jobschema.AddPriority, jobschema.AddNotBefore, jobschema.DispatchIndex, jobschema.HistoryIndex)
 		}
 		queries = append(queries, fmt.Sprintf("PRAGMA user_version=%d", version))
 	} else if version != 0 {
@@ -367,7 +371,7 @@ func snapshotDB(ctx context.Context, sourceDir, scratch, dest, name string, stud
 		if e := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM original.settings WHERE key NOT IN ('paused','resource_profile_v1')").Scan(&red.Settings); e != nil {
 			return false, red, ErrDatabase
 		}
-		if version == 3 {
+		if version >= 3 {
 			if e := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM original.workflows").Scan(&red.Workflows); e != nil {
 				return false, red, ErrDatabase
 			}
@@ -388,10 +392,14 @@ func snapshotDB(ctx context.Context, sourceDir, scratch, dest, name string, stud
 		}
 		// No raw payload, result, error, lease, or original idempotency key
 		// enters the fresh DB, even for terminal jobs.
-		if e := exec(`INSERT INTO jobs(id,kind,idem_key,payload,state,progress,attempts,error,result,created_ms,updated_ms,cancel_requested,lease_token,lease_until_ms)
+		scheduleColumns := ""
+		if version >= 4 {
+			scheduleColumns = ",priority,not_before_ms"
+		}
+		if e := exec(`INSERT INTO jobs(id,kind,idem_key,payload,state,progress,attempts,error,result,created_ms,updated_ms,cancel_requested,lease_token,lease_until_ms`+scheduleColumns+`)
 			SELECT id, CASE WHEN kind IN ('media_probe','media_export','media_download','media_hls_download','chat_overlay','youtube_upload','youtube_metadata','youtube_thumbnail','youtube_playlist_add','composition_export') THEN kind ELSE 'restored_unknown' END,
 			'restored:'||id,'{}',CASE WHEN state IN ('queued','running','waiting_space','needs_review') THEN 'needs_review' ELSE state END,
-			progress,attempts,CASE WHEN state IN ('queued','running','waiting_space','needs_review') THEN ? ELSE '' END,NULL,created_ms,updated_ms,0,'',0 FROM original.jobs`, reviewMessage); e != nil {
+			progress,attempts,CASE WHEN state IN ('queued','running','waiting_space','needs_review') THEN ? ELSE '' END,NULL,created_ms,updated_ms,0,'',0`+scheduleColumns+` FROM original.jobs`, reviewMessage); e != nil {
 			return false, red, e
 		}
 		var profileRaw string
@@ -504,7 +512,7 @@ func verifyDB(ctx context.Context, path string, studio bool, red Redactions) ([]
 			return nil, ErrDatabase
 		}
 	}
-	if version == 3 {
+	if version >= 3 {
 		if db.QueryRowContext(ctx, "SELECT COUNT(*) FROM workflows").Scan(&count) != nil || count != 0 {
 			return nil, ErrDatabase
 		}

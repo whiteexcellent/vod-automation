@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/whiteexcellent/vod-automation/internal/jobschema"
 	_ "modernc.org/sqlite"
 )
 
@@ -38,6 +39,7 @@ var (
 )
 
 type Job struct {
+	Schedule
 	ID              string          `json:"id"`
 	Kind            string          `json:"kind"`
 	State           State           `json:"state"`
@@ -56,12 +58,40 @@ type Job struct {
 }
 
 type Request struct {
+	Schedule
 	Kind    string          `json:"kind"`
 	Key     string          `json:"idempotency_key"`
 	Payload json.RawMessage `json:"payload"`
 }
 
 type Store struct{ db *sql.DB }
+
+type Schedule struct {
+	Priority  int        `json:"priority"`
+	NotBefore *time.Time `json:"not_before,omitempty"`
+}
+
+func (v Schedule) notBeforeMillis() (int64, error) {
+	if v.Priority < -1 || v.Priority > 1 {
+		return 0, ErrInvalid
+	}
+	if v.NotBefore == nil {
+		return 0, nil
+	}
+	// Round up so even a sub-millisecond timestamp is never claimed early.
+	utc := v.NotBefore.UTC()
+	if utc.Year() < 1970 || utc.Year() > 9999 {
+		return 0, ErrInvalid
+	}
+	ms := utc.UnixMilli()
+	if utc.Nanosecond()%1_000_000 != 0 {
+		ms++
+	}
+	if ms > 253402300799999 {
+		return 0, ErrInvalid
+	}
+	return ms, nil
+}
 
 func Open(ctx context.Context, path string) (*Store, error) {
 	if !filepath.IsAbs(path) {
@@ -88,7 +118,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 			return nil, err
 		}
 	}
-	if err = s.migrate(ctx); err != nil {
+	if err = s.migrate(ctx, path); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -97,7 +127,19 @@ func Open(ctx context.Context, path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) migrate(ctx context.Context) error {
+func (s *Store) migrate(ctx context.Context, path string) error {
+	var previous int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&previous); err != nil {
+		return err
+	}
+	if previous > 0 && previous < 4 {
+		if err := s.backupBeforeMigration(ctx, path, previous); err != nil {
+			return fmt.Errorf("pre-migration backup: %w", err)
+		}
+	}
+	if previous < 0 {
+		return fmt.Errorf("invalid database schema %d", previous)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -107,8 +149,8 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version > 3 {
-		return fmt.Errorf("database schema %d is newer than supported schema 3", version)
+	if version > 4 {
+		return fmt.Errorf("database schema %d is newer than supported schema 4", version)
 	}
 	if version == 0 {
 		for _, q := range []string{
@@ -154,6 +196,13 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	if version < 4 {
+		for _, q := range []string{jobschema.AddPriority, jobschema.AddNotBefore, jobschema.DispatchIndex, jobschema.HistoryIndex, "PRAGMA user_version=4"} {
+			if _, err = tx.ExecContext(ctx, q); err != nil {
+				return err
+			}
+		}
+	}
 	// Earlier builds could terminal-cancel a resumed upload that already
 	// recorded a remote identity. Preserve that evidence and restore the
 	// account deletion guard by making these rows review-only again. Rows
@@ -180,7 +229,7 @@ const uploadRetryPrefix = "upload_retry_v1:"
 const freshUploadSQL = `EXISTS(SELECT 1 FROM settings WHERE key='` + uploadRetryPrefix + `' || jobs.id AND value='fresh')`
 const ambiguousUploadMarkerSQL = `EXISTS(SELECT 1 FROM settings WHERE key='` + uploadRetryPrefix + `' || jobs.id AND value<>'fresh')`
 const knownUploadResultSQL = `(CASE WHEN json_valid(result) THEN COALESCE(json_extract(result,'$.video.id'),'')<>'' ELSE 0 END)`
-const columns = `id,kind,state,payload,progress,attempts,error,result,created_ms,updated_ms,cancel_requested,lease_token, (kind='youtube_upload' AND state IN ('queued','running','waiting_space') AND ` + freshUploadSQL + `)`
+const columns = `id,kind,state,payload,progress,attempts,error,result,created_ms,updated_ms,cancel_requested,lease_token,priority,not_before_ms, (kind='youtube_upload' AND state IN ('queued','running','waiting_space') AND ` + freshUploadSQL + `)`
 
 type scanner interface{ Scan(...any) error }
 
@@ -188,9 +237,9 @@ func scanJob(row scanner) (Job, error) {
 	var j Job
 	var payload string
 	var result sql.NullString
-	var created, updated int64
+	var created, updated, notBefore int64
 	var cancel int
-	err := row.Scan(&j.ID, &j.Kind, &j.State, &payload, &j.Progress, &j.Attempts, &j.Error, &result, &created, &updated, &cancel, &j.LeaseToken, &j.FreshUploadRetry)
+	err := row.Scan(&j.ID, &j.Kind, &j.State, &payload, &j.Progress, &j.Attempts, &j.Error, &result, &created, &updated, &cancel, &j.LeaseToken, &j.Priority, &notBefore, &j.FreshUploadRetry)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, ErrNotFound
 	}
@@ -203,6 +252,10 @@ func scanJob(row scanner) (Job, error) {
 	}
 	j.CreatedAt = time.UnixMilli(created).UTC()
 	j.UpdatedAt = time.UnixMilli(updated).UTC()
+	if notBefore != 0 {
+		utc := time.UnixMilli(notBefore).UTC()
+		j.NotBefore = &utc
+	}
 	j.CancelRequested = cancel != 0
 	return j, nil
 }
@@ -232,12 +285,16 @@ func (s *Store) Create(ctx context.Context, r Request) (Job, bool, error) {
 	if err != nil {
 		return Job{}, false, err
 	}
+	notBefore, err := r.Schedule.notBeforeMillis()
+	if err != nil {
+		return Job{}, false, err
+	}
 	id, err := randomID()
 	if err != nil {
 		return Job{}, false, err
 	}
 	now := time.Now().UnixMilli()
-	res, err := s.db.ExecContext(ctx, `INSERT INTO jobs(id,kind,idem_key,payload,state,created_ms,updated_ms) VALUES(?,?,?,?,'queued',?,?) ON CONFLICT(idem_key) DO NOTHING`, id, r.Kind, r.Key, payload, now, now)
+	res, err := s.db.ExecContext(ctx, `INSERT INTO jobs(id,kind,idem_key,payload,state,created_ms,updated_ms,priority,not_before_ms) VALUES(?,?,?,?,'queued',?,?,?,?) ON CONFLICT(idem_key) DO NOTHING`, id, r.Kind, r.Key, payload, now, now, r.Priority, notBefore)
 	if err != nil {
 		return Job{}, false, err
 	}
@@ -253,6 +310,35 @@ func (s *Store) Create(ctx context.Context, r Request) (Job, bool, error) {
 		return Job{}, false, ErrConflict
 	}
 	return j, n == 1, nil
+}
+
+// SetSchedule and Claim compete in the same SQLite write transaction order.
+// An already claimed job cannot have its dispatch settings changed.
+func (s *Store) SetSchedule(ctx context.Context, id string, schedule Schedule, expected *Schedule) (Job, error) {
+	notBefore, err := schedule.notBeforeMillis()
+	if err != nil {
+		return Job{}, err
+	}
+	query := `UPDATE jobs SET priority=?,not_before_ms=?,
+		updated_ms=MAX(updated_ms,CAST(unixepoch('subsec')*1000 AS INTEGER))
+		WHERE id=? AND state='queued'`
+	args := []any{schedule.Priority, notBefore, id}
+	if expected != nil {
+		previous, err := expected.notBeforeMillis()
+		if err != nil {
+			return Job{}, err
+		}
+		query += " AND priority=? AND not_before_ms=?"
+		args = append(args, expected.Priority, previous)
+	}
+	job, err := scanJob(s.db.QueryRowContext(ctx, query+" RETURNING "+columns, args...))
+	if errors.Is(err, ErrNotFound) {
+		if _, lookupErr := s.Get(ctx, id); lookupErr != nil {
+			return Job{}, lookupErr
+		}
+		return Job{}, ErrConflict
+	}
+	return job, err
 }
 
 func (s *Store) Get(ctx context.Context, id string) (Job, error) {
@@ -314,6 +400,12 @@ func (s *Store) SetPaused(ctx context.Context, paused bool) error {
 	return err
 }
 
+// Keep the database clock as an uncast numeric expression. An INTEGER cast on
+// its result prevents SQLite from using the time range of the expression index.
+const nextDueJob = `(SELECT id FROM jobs INDEXED BY jobs_dispatch WHERE state='queued' AND priority=?
+	AND max(created_ms,not_before_ms)<=unixepoch('subsec')*1000
+	ORDER BY max(created_ms,not_before_ms),created_ms,id LIMIT 1)`
+
 // Claim is a single atomic write, also across multiple core processes. At most
 // one job can run in this database; no job starts while paused.
 func (s *Store) Claim(ctx context.Context, lease time.Duration) (Job, error) {
@@ -324,12 +416,14 @@ func (s *Store) Claim(ctx context.Context, lease time.Duration) (Job, error) {
 	if err != nil {
 		return Job{}, err
 	}
+	// At most three index seeks, including when every high priority job is
+	// scheduled far into the future. Equal priorities use eligibility time.
 	return scanJob(s.db.QueryRowContext(ctx, `UPDATE jobs SET state='running',attempts=attempts+1,lease_token=?,
         lease_until_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)+?,updated_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)
-        WHERE id=(SELECT id FROM jobs WHERE state='queued' ORDER BY created_ms,id LIMIT 1)
+        WHERE id=coalesce(`+nextDueJob+`,`+nextDueJob+`,`+nextDueJob+`)
         AND state='queued' AND NOT EXISTS(SELECT 1 FROM jobs WHERE state='running')
         AND (SELECT value FROM settings WHERE key='paused')='0'
-        RETURNING `+columns, token, lease.Milliseconds()))
+        RETURNING `+columns, token, lease.Milliseconds(), 1, 0, -1))
 }
 
 // Heartbeat fails once a lease expires; old owners can no longer complete.

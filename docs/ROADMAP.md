@@ -15,7 +15,7 @@ Yerel 0.3.1 kaynakları eaa0047 ile korundu. İlgili kaynaklar `repo, docs`. Ba�
 
 ## V1-4 · Görev motoru ve otomasyon altyapısının tamamlanması
 
-Kalıcı kuyruk var. Öncelik, zamanlama ve görev bağımlılıkları açık. İlgili kaynaklar `internal/jobs, internal/core`. Bağımlı olduğu bölümler 3, 15.
+Kuyrukta düşük, normal ve yüksek öncelik ile en erken başlangıç zamanı kalıcıdır. Bekleyen görevlerin planı arayüzden değiştirilebilir. Şema yükseltme ve eski yedekten dönüş deneyleri [test matrisinde](TEST-MATRIX.md) yer alır. Genel görev bağımlılıkları, kanal bazlı kuyruk ve görev bazlı zaman aşımı açık. İlgili kaynaklar `internal/jobs, internal/core`. Bağımlı olduğu bölümler 3, 15.
 
 | İş | Kapsam | Durum |
 | --- | --- | --- |

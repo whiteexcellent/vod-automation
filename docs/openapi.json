@@ -120,6 +120,7 @@
         }
       },
       "post": {
+        "description": "Initial dispatch settings are applied atomically. Replaying the same idempotency key and job payload returns the existing job with its current schedule.",
         "summary": "Create idempotent job",
         "requestBody": {
           "required": true,
@@ -220,6 +221,80 @@
           },
           "default": {
             "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/jobs/{id}/schedule": {
+      "put": {
+        "summary": "Replace the dispatch settings of a queued job",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        },
+        "description": "Omit or clear not_before to permit immediate dispatch. If expected is supplied, the stored priority and time must still match it. A claimed job or stale schedule returns 409.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "priority": {
+                    "$ref": "#/components/schemas/JobPriority"
+                  },
+                  "not_before": {
+                    "$ref": "#/components/schemas/JobNotBefore"
+                  },
+                  "expected": {
+                    "$ref": "#/components/schemas/JobSchedule"
+                  }
+                },
+                "required": [
+                  "priority"
+                ],
+                "additionalProperties": false
+              }
+            }
           }
         }
       }
@@ -2370,9 +2445,44 @@
         "required": ["account", "status", "busy", "verified_at"],
         "additionalProperties": false
       },
+      "JobPriority": {
+        "type": "integer",
+        "enum": [
+          -1,
+          0,
+          1
+        ],
+        "default": 0,
+        "description": "Low, normal or high. Within each priority, due jobs run in order of eligibility (the later of creation time and earliest start), then creation time and job ID."
+      },
+      "JobNotBefore": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "format": "date-time",
+        "description": "Earliest dispatch time. The service stores UTC milliseconds, rounding up. A null value makes the job immediately eligible."
+      },
+      "JobSchedule": {
+        "type": "object",
+        "properties": {
+          "priority": {
+            "$ref": "#/components/schemas/JobPriority"
+          },
+          "not_before": {
+            "$ref": "#/components/schemas/JobNotBefore"
+          }
+        },
+        "required": [
+          "priority"
+        ],
+        "additionalProperties": false
+      },
       "Job": {
         "type": "object",
         "properties": {
+          "priority": {"$ref": "#/components/schemas/JobPriority"},
+          "not_before": {"$ref": "#/components/schemas/JobNotBefore"},
           "id": {
             "type": "string"
           },
@@ -2418,6 +2528,7 @@
           }
         },
         "required": [
+          "priority",
           "id",
           "kind",
           "state",
@@ -2542,6 +2653,8 @@
           {
             "type": "object",
             "properties": {
+              "priority": {"$ref": "#/components/schemas/JobPriority"},
+              "not_before": {"$ref": "#/components/schemas/JobNotBefore"},
               "kind": {
                 "const": "media_probe"
               },
@@ -2573,6 +2686,8 @@
           {
             "type": "object",
             "properties": {
+              "priority": {"$ref": "#/components/schemas/JobPriority"},
+              "not_before": {"$ref": "#/components/schemas/JobNotBefore"},
               "kind": {
                 "const": "media_export"
               },
@@ -2634,6 +2749,8 @@
           {
             "type": "object",
             "properties": {
+              "priority": {"$ref": "#/components/schemas/JobPriority"},
+              "not_before": {"$ref": "#/components/schemas/JobNotBefore"},
               "kind": {
                 "const": "media_download"
               },
@@ -2675,6 +2792,8 @@
           {
             "type": "object",
             "properties": {
+              "priority": {"$ref": "#/components/schemas/JobPriority"},
+              "not_before": {"$ref": "#/components/schemas/JobNotBefore"},
               "kind": {
                 "const": "media_hls_download"
               },
@@ -2716,6 +2835,8 @@
           {
             "type": "object",
             "properties": {
+              "priority": {"$ref": "#/components/schemas/JobPriority"},
+              "not_before": {"$ref": "#/components/schemas/JobNotBefore"},
               "kind": {
                 "const": "chat_overlay"
               },
@@ -2855,6 +2976,8 @@
           {
             "type": "object",
             "properties": {
+              "priority": {"$ref": "#/components/schemas/JobPriority"},
+              "not_before": {"$ref": "#/components/schemas/JobNotBefore"},
               "kind": {
                 "const": "youtube_upload"
               },
@@ -2933,6 +3056,8 @@
           {
             "type": "object",
             "properties": {
+              "priority": {"$ref": "#/components/schemas/JobPriority"},
+              "not_before": {"$ref": "#/components/schemas/JobNotBefore"},
               "kind": {
                 "const": "youtube_metadata"
               },
@@ -2983,6 +3108,8 @@
           {
             "type": "object",
             "properties": {
+              "priority": {"$ref": "#/components/schemas/JobPriority"},
+              "not_before": {"$ref": "#/components/schemas/JobNotBefore"},
               "kind": {
                 "const": "youtube_thumbnail"
               },
@@ -3022,6 +3149,8 @@
           {
             "type": "object",
             "properties": {
+              "priority": {"$ref": "#/components/schemas/JobPriority"},
+              "not_before": {"$ref": "#/components/schemas/JobNotBefore"},
               "kind": {
                 "const": "composition_export"
               },
@@ -3056,6 +3185,8 @@
           {
             "type": "object",
             "properties": {
+              "priority": {"$ref": "#/components/schemas/JobPriority"},
+              "not_before": {"$ref": "#/components/schemas/JobNotBefore"},
               "kind": {
                 "const": "youtube_playlist_add"
               },

@@ -60,6 +60,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/jobs", s.createJob)
 	mux.HandleFunc("GET /api/v1/jobs/{id}", s.getJob)
 	mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.cancelJob)
+	mux.HandleFunc("PUT /api/v1/jobs/{id}/schedule", s.setJobSchedule)
 	mux.HandleFunc("POST /api/v1/jobs/{id}/resume", s.resumeJob)
 	mux.HandleFunc("POST /api/v1/automation/pause", func(w http.ResponseWriter, r *http.Request) { s.pause(w, r, true) })
 	mux.HandleFunc("POST /api/v1/automation/resume", func(w http.ResponseWriter, r *http.Request) { s.pause(w, r, false) })
@@ -283,6 +284,36 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonResponse(w, 200, j)
 }
+func (s *Server) setJobSchedule(w http.ResponseWriter, r *http.Request) {
+	type scheduleInput struct {
+		Priority  *int       `json:"priority"`
+		NotBefore *time.Time `json:"not_before"`
+	}
+	var input struct {
+		scheduleInput
+		Expected *scheduleInput `json:"expected"`
+	}
+	if err := readJSON(w, r, &input); err != nil || input.Priority == nil {
+		s.failure(w, jobs.ErrInvalid)
+		return
+	}
+	var expected *jobs.Schedule
+	if input.Expected != nil {
+		if input.Expected.Priority == nil {
+			s.failure(w, jobs.ErrInvalid)
+			return
+		}
+		expected = &jobs.Schedule{Priority: *input.Expected.Priority, NotBefore: input.Expected.NotBefore}
+	}
+	j, err := s.Store.SetSchedule(r.Context(), r.PathValue("id"), jobs.Schedule{Priority: *input.Priority, NotBefore: input.NotBefore}, expected)
+	if err != nil {
+		s.failure(w, err)
+		return
+	}
+	s.Bus.Publish(jobs.Event{Type: "job", ID: j.ID, State: j.State})
+	jsonResponse(w, 200, j)
+}
+
 func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 	j, err := s.Store.Cancel(r.Context(), r.PathValue("id"))
 	if err != nil {
