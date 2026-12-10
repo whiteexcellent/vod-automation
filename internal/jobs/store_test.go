@@ -178,6 +178,67 @@ func TestConcurrentClaimAndRestart(t *testing.T) {
 	}
 }
 
+func TestLeaseExpiryWhileWaitingForDatabase(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s := testStore(t)
+	_, _, err := s.Create(ctx, request("lease-contention"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := s.Claim(ctx, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the store's only connection so every operation is submitted
+	// under a live lease but cannot execute until that lease has expired.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var expiry int64
+	if err = conn.QueryRowContext(ctx, "SELECT lease_until_ms FROM jobs WHERE id=?", j.ID).Scan(&expiry); err != nil {
+		t.Fatal(err)
+	}
+	operations := map[string]func() error{
+		"heartbeat": func() error { _, err := s.Heartbeat(ctx, j.ID, j.LeaseToken, time.Minute); return err },
+		"success":   func() error { return s.Finish(ctx, j.ID, j.LeaseToken, Succeeded, nil, "") },
+		"failure":   func() error { return s.Finish(ctx, j.ID, j.LeaseToken, Failed, nil, "") },
+	}
+	type outcome struct {
+		name string
+		err  error
+	}
+	results := make(chan outcome, len(operations))
+	waiters := s.db.Stats().WaitCount + int64(len(operations))
+	for name, operation := range operations {
+		go func() {
+			results <- outcome{name, operation()}
+		}()
+	}
+	for s.db.Stats().WaitCount < waiters && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	if time.Now().UnixMilli() >= expiry || ctx.Err() != nil {
+		t.Fatal("operations did not reach database before lease expiry")
+	}
+	time.Sleep(time.Until(time.UnixMilli(expiry).Add(5 * time.Millisecond)))
+	if err = conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range operations {
+		result := <-results
+		if !errors.Is(result.err, ErrLeaseLost) {
+			t.Errorf("%s after expiry returned %v", result.name, result.err)
+		}
+	}
+	if n, err := s.RecoverExpired(ctx); n != 1 || err != nil {
+		t.Fatalf("expired task recovery: count=%d error=%v", n, err)
+	}
+}
+
 func TestProjectRevisionAndChannelDedup(t *testing.T) {
 	ctx := context.Background()
 	s := testStore(t)

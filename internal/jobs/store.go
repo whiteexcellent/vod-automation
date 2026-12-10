@@ -324,19 +324,24 @@ func (s *Store) Claim(ctx context.Context, lease time.Duration) (Job, error) {
 	if err != nil {
 		return Job{}, err
 	}
-	now := time.Now()
-	return scanJob(s.db.QueryRowContext(ctx, `UPDATE jobs SET state='running',attempts=attempts+1,lease_token=?,lease_until_ms=?,updated_ms=?
+	return scanJob(s.db.QueryRowContext(ctx, `UPDATE jobs SET state='running',attempts=attempts+1,lease_token=?,
+        lease_until_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)+?,updated_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)
         WHERE id=(SELECT id FROM jobs WHERE state='queued' ORDER BY created_ms,id LIMIT 1)
         AND state='queued' AND NOT EXISTS(SELECT 1 FROM jobs WHERE state='running')
         AND (SELECT value FROM settings WHERE key='paused')='0'
-        RETURNING `+columns, token, now.Add(lease).UnixMilli(), now.UnixMilli()))
+        RETURNING `+columns, token, lease.Milliseconds()))
 }
 
 // Heartbeat fails once a lease expires; old owners can no longer complete.
 func (s *Store) Heartbeat(ctx context.Context, id, token string, lease time.Duration) (bool, error) {
-	now := time.Now()
+	if lease < time.Second {
+		return false, ErrInvalid
+	}
 	var cancel int
-	err := s.db.QueryRowContext(ctx, `UPDATE jobs SET lease_until_ms=?,updated_ms=? WHERE id=? AND state='running' AND lease_token=? AND lease_until_ms>? RETURNING cancel_requested`, now.Add(lease).UnixMilli(), now.UnixMilli(), id, token, now.UnixMilli()).Scan(&cancel)
+	err := s.db.QueryRowContext(ctx, `UPDATE jobs SET lease_until_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)+?,
+        updated_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)
+        WHERE id=? AND state='running' AND lease_token=? AND lease_until_ms>CAST(unixepoch('subsec')*1000 AS INTEGER)
+        RETURNING cancel_requested`, lease.Milliseconds(), id, token).Scan(&cancel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, ErrLeaseLost
 	}
@@ -567,10 +572,9 @@ func (s *Store) Cancel(ctx context.Context, id string) (Job, error) {
 // Expired operations are ambiguous, especially an interrupted external upload.
 // Do not automatically retry. Require a separate reconciliation workflow.
 func (s *Store) RecoverExpired(ctx context.Context) (int64, error) {
-	now := time.Now().UnixMilli()
 	res, err := s.db.ExecContext(ctx, `UPDATE jobs SET state='needs_review',lease_token='',lease_until_ms=0,
-        error='Worker lease expired; reconcile external or partial effects before retrying.',updated_ms=?
-        WHERE state='running' AND lease_until_ms<=?`, now, now)
+        error='Worker lease expired; reconcile external or partial effects before retrying.',updated_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)
+        WHERE state='running' AND lease_until_ms<=CAST(unixepoch('subsec')*1000 AS INTEGER)`)
 	if err != nil {
 		return 0, err
 	}
