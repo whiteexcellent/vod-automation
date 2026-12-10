@@ -53,3 +53,7 @@ If an upload stops after a possible provider effect, inspect the existing job an
 To remove an account, select it and use **Remove local account** (*Yerel hesabı sil*), then confirm. Deletion is blocked while associated work is queued, running, waiting for space, awaiting review or otherwise unresolved, including uncertain upload checkpoints and unfinished workflows. Resolve work first; do not force-delete local files. Successful removal affects the local account and protected local configuration only; it does not revoke Google's authorization or delete YouTube videos/playlists. To revoke the Google grant separately, review your [Google Account connections](https://myaccount.google.com/connections).
 
 For overall installation, offline operation and release restrictions see [SETUP.md](SETUP.md) and [CAPABILITIES.md](CAPABILITIES.md).
+
+## Interrupted final response
+
+Studio retains the resumable session if the last media PUT receives an incomplete success response. It checks that same session for the completed video and its channel identity. An unresolved outcome remains available for review. The protocol check uses an empty PUT with the total byte length in Content-Range. [YouTube resumable upload protocol](https://developers.google.com/youtube/data/guides/using_resumable_upload_protocol)
