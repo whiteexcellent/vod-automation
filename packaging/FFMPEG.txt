@@ -1,0 +1,20 @@
+VOD Automation Studio - external media tools
+===========================================
+
+FFmpeg and FFprobe are external runtime dependencies. This package does
+not contain or install them.
+
+1. Obtain a trusted build from https://ffmpeg.org/download.html or your
+   operating system's package manager. Choose both tools for your system.
+2. Make ffmpeg and ffprobe available on PATH for the user running Core
+   (or use explicitly configured absolute binary paths, where supported).
+3. Check the installed versions using:
+       ffmpeg -version
+       ffprobe -version
+4. Restart Core normally if its inherited PATH changed.
+
+FFmpeg builds differ in codec support and licensing. Review the license
+for the particular build you choose: https://ffmpeg.org/legal.html
+Do not copy binaries or credentials from a different installation into
+the application package. If tools are unavailable, media-processing
+operations that require them cannot run.

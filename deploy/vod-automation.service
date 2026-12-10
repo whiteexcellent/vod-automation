@@ -1,26 +1,28 @@
 [Unit]
-Description=VOD Automation Studio Server
-After=network-online.target
-Wants=network-online.target
+Description=VOD Automation Studio Core (loopback only)
+After=network.target
 
 [Service]
 Type=simple
-User=vod
-Group=vod
-WorkingDirectory=/opt/vod-automation
-ExecStart=/opt/vod-automation/.venv/bin/python -u -m vod.app --config /opt/vod-automation/config.json serve
+User=vod-automation
+Group=vod-automation
+StateDirectory=vod-automation
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/vod-automation
+ExecStart=/opt/vod-automation/vod-core --listen 127.0.0.1:18765 --mode server --data-dir /var/lib/vod-automation --web-dir /opt/vod-automation/web/dist
 Restart=on-failure
-RestartSec=10
-Environment=PYTHONUNBUFFERED=1
-NoNewPrivileges=true
-PrivateTmp=true
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
 ProtectSystem=strict
-ProtectHome=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-ReadWritePaths=/opt/vod-automation/data
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target

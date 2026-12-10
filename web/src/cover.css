@@ -1,0 +1,12 @@
+.direct-download{margin:0 12px 12px;padding:8px 9px;border:1px solid var(--border);border-radius:7px;font-size:.8rem;color:var(--muted)}
+.direct-download summary{cursor:pointer;color:#dce4ee;font-weight:600;overflow-wrap:anywhere}
+.direct-download .check-label{margin:10px 0;font-size:.75rem;align-items:flex-start}
+.direct-download .field{font-size:.72rem;margin-top:8px}
+.direct-download .full{margin-top:8px;font-size:.8rem}
+.demo-playhead{margin:0 14px 12px}
+.cover-grid{display:grid;grid-template-columns:minmax(230px,1fr) minmax(0,1.5fr);gap:14px}
+.cover-output{display:flex;flex-direction:column;gap:12px;padding:15px 16px;justify-content:center}
+.cover-output canvas{width:100%;height:auto;aspect-ratio:16/9;border-radius:8px;border:1px solid var(--border);background:#121720}
+.cover-grid .row .field{flex:1}
+.cover-grid input[type=color]{height:38px;padding:3px}
+@media(max-width:760px){.cover-grid{grid-template-columns:1fr}}

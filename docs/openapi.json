@@ -1,0 +1,3506 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "VOD Automation Studio local API",
+    "version": "0.3.1-dev",
+    "description": "Development source contract, 0.3.1-dev. Management accepts loopback connections only, with Host/origin checks; it is not a multi-user authentication boundary. A supplied X-VOD-Instance-ID must match the current Core instance (409 otherwise); omission is allowed and the header is not authentication. Optional TLS agent transport and signed Kick webhook ingress use separate listeners, outside this OpenAPI document. The remote package has a bounded small-artifact protocol foundation (8 MiB/file, 32 MiB total logical reservation), but the main application passes Config.Artifacts=nil and Health reports remote_artifact_transfer.available=false; it is not end-to-end transfer and its package-level routes are not enabled here. Capability availability is not proof of live provider access. Account verify/delete, local reconciliation and provider-effect recovery are pending final integration validation. Real provider operations, automatic completed-VOD discovery, production service deployment and public release remain HOLD."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:18765/api/v1"
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Core capability and pause status",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/jobs": {
+      "get": {
+        "summary": "List durable jobs",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Job"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      },
+      "post": {
+        "summary": "Create idempotent job",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Existing identical job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/jobs/{id}": {
+      "get": {
+        "summary": "Get job",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/jobs/{id}/cancel": {
+      "post": {
+        "summary": "cancel a supported job",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/jobs/{id}/resume": {
+      "post": {
+        "summary": "Resume or reconcile a supported job",
+        "description": "Development integration contract. Requeue supported media jobs in waiting_space. For a direct/HLS download in needs_review, reconcile a verified completed local file without network replay: the result may immediately be succeeded rather than queued. A direct orphan may be registered after verification; HLS requires its existing verified asset record. Missing/changed or unverifiable output, canceled work and unavailable capability conflict; no new download is initiated by reconciliation. For YouTube, needs_review requires a valid existing protected checkpoint. A waiting_space upload can resume without a checkpoint only with durable evidence it stopped before the first provider mutation. A completed checkpoint verifies the remote video ID, channel and requested privacy before thumbnail-only recovery, without the original video or a new upload. Unsupported states/kinds conflict. These recovery changes require final candidate tests.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/automation/pause": {
+      "post": {
+        "summary": "pause future job claims",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "paused": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "paused"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/automation/resume": {
+      "post": {
+        "summary": "resume future job claims",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "paused": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "paused"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/events": {
+      "get": {
+        "summary": "Receive refresh/job/automation notifications",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "429": {
+            "description": "Event client limit"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/channels": {
+      "get": {
+        "summary": "List registered channels",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      },
+      "post": {
+        "summary": "Register Kick channel",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "platform": {
+                    "const": "kick"
+                  },
+                  "slug": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "platform",
+                  "slug"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/projects": {
+      "get": {
+        "summary": "List projects",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Project"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      },
+      "post": {
+        "summary": "Create project",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "document": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "name",
+                  "document"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/projects/{id}": {
+      "get": {
+        "summary": "Get project",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      },
+      "put": {
+        "summary": "Update project with optimistic revision",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "document": {
+                    "type": "object"
+                  },
+                  "revision": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "name",
+                  "document",
+                  "revision"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/assets": {
+      "get": {
+        "summary": "List media assets",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Asset"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      },
+      "post": {
+        "summary": "Import file; content length required",
+        "parameters": [
+          {
+            "name": "X-Filename",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Asset"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/assets/{id}/content": {
+      "get": {
+        "summary": "Stream asset with Range support",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Range",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "Partial media content"
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/storage": {
+      "get": {
+        "summary": "Free space, reserve and import limit",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "free_bytes": {
+                      "type": "integer"
+                    },
+                    "reserve_bytes": {
+                      "type": "integer"
+                    },
+                    "max_import_bytes": {
+                      "type": "integer"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/streams": {
+      "get": {
+        "summary": "Observed streams; VOD availability unverified",
+        "parameters": [
+          {
+            "name": "channel",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/chat/messages": {
+      "get": {
+        "summary": "Page archived messages by UTC range",
+        "parameters": [
+          {
+            "name": "channel",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "after_ms",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "after_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/chat/coverage": {
+      "get": {
+        "summary": "Observed count and unproven coverage",
+        "description": "Observation-only report over the requested time range (end exclusive). A gap means no observations, not proven lost messages; silence and delivery gaps cannot be distinguished. Count, bounds and gap intervals come from one SQLite read transaction. Interior intervals use a five-minute threshold and at most 100 interior ranges are returned; boundary ranges are also reported. Narrow the range if truncated. No provider historical-chat request occurs.",
+        "parameters": [
+          {
+            "name": "channel",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "observed_count": {
+                      "type": "integer"
+                    },
+                    "first": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "last": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "complete": {
+                      "type": "boolean",
+                      "description": "Completeness remains unverified in the current implementation."
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "unobserved_ranges": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "start": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "end": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "reason": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "start",
+                          "end",
+                          "reason"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "gap_threshold_ms": {
+                      "type": "integer"
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": ["observed_count", "complete", "reason", "unobserved_ranges", "gap_threshold_ms", "truncated"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/chat/import": {
+      "post": {
+        "summary": "Import permitted JSONL; partial commits are idempotent",
+        "description": "Authorized UTF-8 JSONL only; one message per nonblank line, string identities and ISO 8601 timestamps. Request body is bounded to 128 MiB and a single scanner line to 384 KiB. Import strips event IDs and records source as imported. Identical channel/message identities deduplicate; conflicting data stops import. Earlier accepted lines remain committed on an error or interruption, and a successful response is not proof of archive completeness.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-ndjson": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "application/jsonl": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "inserted": {
+                      "type": "integer"
+                    },
+                    "duplicates": {
+                      "type": "integer"
+                    },
+                    "lines": {
+                      "type": "integer"
+                    },
+                    "failed_line": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Physical line number, if reported."
+                    }
+                  },
+                  "required": ["inserted", "duplicates", "lines"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid content type or import stopped. A partial result may accompany an error; previously accepted rows are not rolled back.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {"type": "string"},
+                    "result": {
+                      "type": "object",
+                      "properties": {
+                        "inserted": {"type": "integer"},
+                        "duplicates": {"type": "integer"},
+                        "lines": {"type": "integer"},
+                        "failed_line": {"type": "integer", "minimum": 1}
+                      },
+                      "required": ["inserted", "duplicates", "lines"]
+                    }
+                  },
+                  "required": ["error"]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/chat/export": {
+      "get": {
+        "summary": "Stream archived chat JSONL",
+        "description": "Streams stored observations only. An interrupted response is not a complete archive; discard or separately label partial output. No provider historical-chat retrieval is performed.",
+        "parameters": [
+          {
+            "name": "channel",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/youtube/accounts": {
+      "get": {
+        "summary": "List local account records (protected credential storage)",
+        "description": "Registered only when protected account storage is available. Returns local metadata, not tokens or proof of provider authorization.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {"$ref": "#/components/schemas/YouTubeAccount"}
+                    }
+                  },
+                  "required": ["items"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      },
+      "post": {
+        "summary": "Configure Google desktop OAuth client",
+        "description": "Supply manual client credentials or import the official Google Desktop app OAuth client JSON object (installed envelope). Only the client ID and secret are saved in protected storage; imported endpoint and redirect URLs are ignored. Configuration does not connect the account: explicit system-browser consent and verification of the exact target channel are required separately. No plaintext fallback or headless consent. Live provider access remains HOLD.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Nonblank label; at most 128 UTF-8 bytes after trimming."
+                  },
+                  "channel_id": {
+                    "type": "string",
+                    "pattern": "^UC[A-Za-z0-9_-]{22}$"
+                  },
+                  "client_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "pattern": "^[A-Za-z0-9_-]+\\.apps\\.googleusercontent\\.com$",
+                    "writeOnly": true
+                  },
+                  "client_secret": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "pattern": "^[!-~]+$",
+                    "writeOnly": true
+                  },
+                  "desktop_client": {
+                    "type": "object",
+                    "writeOnly": true,
+                    "description": "Contents of the official Desktop app OAuth client JSON file, as a nested object, not a path or string. Maximum 16 KiB. Web and service-account credential envelopes are rejected. Additional fields inside installed are ignored.",
+                    "properties": {
+                      "installed": {
+                        "type": "object",
+                        "properties": {
+                          "client_id": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9_-]+\\.apps\\.googleusercontent\\.com$",
+                            "maxLength": 512
+                          },
+                          "client_secret": {
+                            "type": "string",
+                            "pattern": "^[!-~]+$",
+                            "maxLength": 512,
+                            "writeOnly": true
+                          }
+                        },
+                        "required": ["client_id", "client_secret"],
+                        "additionalProperties": true
+                      }
+                    },
+                    "required": ["installed"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "label",
+                  "channel_id"
+                ],
+                "oneOf": [
+                  {
+                    "required": ["client_id", "client_secret"],
+                    "not": {"required": ["desktop_client"]}
+                  },
+                  {
+                    "required": ["desktop_client"],
+                    "not": {"anyOf": [{"required": ["client_id"]}, {"required": ["client_secret"]}]}
+                  }
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YouTubeAccount"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/youtube/accounts/{id}": {
+      "delete": {
+        "summary": "Remove a local YouTube account",
+        "description": "Pending final integration validation. Removes local account configuration, protected token and associated upload checkpoints only when associated jobs/workflows have no unresolved or active work. Serializes against account operations. Does not revoke Google authorization or delete remote videos/playlists. An error is not proof that no local protected files were removed.",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[a-f0-9]{32}$"}}
+        ],
+        "responses": {
+          "204": {"description": "Local account removed; no response body"},
+          "400": {"description": "Invalid account ID"},
+          "403": {"description": "Host, origin or local access rejected"},
+          "404": {"description": "Account not found or route unavailable"},
+          "409": {"description": "Account busy, unresolved associated work, or instance conflict"},
+          "default": {"description": "Local deletion failed; inspect before retrying"}
+        }
+      }
+    },
+    "/youtube/accounts/{id}/authorize": {
+      "post": {
+        "summary": "Start explicit browser OAuth flow",
+        "description": "Returns an authorization link, not a verified connection. Use the system browser on the Core host. PKCE S256, single-use state and a random loopback callback; five-minute consent lifetime. Requests the YouTube management scope. The returned account channel must match the configured target before saving a new token. Do not log the authorization URL or expose it to other hosts. Real consent remains HOLD.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Authorization prepared; owner consent and exact channel verification are pending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "authorization_url": {"type": "string", "format": "uri"},
+                    "status": {"const": "authorizing"}
+                  },
+                  "required": ["authorization_url", "status"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/youtube/accounts/{id}/verify": {
+      "post": {
+        "summary": "Verify saved authorization against configured channel",
+        "description": "Pending final integration validation. Uses the saved protected token and the configured channel to perform explicit provider verification. It is not a local-only status read. Success produces a recently verified connected status (five-minute lifetime). Provider access remains HOLD.",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[a-f0-9]{32}$"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Exact channel verified",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/YouTubeAccountStatus"}}}
+          },
+          "400": {"description": "Invalid account ID"},
+          "403": {"description": "Host, origin or local access rejected"},
+          "404": {"description": "Account not found or route unavailable"},
+          "409": {"description": "Account busy or instance conflict"},
+          "502": {"description": "Verification failed; inspect configured channel, token and provider availability"},
+          "default": {"description": "Operation failed"}
+        }
+      }
+    },
+    "/youtube/accounts/{id}/status": {
+      "get": {
+        "summary": "Account authorization status",
+        "description": "Local status only, not a provider request. A saved_token is not a verified connection. Connected requires recent successful exact-channel verification; verification expires after five minutes. No tokens or client secrets are returned.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YouTubeAccountStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Host, origin or local access rejected"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Capability unavailable"
+          },
+          "507": {
+            "description": "Insufficient storage"
+          },
+          "default": {
+            "description": "Operation failed"
+          }
+        }
+      }
+    },
+    "/settings/resources": {
+      "get": {
+        "summary": "Read effective resource plan",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePlan"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Save settings for future jobs",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResourceSettings"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePlan"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      }
+    },
+    "/settings/resources/profile/{profile}": {
+      "post": {
+        "summary": "Change profile only",
+        "parameters": [
+          {
+            "name": "profile",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePlan"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      }
+    },
+    "/workflows": {
+      "get": {
+        "summary": "List durable authorized-source workflows",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Workflow"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      },
+      "post": {
+        "summary": "Create or deduplicate completed source; optional private upload",
+        "description": "An explicitly supplied authorized completed source from a registered Kick channel. No discovery or automatic provider fetch based on a stream-end event. Exact source replay returns the existing workflow, even if its capability/account later becomes unavailable; a differing normalized specification for the same channel/source ID conflicts. Optional upload requires a recently verified configured account and explicit audience selection; its privacy is always private. Real provider operations remain HOLD.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkflowInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Existing identical workflow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Workflow"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Workflow"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      }
+    },
+    "/workflows/{id}/cancel": {
+      "post": {
+        "summary": "Cancel workflow and prevent follow-up upload",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Workflow"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      }
+    },
+    "/youtube/accounts/{id}/videos": {
+      "get": {
+        "summary": "List owned YouTube videos; requires live verified account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      }
+    },
+    "/youtube/accounts/{id}/playlists": {
+      "get": {
+        "summary": "List owned YouTube playlists; requires live verified account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      }
+    },
+    "/remote/devices": {
+      "get": {
+        "summary": "List coordinator devices (local administration)",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      }
+    },
+    "/remote/jobs": {
+      "get": {
+        "summary": "List remote jobs",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      },
+      "post": {
+        "summary": "Enqueue scoped remote probe or explicitly authorized download",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "scope": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": [
+                      "media_probe",
+                      "media_download",
+                      "media_hls_download"
+                    ]
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "payload": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "scope",
+                  "kind",
+                  "key",
+                  "payload"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      }
+    },
+    "/remote/enrollments": {
+      "post": {
+        "summary": "Issue one-use scoped enrollment code",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "scope": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "scope"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "expires_in_seconds": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "expires_in_seconds"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      }
+    },
+    "/remote/devices/{id}/revoke": {
+      "post": {
+        "summary": "Revoke device",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "revoked": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "revoked"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      }
+    },
+    "/remote/jobs/{id}/cancel": {
+      "post": {
+        "summary": "Cancel remote work",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      }
+    },
+    "/remote/agent": {
+      "get": {
+        "summary": "Agent-local status",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "device_id": {
+                      "type": "string"
+                    },
+                    "scope": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "type": "string"
+                    },
+                    "job_id": {
+                      "type": "string"
+                    },
+                    "progress": {
+                      "type": "integer"
+                    },
+                    "last_contact_ms": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "device_id",
+                    "scope",
+                    "state",
+                    "progress"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Operation failed or capability unavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "YouTubeAccount": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+          "label": {"type": "string"},
+          "channel_id": {"type": "string", "pattern": "^UC[A-Za-z0-9_-]{22}$"},
+          "created_at": {"type": "string", "format": "date-time"}
+        },
+        "required": ["id", "label", "channel_id", "created_at"],
+        "additionalProperties": false
+      },
+      "YouTubeAccountStatus": {
+        "type": "object",
+        "properties": {
+          "account": {"$ref": "#/components/schemas/YouTubeAccount"},
+          "status": {
+            "enum": ["not_connected", "saved_token", "connected", "authorizing", "authorization_failed", "channel_verification_failed", "verification_failed", "credential_error"]
+          },
+          "busy": {"type": "boolean"},
+          "verified_at": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "Recent successful exact-channel verification timestamp if connected, otherwise null."
+          }
+        },
+        "required": ["account", "status", "busy", "verified_at"],
+        "additionalProperties": false
+      },
+      "Job": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "running",
+              "succeeded",
+              "failed",
+              "canceled",
+              "waiting_space",
+              "needs_review"
+            ]
+          },
+          "payload": {
+            "type": "object"
+          },
+          "progress": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "attempts": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "string"
+          },
+          "result": {},
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "cancel_requested": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "state",
+          "payload"
+        ],
+        "additionalProperties": false
+      },
+      "Asset": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "bytes",
+          "sha256"
+        ],
+        "additionalProperties": false
+      },
+      "Project": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "document": {
+            "type": "object"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "document",
+          "revision"
+        ],
+        "additionalProperties": false
+      },
+      "Health": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "pc",
+              "server",
+              "hybrid"
+            ]
+          },
+          "instance_id": {
+            "type": "string"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "capabilities": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "available": {
+                  "type": "boolean"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "available"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "resources": {
+            "$ref": "#/components/schemas/ResourcePlan"
+          }
+        },
+        "required": [
+          "status",
+          "version",
+          "mode",
+          "capabilities"
+        ],
+        "additionalProperties": false
+      },
+      "JobRequest": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "media_probe"
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "asset_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "asset_id"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "kind",
+              "idempotency_key",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "media_export"
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "segments": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "asset_id": {
+                          "type": "string"
+                        },
+                        "start_ms": {
+                          "type": "integer"
+                        },
+                        "end_ms": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "asset_id"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "mode": {
+                    "enum": [
+                      "auto",
+                      "copy",
+                      "encode"
+                    ]
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "segments"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "kind",
+              "idempotency_key",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "media_download"
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "format": "uri"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "bytes_per_second": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 1073741824
+                  }
+                },
+                "required": [
+                  "url",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "kind",
+              "idempotency_key",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "media_hls_download"
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "format": "uri"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "bytes_per_second": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 1073741824
+                  }
+                },
+                "required": [
+                  "url",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "kind",
+              "idempotency_key",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "chat_overlay"
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "asset_id": {
+                    "type": "string"
+                  },
+                  "channel": {
+                    "type": "string"
+                  },
+                  "start": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "end": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "template": {
+                    "type": "object",
+                    "description": "Optional custom chat panel; omission uses the default top-right template for the source video. Canvas dimensions must exactly match the probed video. X and Y are inward pixel distances from the edges identified by position; the panel must fit the canvas. Width must be at least font_size + 8; height must fit max_lines rows of floor((3 * font_size + 1) / 2) + 4 pixels plus 8 pixels of padding. The selected chat start aligns with the first video frame; messages beyond the video duration are omitted.",
+                    "properties": {
+                      "canvas_width": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 8192
+                      },
+                      "canvas_height": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 8192
+                      },
+                      "x": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0
+                      },
+                      "y": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0
+                      },
+                      "width": {
+                        "type": "integer",
+                        "minimum": 16,
+                        "maximum": 8192
+                      },
+                      "height": {
+                        "type": "integer",
+                        "minimum": 24,
+                        "maximum": 8192
+                      },
+                      "position": {
+                        "enum": [
+                          "top_left",
+                          "top_right",
+                          "bottom_left",
+                          "bottom_right"
+                        ]
+                      },
+                      "font_size": {
+                        "type": "integer",
+                        "minimum": 8,
+                        "maximum": 256
+                      },
+                      "font_color": {
+                        "type": "string",
+                        "pattern": "^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$",
+                        "description": "RGB or RGBA hexadecimal; alpha is opacity."
+                      },
+                      "background_color": {
+                        "type": "string",
+                        "pattern": "^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$",
+                        "description": "RGB or RGBA hexadecimal; alpha 00 is transparent."
+                      },
+                      "max_lines": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 32
+                      },
+                      "message_duration_ms": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 60000
+                      },
+                      "timestamp_offset_ms": {
+                        "type": "integer",
+                        "minimum": -86400000,
+                        "maximum": 86400000,
+                        "default": 0,
+                        "description": "Positive values delay chat; negative values advance it, relative to the selected start."
+                      },
+                      "font_family": {
+                        "enum": ["Arial", "Segoe UI", "Tahoma", "Verdana", "DejaVu Sans", "Noto Sans"],
+                        "default": "Arial",
+                        "description": "Installed font selection; renderer may fall back when unavailable."
+                      },
+                      "row_spacing": {
+                        "type": "integer", "minimum": 0, "maximum": 64, "default": 0,
+                        "description": "Extra row pixels; the panel height must accommodate all rows."
+                      },
+                      "fade_ms": {
+                        "type": "integer", "minimum": 0, "maximum": 1000, "default": 0,
+                        "description": "Each message fade in and out; at most half message_duration_ms, shortened for clipped or evicted messages."
+                      }
+                    },
+                    "required": ["canvas_width", "canvas_height", "width", "height", "position", "font_size", "font_color", "background_color", "max_lines", "message_duration_ms"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "asset_id",
+                  "channel",
+                  "start",
+                  "end"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "kind",
+              "idempotency_key",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "youtube_upload"
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "account_id": {
+                    "type": "string"
+                  },
+                  "asset_id": {
+                    "type": "string"
+                  },
+                  "thumbnail_asset_id": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "category_id": {
+                    "type": "string"
+                  },
+                  "privacy": {
+                    "enum": [
+                      "private",
+                      "unlisted",
+                      "public"
+                    ],
+                    "default": "private",
+                    "description": "Manual upload defaults to private when omitted or empty. Unlisted is link-accessible, not private. Public requires explicit confirmation and remains outside authorized release operations. Workflow-generated uploads are always private."
+                  },
+                  "confirm_public": {
+                    "type": "boolean",
+                    "description": "Must be true when privacy is public. Does not authorize automatic/public release."
+                  },
+                  "made_for_kids": {
+                    "type": "boolean",
+                    "description": "Explicit audience declaration is required."
+                  }
+                },
+                "required": [
+                  "account_id",
+                  "asset_id",
+                  "title",
+                  "made_for_kids"
+                ],
+                "allOf": [
+                  {
+                    "if": {"required": ["privacy"], "properties": {"privacy": {"const": "public"}}},
+                    "then": {"required": ["confirm_public"], "properties": {"confirm_public": {"const": true}}}
+                  }
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "kind",
+              "idempotency_key",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "youtube_metadata"
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "account_id": {
+                    "type": "string"
+                  },
+                  "video_id": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "category_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "account_id",
+                  "video_id"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "kind",
+              "idempotency_key",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "youtube_thumbnail"
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "account_id": {
+                    "type": "string"
+                  },
+                  "video_id": {
+                    "type": "string"
+                  },
+                  "thumbnail_asset_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "account_id",
+                  "video_id",
+                  "thumbnail_asset_id"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "kind",
+              "idempotency_key",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "composition_export"
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "document": {
+                    "$ref": "#/components/schemas/CompositionDocument"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "document"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "kind",
+              "idempotency_key",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "youtube_playlist_add"
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "account_id": {
+                    "type": "string"
+                  },
+                  "playlist_id": {
+                    "type": "string"
+                  },
+                  "video_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "account_id",
+                  "playlist_id",
+                  "video_id"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "kind",
+              "idempotency_key",
+              "payload"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "ResourceSettings": {
+        "type": "object",
+        "properties": {
+          "profile": {
+            "enum": [
+              "eco",
+              "balanced",
+              "performance"
+            ]
+          },
+          "download_bytes_per_second": {
+            "oneOf": [
+              {
+                "const": 0
+              },
+              {
+                "type": "integer",
+                "minimum": 65536,
+                "maximum": 1073741824
+              }
+            ]
+          },
+          "upload_bytes_per_second": {
+            "oneOf": [
+              {
+                "const": 0
+              },
+              {
+                "type": "integer",
+                "minimum": 65536,
+                "maximum": 1073741824
+              }
+            ]
+          }
+        },
+        "required": [
+          "profile",
+          "download_bytes_per_second",
+          "upload_bytes_per_second"
+        ],
+        "additionalProperties": false
+      },
+      "ResourcePlan": {
+        "type": "object",
+        "properties": {
+          "profile": {
+            "enum": [
+              "eco",
+              "balanced",
+              "performance"
+            ]
+          },
+          "download_bytes_per_second": {
+            "oneOf": [
+              {
+                "const": 0
+              },
+              {
+                "type": "integer",
+                "minimum": 65536,
+                "maximum": 1073741824
+              }
+            ]
+          },
+          "upload_bytes_per_second": {
+            "oneOf": [
+              {
+                "const": 0
+              },
+              {
+                "type": "integer",
+                "minimum": 65536,
+                "maximum": 1073741824
+              }
+            ]
+          },
+          "threads": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8
+          }
+        },
+        "required": [
+          "profile",
+          "download_bytes_per_second",
+          "upload_bytes_per_second",
+          "threads"
+        ],
+        "additionalProperties": false
+      },
+      "WorkflowInput": {
+        "type": "object",
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "source_title": {
+            "type": "string"
+          },
+          "start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "end": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "name": {
+            "type": "string"
+          },
+          "hls": {
+            "type": "boolean"
+          },
+          "account_id": {
+            "type": "string"
+          },
+          "title_template": {
+            "type": "string"
+          },
+          "thumbnail_asset_id": {
+            "type": "string"
+          },
+          "made_for_kids": {
+            "type": "boolean"
+          },
+          "authorized": {
+            "const": true
+          }
+        },
+        "required": [
+          "channel",
+          "source_id",
+          "source_title",
+          "start",
+          "end",
+          "url",
+          "name",
+          "authorized"
+        ],
+        "additionalProperties": false
+      },
+      "Workflow": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "spec": {
+            "type": "object",
+            "properties": {
+              "channel": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              },
+              "source_title": {
+                "type": "string"
+              },
+              "start": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "end": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "url": {
+                "type": "string",
+                "format": "uri"
+              },
+              "name": {
+                "type": "string"
+              },
+              "hls": {
+                "type": "boolean"
+              },
+              "account_id": {
+                "type": "string"
+              },
+              "title_template": {
+                "type": "string"
+              },
+              "thumbnail_asset_id": {
+                "type": "string"
+              },
+              "made_for_kids": {
+                "type": "boolean"
+              },
+              "upload_title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "channel",
+              "source_id",
+              "source_title",
+              "start",
+              "end",
+              "url",
+              "name"
+            ],
+            "additionalProperties": false
+          },
+          "download_job_id": {
+            "type": "string"
+          },
+          "upload_job_id": {
+            "type": "string"
+          },
+          "download_state": {
+            "type": "string"
+          },
+          "upload_state": {
+            "type": "string"
+          },
+          "canceled": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "download_job_id",
+          "download_state",
+          "canceled",
+          "created_at",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "CompositionClip": {
+        "type": "object",
+        "description": "A half-open source video range [startMS, endMS). End must be at least 100 ms after start and within the source duration.",
+        "properties": {
+          "assetId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{32}$"
+          },
+          "startMS": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 43199900
+          },
+          "endMS": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 43200000
+          }
+        },
+        "required": ["assetId", "startMS", "endMS"],
+        "additionalProperties": false
+      },
+      "CompositionDocument": {
+        "type": "object",
+        "description": "Version 1 composition: provide exactly one of clip (legacy single source range) or clips (ordered sequential source ranges). The combined duration, sum of endMS minus startMS, must not exceed 12 hours (43,200,000 ms). Clips play consecutively without gaps or overlaps. Layers, fades and soundtrack placement use assembled timeline time; multiple clips require the composition_multiclip capability. The server checks source bounds and total duration at runtime.",
+        "properties": {
+          "version": {
+            "const": 1
+          },
+          "clip": {
+            "$ref": "#/components/schemas/CompositionClip"
+          },
+          "clips": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "$ref": "#/components/schemas/CompositionClip"
+            }
+          },
+          "canvas": {
+            "type": "object",
+            "properties": {
+              "width": {
+                "type": "integer"
+              },
+              "height": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "width",
+              "height"
+            ],
+            "additionalProperties": false
+          },
+          "layers": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "text",
+                    "image"
+                  ]
+                },
+                "startMS": {
+                  "type": "integer"
+                },
+                "endMS": {
+                  "type": "integer"
+                },
+                "x": {
+                  "type": "integer"
+                },
+                "y": {
+                  "type": "integer"
+                },
+                "width": {
+                  "type": "integer"
+                },
+                "height": {
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "color": {
+                  "type": "string"
+                },
+                "fontSize": {
+                  "type": "integer"
+                },
+                "assetId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "startMS",
+                "endMS",
+                "x",
+                "y"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "originalVolumePermille": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "soundtrack": {
+            "type": "object",
+            "properties": {
+              "assetId": {
+                "type": "string"
+              },
+              "sourceStartMS": {
+                "type": "integer"
+              },
+              "startMS": {
+                "type": "integer"
+              },
+              "endMS": {
+                "type": "integer"
+              },
+              "volumePermille": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "assetId",
+              "sourceStartMS",
+              "startMS",
+              "endMS",
+              "volumePermille"
+            ],
+            "additionalProperties": false
+          },
+          "fadeInMS": {
+            "type": "integer"
+          },
+          "fadeOutMS": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "oneOf": [
+          {"required": ["clip"], "not": {"required": ["clips"]}},
+          {"required": ["clips"], "not": {"required": ["clip"]}}
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}
