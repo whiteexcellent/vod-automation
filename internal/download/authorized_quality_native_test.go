@@ -128,6 +128,50 @@ func TestAuthorizedQualityNative60FPS(t *testing.T) {
 		t.Fatalf("advertised native HLS %+v %v", hls, err)
 	}
 	requirePublished(t, hlsReq, true, ts)
+	// This fixture has no B-frames and a 90 kHz TS clock. Check every
+	// transition, including the interior segment boundary. A valid file
+	// duration alone cannot distinguish a repeated segment from a good one.
+	packetCheck := func(path, stream string, step int64) (int, error) {
+		var probe struct {
+			Packets []struct {
+				PTS *int64 `json:"pts"`
+				DTS *int64 `json:"dts"`
+			} `json:"packets"`
+		}
+		raw := run(ffprobe, "-v", "quiet", "-protocol_whitelist", "file", "-format_whitelist", "mpegts", "-select_streams", stream, "-show_entries", "packet=pts,dts", "-of", "json", path)
+		if err := json.Unmarshal(raw, &probe); err != nil || len(probe.Packets) < 2 {
+			t.Fatalf("missing %s packets: %v", stream, err)
+		}
+		for i, p := range probe.Packets {
+			if p.PTS == nil || p.DTS == nil || *p.PTS != *p.DTS {
+				return i, fmt.Errorf("missing or reordered timestamp")
+			}
+			if i > 0 && *p.PTS-*probe.Packets[i-1].PTS != step {
+				return i, fmt.Errorf("timestamp jump at packet %d", i)
+			}
+		}
+		return len(probe.Packets), nil
+	}
+	bad := filepath.Join(dir, "repeated.ts")
+	first := segmentData[parsed.segments[0].Path]
+	if err := os.WriteFile(bad, bytes.Repeat(first, 2), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, track := range []struct {
+		stream  string
+		step    int64
+		minimum int
+	}{{"v:0", 1500, 240}, {"a:0", 1920, 187}} {
+		n, err := packetCheck(hlsReq.Destination, track.stream, track.step)
+		if err != nil || n < track.minimum {
+			t.Fatalf("%s packets %d: %v", track.stream, n, err)
+		}
+		seam, err := packetCheck(bad, track.stream, track.step)
+		if err == nil || seam < 1 {
+			t.Fatalf("%s repeated segment escaped detection", track.stream)
+		}
+		t.Logf("%s continuous packets=%d repeated segment rejected at packet=%d", track.stream, n, seam)
+	}
 	engine, err := media.New(media.Config{FFmpeg: ffmpeg, FFprobe: ffprobe, MaxConcurrent: 1, ProbeTimeout: 20 * time.Second})
 	if err != nil {
 		t.Fatal(err)
