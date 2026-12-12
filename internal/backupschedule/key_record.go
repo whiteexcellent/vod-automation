@@ -116,7 +116,7 @@ func CreateProtectedKeyRecord(ctx context.Context, dir, journal, source, destina
 	if !recheckProtectedDirectory(parent, parentPath, false, parentInfo) {
 		return ErrJournalPath
 	}
-	f, err := os.CreateTemp(dir, ".key-stage-")
+	f, err := createJournalStage(dir, ".key-stage-")
 	if err != nil {
 		return ErrJournalIO
 	}

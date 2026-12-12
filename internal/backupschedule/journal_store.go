@@ -164,7 +164,7 @@ func (j *Journal) append(ctx context.Context, seq uint64, raw []byte) error {
 	if err := checkedDirectory(j.dir, true); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(j.dir, ".journal-stage-")
+	tmp, err := createJournalStage(j.dir, ".journal-stage-")
 	if err != nil {
 		return ErrJournalIO
 	}
@@ -323,6 +323,9 @@ func CreateJournal(ctx context.Context, dir string, c Config, now time.Time) (*J
 		return nil, err
 	}
 	if err := checkedDirectory(dir, true); err != nil {
+		return nil, err
+	}
+	if err := prepareJournalLock(dir); err != nil {
 		return nil, err
 	}
 	lock, err := instance.Acquire(dir)

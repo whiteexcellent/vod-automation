@@ -299,6 +299,9 @@ func CreateInstalled(ctx context.Context, b InstalledBinding, now time.Time) err
 	if checkedDirectory(t.Directory, true) != nil {
 		return ErrJournalPath
 	}
+	if err := prepareJournalLock(t.Directory); err != nil {
+		return err
+	}
 	lock, err := instance.Acquire(t.Directory)
 	if err != nil {
 		return err

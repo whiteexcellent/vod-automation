@@ -67,8 +67,13 @@ func TestInstalledLedgerExclusiveIntentAndInterruptedStage(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	stage := filepath.Join(target.Directory, ".journal-stage-123")
-	if err := os.WriteFile(stage, []byte("interrupted synthetic record"), 0600); err != nil {
+	tmp, err := createJournalStage(target.Directory, ".journal-stage-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := tmp.Name()
+	_, writeErr := tmp.WriteString("interrupted synthetic record")
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
 		t.Fatal(err)
 	}
 	if err := WithInstalled(ctx, target, func(*InstalledSession) error { t.Fatal("unexpected stage was adopted"); return nil }); !errors.Is(err, ErrInstalledReview) {

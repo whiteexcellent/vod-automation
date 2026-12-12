@@ -3,13 +3,62 @@
 package backupschedule
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+// Elevated Windows tokens can default to the Administrators group as
+// owner. Bind every new record to the same user as its protected parent
+// at creation, before writing any bytes. Never repair an existing object.
+func createJournalFile(path string) (*os.File, error) {
+	sid, err := journalSID()
+	if err != nil {
+		return nil, err
+	}
+	s := sid.String()
+	sd, err := windows.SecurityDescriptorFromString("O:" + s + "D:P(A;;FA;;;" + s + ")(A;;FA;;;SY)(A;;FA;;;BA)")
+	if err != nil {
+		return nil, ErrJournalPath
+	}
+	sa := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, ErrJournalPath
+	}
+	h, err := windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, &sa, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, ErrJournalIO
+	}
+	f := os.NewFile(uintptr(h), path)
+	if f == nil {
+		_ = windows.CloseHandle(h)
+		return nil, ErrJournalIO
+	}
+	return f, nil
+}
+
+func prepareJournalLock(dir string) error {
+	f, err := createJournalFile(filepath.Join(dir, "core.lock"))
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func createJournalStage(dir, prefix string) (*os.File, error) {
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, ErrJournalIO
+	}
+	return createJournalFile(filepath.Join(dir, prefix+strconv.FormatUint(binary.LittleEndian.Uint64(nonce[:]), 10)))
+}
 
 func journalSID() (*windows.SID, error) {
 	u, err := windows.GetCurrentProcessToken().GetTokenUser()

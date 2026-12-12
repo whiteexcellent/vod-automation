@@ -189,7 +189,7 @@ func TestJournalUnsafePathsAndNoReplace(t *testing.T) {
 func TestJournalInterruptedStageAndCorruptHistory(t *testing.T) {
 	ctx := context.Background()
 	j, c, dir := journalFixture(t)
-	stage, err := os.CreateTemp(dir, ".journal-stage-")
+	stage, err := createJournalStage(dir, ".journal-stage-")
 	if err != nil {
 		t.Fatal(err)
 	}
