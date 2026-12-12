@@ -36,6 +36,16 @@ type chatGraphicsFixture struct {
 
 func newChatGraphicsFixture(t *testing.T) (*chatGraphicsFixture, func()) {
 	t.Helper()
+	// A skipped test never receives the fixture's close function. Resolve
+	// both tools before opening the SQLite databases or media directory.
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("FFmpeg unavailable")
+	}
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("FFprobe unavailable")
+	}
 	ctx := context.Background()
 	root := t.TempDir()
 	jobStore, err := jobs.Open(ctx, filepath.Join(root, "jobs.sqlite"))
@@ -52,14 +62,6 @@ func newChatGraphicsFixture(t *testing.T) (*chatGraphicsFixture, func()) {
 		_ = library.Close()
 		_ = jobStore.Close()
 		t.Fatal(err)
-	}
-	ffmpeg, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		t.Skip("FFmpeg unavailable")
-	}
-	ffprobe, err := exec.LookPath("ffprobe")
-	if err != nil {
-		t.Skip("FFprobe unavailable")
 	}
 	makePNG := func(c color.NRGBA) []byte {
 		img := image.NewNRGBA(image.Rect(0, 0, 8, 8))

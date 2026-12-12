@@ -35,6 +35,12 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Verify Go modules and tests
         shell: pwsh
+        # Go's default user TEMP can be an 8.3 alias on hosted Windows.
+        # Exercise canonical paths without relaxing any production checks.
+        env:
+          GOTMPDIR: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           go mod verify
