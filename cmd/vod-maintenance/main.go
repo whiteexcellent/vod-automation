@@ -34,6 +34,7 @@ func usage(w io.Writer) {
 	scheduledUsage(w)
 	installedBackupUsage(w)
 	adminEnrollmentUsage(w)
+	fmt.Fprintln(w, "  vod-maintenance admin-check --data-dir PATH --data-id ID --auth-root PATH")
 	updateUsage(w)
 	fmt.Fprintln(w, "  vod-maintenance proxy-gc --data-dir PATH --data-id ID --asset-id ID --expected-sha256 SHA256 [--confirm]")
 	fmt.Fprintln(w, "Proxy GC previews one exact unreferenced preview; --confirm rechecks all proofs while Core is stopped. Interrupted eviction requires manual review.")
@@ -55,6 +56,8 @@ func runWithInput(ctx context.Context, args []string, in io.Reader, out, stderr 
 	}
 	cmd := args[0]
 	switch cmd {
+	case "admin-check":
+		return runAdminCheck(ctx, args[1:], out, openAdminOfflineInstallation)
 	case "backup-encrypted", "verify-encrypted", "restore-encrypted":
 		return runEncrypted(ctx, cmd, args[1:], in, out)
 	case "backup-schedule-key-reference":

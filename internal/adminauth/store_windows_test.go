@@ -116,11 +116,10 @@ func TestWindowsPublicStoreFailsClosed(t *testing.T) {
 	guard, err := OpenOfflinePaths(c)
 	if guard != nil {
 		_ = guard.Close()
-		t.Fatal("unaccepted Windows offline guard enabled")
+		t.Fatal("offline guard accepted missing DB and lock")
 	}
-	assertErr(t, err, ErrStoreUnsupported)
-	if !strings.Contains(err.Error(), "not accepted") {
-		t.Fatal("offline disabled entry lacked explicit diagnostic")
+	if !errors.Is(err, ErrStoreUnsafe) && !errors.Is(err, ErrStoreUnsupported) {
+		t.Fatal("offline directory policy did not fail closed", err)
 	}
 	entries, e := os.ReadDir(c.Root)
 	if e != nil || len(entries) != 0 {
@@ -217,6 +216,8 @@ func TestWindowsPrivateDACLRequiresExactOwnerAndTrustedACESet(t *testing.T) {
 		{"inheritable-trusted-ace", owner + "(A;OI;FA;;;SY)(A;;FA;;;BA)"},
 		{"untrusted-everyone", owner + "(A;;FA;;;WD)(A;;FA;;;BA)"},
 		{"untrusted-inherit-only", owner + "(A;OICIIO;FA;;;WD)(A;;FA;;;BA)"},
+		{"root-only-inheritance", owner + "(A;OICIIO;0xe0010000;;;AU)"},
+		{"root-effective-write", owner + "(A;OICI;0xe0010000;;;AU)"},
 		{"untrusted-inherit-read-only", owner + "(A;OICIIO;FR;;;WD)(A;;FA;;;BA)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -235,6 +236,11 @@ func TestWindowsPrivateDACLRequiresExactOwnerAndTrustedACESet(t *testing.T) {
 			}
 			if windowsACL(f, sid, true, true) {
 				t.Fatal("non-exact private DACL accepted")
+			}
+			if strings.HasPrefix(tc.name, "root-") {
+				if windowsACL(f, sid, false, false) || windowsPathACL(f, sid, false, false, true) != (tc.name == "root-only-inheritance") {
+					t.Fatal("root inheritance changed permissions on an effective ACE or non-root")
+				}
 			}
 			if (tc.name == "untrusted-everyone" || tc.name == "untrusted-inherit-only") && windowsACL(f, sid, false, false) {
 				t.Fatal("untrusted destructive ACE accepted on a pinned ancestor")

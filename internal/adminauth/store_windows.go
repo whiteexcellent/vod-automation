@@ -66,6 +66,10 @@ func trustedWindowsSID(sid, owner *windows.SID, ancestor bool) bool {
 	return ancestor && sid.String() == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 }
 func windowsACL(f *os.File, sid *windows.SID, private, final bool) bool {
+	return windowsPathACL(f, sid, private, final, false)
+}
+
+func windowsPathACL(f *os.File, sid *windows.SID, private, final, driveRoot bool) bool {
 	if f == nil || sid == nil || !sid.IsValid() || private && !final {
 		return false
 	}
@@ -146,6 +150,15 @@ func windowsACL(f *os.File, sid *windows.SID, private, final bool) bool {
 			continue
 		}
 		if !trustedWindowsSID(who, sid, !final) {
+			// On a drive root Windows commonly grants Authenticated Users
+			// generic RWX + DELETE for inheritance only. It has no effect on
+			// the root. Every existing child is opened and checked in turn.
+			// Never accept the same writable grant on an effective ACE, on
+			// intermediate directories or on the final private objects.
+			if driveRoot && !final && ace.Header.AceFlags == windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE|windows.INHERIT_ONLY_ACE &&
+				who.IsWellKnown(windows.WinAuthenticatedUserSid) && uint32(ace.Mask) == 0xe0010000 {
+				continue
+			}
 			if final || uint32(ace.Mask)&ancestorDanger != 0 {
 				return false
 			}
@@ -248,7 +261,7 @@ func windowsFileIdentity(f *os.File, path string, dir bool, sid *windows.SID, pr
 	if !strings.EqualFold(p, path) || !windowsVolume(p) {
 		return "", fmt.Errorf("%w: normalized native path mismatch", ErrStoreUnsafe)
 	}
-	if !windowsACL(f, sid, private, final) {
+	if !windowsPathACL(f, sid, private, final, dir && !final && filepath.Dir(path) == path) {
 		return "", fmt.Errorf("%w: owner or DACL policy rejected", ErrStoreUnsafe)
 	}
 	if st.FileIndexHigh == 0 && st.FileIndexLow == 0 {

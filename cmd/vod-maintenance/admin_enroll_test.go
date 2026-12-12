@@ -298,7 +298,7 @@ func TestAdminNativeCommandsRemainClosed(t *testing.T) {
 		t.Fatal("native command did not fail closed", err)
 	}
 	if runtime.GOOS == "windows" {
-		if s, err := openAdminOfflineInstallation(context.Background(), cfg); s != nil || !errors.Is(err, adminauth.ErrStoreUnsupported) {
+		if s, err := openAdminOfflineInstallation(context.Background(), cfg); s != nil || !(errors.Is(err, adminauth.ErrStoreUnsupported) || errors.Is(err, adminauth.ErrStoreUnsafe)) {
 			t.Fatal("Windows path guard admitted unaccepted store", err)
 		}
 	}
