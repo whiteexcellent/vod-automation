@@ -13,6 +13,54 @@ func workflowFixture() WorkflowSpec {
 	kids := false
 	return WorkflowSpec{Channel: "example", SourceID: "vod-123", SourceTitle: "Test VOD", Start: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), End: time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC), URL: "https://media.example.test/video.mp4", Name: "example.mp4", AccountID: "account1", UploadTitle: "Test", MadeForKids: &kids}
 }
+func TestWorkflowHundredObservationsAcrossRestart(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "dedup.sqlite")
+	spec := workflowFixture()
+	var workflowID, downloadID string
+	createdCount := 0
+	for epoch := 0; epoch < 2; epoch++ {
+		s, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if epoch == 0 {
+			if err = s.AddYouTubeAccount(ctx, YouTubeAccount{ID: spec.AccountID, Label: "test", ChannelID: "UCsynthetic"}); err != nil {
+				s.Close()
+				t.Fatal(err)
+			}
+		}
+		for i := 0; i < 50; i++ {
+			w, created, e := s.CreateWorkflow(ctx, spec)
+			if e != nil {
+				s.Close()
+				t.Fatal(e)
+			}
+			if created {
+				createdCount++
+			}
+			if epoch == 0 && i == 0 {
+				workflowID, downloadID = w.ID, w.DownloadJobID
+			}
+			if w.ID == "" || w.DownloadJobID == "" || w.ID != workflowID || w.DownloadJobID != downloadID || w.UploadJobID != "" {
+				s.Close()
+				t.Fatal("duplicate or premature upload", epoch, i)
+			}
+		}
+		var n int
+		err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM jobs").Scan(&n)
+		if closeErr := s.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if err != nil || n != 1 {
+			t.Fatalf("jobs=%d err=%v", n, err)
+		}
+	}
+	if createdCount != 1 {
+		t.Fatalf("created %d workflows", createdCount)
+	}
+}
+
 func TestWorkflowAtomicRestartAndPrivateOnly(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "workflows.sqlite")
