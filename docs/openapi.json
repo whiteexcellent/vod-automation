@@ -187,9 +187,9 @@
               "type": "string",
               "pattern": "^[a-f0-9]{32}$"
             },
-            "description": "If supplied, must match current data identity; stale restored databases return 409. Required exactly once for media_waveform creation and verify_media creation."
+            "description": "If supplied, must match current data identity; stale restored databases return 409. Required exactly once for media_waveform, verify_media and cleanup creation."
           },
-          {"name":"X-VOD-Instance-ID","in":"header","required":false,"schema":{"type":"string","minLength":1,"maxLength":128},"description":"Required exactly once for media_waveform creation and verify_media creation; otherwise optional. The current Core instance must match."}
+          {"name":"X-VOD-Instance-ID","in":"header","required":false,"schema":{"type":"string","minLength":1,"maxLength":128},"description":"Required exactly once for media_waveform, verify_media and cleanup creation; otherwise optional. The current Core instance must match."}
         ]
       }
     },
@@ -4841,6 +4841,67 @@
             },
             "required":["kind","idempotency_key","payload"],
             "additionalProperties":false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "priority": {
+                "$ref": "#/components/schemas/JobPriority"
+              },
+              "not_before": {
+                "$ref": "#/components/schemas/JobNotBefore"
+              },
+              "kind": {
+                "const": "cleanup"
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "payload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "asset_id",
+                  "sha256",
+                  "bytes"
+                ],
+                "properties": {
+                  "asset_id": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{32}$"
+                  },
+                  "sha256": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  },
+                  "bytes": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              },
+              "channel_id": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "depends_on": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{32}$"
+                }
+              }
+            },
+            "required": [
+              "kind",
+              "idempotency_key",
+              "payload"
+            ],
+            "additionalProperties": false,
+            "description": "Remove only verified checkpoint files for a completed direct or HLS download. Requires both current identity headers. Returns asset_id and cleaned. A false value means there was nothing left to remove."
           },
           {
             "type": "object",

@@ -495,6 +495,9 @@ func run() error {
 	handlers[core.VerifyMediaKind] = mj.VerifyMedia
 	validators[core.VerifyMediaKind] = mj.ValidateVerification
 	caps[core.VerifyMediaKind] = core.Capability{Available: true}
+	handlers[core.CleanupKind] = mj.Cleanup
+	validators[core.CleanupKind] = mj.ValidateCleanup
+	caps[core.CleanupKind] = core.Capability{Available: true, Reason: "Only completed download checkpoints with matching registered media."}
 	if *disableMedia {
 		// Preserve queued work during setup. Do not claim tasks or advance a
 		// provider workflow merely because one of its tools is unavailable.

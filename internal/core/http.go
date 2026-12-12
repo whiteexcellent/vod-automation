@@ -360,7 +360,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		s.failure(w, jobs.ErrInvalid)
 		return
 	}
-	if request.Kind == VerifyMediaKind && (!waveformRequestScope(r) || r.Header.Get("X-VOD-Instance-ID") != s.InstanceID) {
+	if (request.Kind == VerifyMediaKind || request.Kind == CleanupKind) && (!waveformRequestScope(r) || r.Header.Get("X-VOD-Instance-ID") != s.InstanceID) {
 		s.failure(w, jobs.ErrConflict)
 		return
 	}

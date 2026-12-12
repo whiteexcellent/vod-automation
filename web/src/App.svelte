@@ -846,12 +846,17 @@
     finally { canceling = canceling.filter(id => id !== job.id); scheduleRefresh() }
   }
   const pendingKeys = new Map<string, string>()
-  async function submit(kind: 'verify_media' | 'media_probe' | 'media_export' | 'media_proxy' | 'media_download' | 'media_hls_download' | 'chat_overlay' | 'youtube_upload' | 'youtube_metadata' | 'youtube_thumbnail' | 'composition_export' | 'youtube_playlist_add', payload: unknown) {
+  async function cleanupDownload(asset:Asset){
+    if(!confirm(t('Remove remaining checkpoint files for this completed download? The registered video is kept.','Tamamlanmış indirmeden kalan geçici dosyalar silinsin mi? Kayıtlı video korunur.')))return
+    await submit('cleanup',{asset_id:asset.id,sha256:asset.sha256,bytes:asset.bytes})
+  }
+  async function submit(kind: 'cleanup' | 'verify_media' | 'media_probe' | 'media_export' | 'media_proxy' | 'media_download' | 'media_hls_download' | 'chat_overlay' | 'youtube_upload' | 'youtube_metadata' | 'youtube_thumbnail' | 'composition_export' | 'youtube_playlist_add', payload: unknown) {
     if (submitting || !can(kind)) return
     if (!nextTimeValid) { tell(t('Complete or clear the earliest start time.', 'Başlangıç saatini tamamlayın veya temizleyin.'), true); return }
     submitting = true
-    const scope = kind==='verify_media'?liveJobScope:undefined
-    if(kind==='verify_media'&&!scope){submitting=false;return}
+    const scoped=kind==='verify_media'||kind==='cleanup'
+    const scope = scoped?liveJobScope:undefined
+    if(scoped&&!scope){submitting=false;return}
     const key = JSON.stringify({ kind, payload, scope })
     const idem = pendingKeys.get(key) || newID()
     pendingKeys.set(key, idem)
@@ -1001,6 +1006,7 @@
   }
   const jobLabel = (kind: string) => ({
     verify_media: t('Verify file integrity','Dosya bütünlüğünü doğrula'),
+    cleanup: t('Clean download checkpoints','Geçici indirme dosyalarını temizle'),
     media_probe: t('Analyze media', 'Medya analizi'), media_export: t('Export video', 'Video çıktısı'),
     media_waveform:t('Analyze original audio waveform','Orijinal ses dalga biçimi analizi'),
     media_verify_import: t('Verify imported video', 'İçe alınan videoyu doğrula'),
@@ -1512,6 +1518,13 @@
             {/if}
             <div><strong>{jobLabel(job.kind)}</strong><small>{job.id.slice(0,8)} · {dateLabel(job.created_at)}</small></div><span class="status-pill" data-state={job.state}>{job.cancel_requested && job.state === 'running' ? t('Cancel requested', 'İptal istendi') : statusLabel(job.state)}</span></div>
             <div class="job-progress"><progress value={job.progress} max="100"></progress><span>{job.progress}%</span>{#if cancelEligible(job)}<button class="secondary" disabled={!jobsCurrent||!can('job_queue') || canceling.includes(job.id)} onclick={() => cancelJob(job)}>{t('Cancel', 'İptal')}</button>{/if}{#if resumeEligible(job)}<button class="secondary" disabled={!jobsCurrent||!can(job.kind) || canceling.includes(job.id)} onclick={() => resumeJob(job)}>{job.state === 'needs_review' ? (job.kind === 'youtube_upload' ? t('Resume checkpoint', 'Kontrol noktasından sürdür') : job.kind.startsWith('youtube_') ? t('Read-only reconciliation', 'Salt okunur uzlaştırma') : t('Verify / resume safely', 'Doğrula / güvenle sürdür')) : t('Resume', 'Sürdür')}</button>{/if}</div>
+            {#if downloaded && job.kind!=='media_verify_import' && job.state==='succeeded' && downloaded.asset.id===job.id && can('cleanup')}
+              <button class="secondary" disabled={!liveJobScope||!jobsCurrent||submitting} onclick={()=>cleanupDownload(downloaded.asset)}>{t('Clean download checkpoints','Geçici indirme dosyalarını temizle')}</button>
+            {/if}
+            {#if job.kind==='cleanup' && job.state==='succeeded' && job.result}
+              {@const cleaned=(job.result as {cleaned?:boolean}).cleaned}
+              {#if typeof cleaned==='boolean'}<small>{cleaned?t('Checkpoint files removed. Video retained.','Geçici dosyalar silindi. Video korundu.'):t('No remaining checkpoints.','Geçici indirme dosyası kalmamış.')}</small>{/if}
+            {/if}
             {#if job.kind==='verify_media' && job.state==='succeeded' && job.result}
               <small style="overflow-wrap:anywhere">{t('Verified SHA-256','Doğrulanan SHA-256')} · {(job.result as {sha256:string}).sha256}</small>
             {/if}

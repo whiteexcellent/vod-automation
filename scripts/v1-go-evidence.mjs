@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 
 const mapping=`3.1 -
 3.2 -
-4.1 core/integrity_job
+4.1 core/integrity_job core/cleanup_job
 4.2 jobs/cancel_batch core/cancel_batch jobs/lifecycle_fault
 4.3 jobs/workflow jobs/transfer_identity
 5.1 kick/client

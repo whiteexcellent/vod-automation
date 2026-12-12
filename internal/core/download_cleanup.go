@@ -184,6 +184,10 @@ func (m MediaJobs) completedDownload(ctx context.Context, id string) (completedD
 }
 
 func (m MediaJobs) cleanupCompletedDownload(ctx context.Context, id string, hashBudget int64) (cleaned bool, attempted int64, deferred bool, err error) {
+	return m.cleanupDownloadChecked(ctx, id, hashBudget, nil)
+}
+
+func (m MediaJobs) cleanupDownloadChecked(ctx context.Context, id string, hashBudget int64, guard func(jobs.Asset) error) (cleaned bool, attempted int64, deferred bool, err error) {
 	if ctx == nil {
 		return false, 0, false, jobs.ErrInvalid
 	}
@@ -218,6 +222,9 @@ func (m MediaJobs) cleanupCompletedDownload(ctx context.Context, id string, hash
 		}
 		if !ok || latest.job.Attempts != c.job.Attempts || !latest.job.UpdatedAt.Equal(c.job.UpdatedAt) || !bytes.Equal(latest.job.Payload, c.job.Payload) || !bytes.Equal(latest.job.Result, c.job.Result) || !sameCommittedAsset(latest.asset, c.asset) {
 			return jobs.ErrConflict
+		}
+		if guard != nil {
+			return guard(latest.asset)
 		}
 		return nil
 	})
