@@ -1,7 +1,7 @@
 package kick
 
 // Provider limitations checked against the official API documentation on
-// 2026-12-10 (https://docs.kick.com/llms.txt). The public channels and
+// 2026-12-12 (https://docs.kick.com/llms.txt). The public channels and
 // livestreams APIs describe live observations. The public chat API supports
 // sending/deleting messages; signed events deliver new messages, not a replay.
 // A stream ending or a successful connection does not establish media or chat

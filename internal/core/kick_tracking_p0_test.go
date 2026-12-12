@@ -15,6 +15,64 @@ import (
 	"github.com/whiteexcellent/vod-automation/internal/kick"
 )
 
+func TestKickRenamesAcrossRestartPreserveIndependentStreams(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	for epoch := 0; epoch < 2; epoch++ {
+		func() {
+			s, err := jobs.Open(ctx, filepath.Join(dir, "jobs.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			ch, err := chat.Open(ctx, filepath.Join(dir, "chat.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ch.Close()
+			m := KickMonitor{Channels: s, Chat: ch, Bus: jobs.NewBus()}
+			names := []string{"north", "south"}
+			for i, name := range names {
+				if epoch == 0 {
+					if _, err = s.CreateChannel(ctx, "kick", name); err != nil {
+						t.Fatal(err)
+					}
+				}
+				reg, e := s.RegisteredChannel(ctx, "kick", name)
+				if e != nil {
+					t.Fatal(e)
+				}
+				id := kick.BroadcasterID(9007199254740993 + i)
+				live := epoch == 0
+				status := &live
+				slug := name
+				if epoch == 1 {
+					slug = names[1-i]
+					if i == 1 {
+						status = nil
+					}
+				}
+				at := base.Add(time.Duration(epoch+1) * time.Second)
+				row := kick.Channel{BroadcasterID: id, Slug: slug, Stream: &kick.Stream{Live: status, Start: base}}
+				if err = m.observe(ctx, reg, row, at, at.Add(time.Millisecond)); err != nil {
+					t.Fatal(err)
+				}
+				bound, e := s.KickChannelByBroadcaster(ctx, id.String())
+				if e != nil || bound.ID != reg.ID || bound.Slug != name || bound.ProviderSlug != slug {
+					t.Fatal("archive identity changed", bound, e)
+				}
+			}
+			for i, name := range names {
+				streams, e := ch.Streams(ctx, name, 10)
+				if e != nil || len(streams) != 1 || streams[0].BroadcasterID != kick.BroadcasterID(9007199254740993+i).String() || (streams[0].EndedAt != nil) != (epoch == 1 && i == 0) {
+					t.Fatalf("%s epoch=%d streams=%+v err=%v", name, epoch, streams, e)
+				}
+			}
+		}()
+	}
+}
+
 func TestP0KickMonitorPinsIDAcrossRenameAndMissingStatus(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
