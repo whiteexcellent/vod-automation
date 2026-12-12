@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte'
+  import { storagePlan } from './storage-plan'
   import { api, ApiError, importAsset, importFilename, mergeItems, validWorkflowScope } from './api'
   import type { Asset, Channel, ChannelQueue, Health, Job, JobState, MediaInfo, ExportResult, Project, Storage, HardwareEncoder, WorkflowScope, DiagnosticsHealthResponse } from './api'
   import { blank, historyFor, edit, undo, redo, addClip, updateRange, splitClip, moveClip, exportPayload, exportAllowed, parseDocument, newID, MAX_CLIPS, timelineSignature as signature, validProjectName as validName, timelineCopyName, acknowledgeTimelineSave, shouldAutosaveTimeline, retainTimelineSelection, acceptJobUpdate, cancelEligible, resumeEligible } from './timeline'
@@ -230,7 +231,7 @@
       }
       if(freshAuth){assets=[];projects=[];jobs=[];channels=[];assetCursor='';projectCursor='';jobCursor='';assetPaged=false;projectPaged=false;jobPaged=false;jobOrders.clear();jobListScope=''}
       online=true
-      if (disk.status === 'fulfilled') storage = disk.value
+      storage = disk.status === 'fulfilled' ? disk.value : null
       if (media.status === 'fulfilled') {
         assets = newest(mergeItems(assets, media.value.items ?? []))
         if (!assetPaged) assetCursor = media.value.next_cursor
@@ -870,6 +871,8 @@
   let downloadURL = $state('')
   let downloadName = $state('')
   let downloadRate = $state<number | undefined>(0)
+  let allocations=$state<(number|undefined)[]>([0,0,0,0])
+  const estimate=$derived(storage&&online?storagePlan(storage.free_bytes,storage.reserve_bytes,allocations,downloadRate):null)
   let downloadAuthorized = $state(false)
   const downloadValid = $derived.by(() => {
     try {
@@ -1307,6 +1310,20 @@
         </div>
         {#if storage && !demo}
           <div class="storage"><div class="row"><span>{t('Free disk', 'Boş disk')}</span><strong>{formatBytes(storage.free_bytes)}</strong></div><div class="meter"><span style:width={Math.min(100, storage.reserve_bytes / Math.max(1, storage.free_bytes) * 100) + '%'}></span></div><small>{t('Reserved', 'Ayrılan')} {formatBytes(storage.reserve_bytes)} · {t('Import max', 'İçe aktarım üst sınırı')} {formatBytes(storage.max_import_bytes)}</small></div>
+          <details class="storage" data-testid="media-space-plan">
+            <summary>{t('Estimate disk space','Disk alanı hesapla')}</summary>
+            <p class="hint">{t('Additional MiB on this media drive. The estimate reserves no space.','Bu medya diskinde gereken ek MiB değerlerini girin. Hesaplama yer ayırmaz.')}</p>
+            {#each [t('New download','Yeni indirme'),t('Proxy','Vekil dosya'),t('Export','Çıktı'),t('Temporary files','Geçici dosyalar')] as label,i}
+              <label class="field">{label} (MiB)<input type="number" min="0" step="1" bind:value={allocations[i]} /></label>
+            {/each}
+            <div aria-live="polite">
+              {#if estimate}
+                <p>{t('Required','Gereken')} · {formatBytes(estimate.required)}</p>
+                <p class:warning-text={estimate.remaining<0}>{estimate.remaining<0?t('Shortfall','Eksik alan'):t('Left after reserve','Rezerv sonrası kalan')} · {formatBytes(Math.abs(estimate.remaining))}</p>
+                {#if estimate.seconds}<small>{t('Minimum time at direct download limit','Doğrudan indirme sınırında en kısa süre')} · {secondsLabel(estimate.seconds*1000)}</small>{/if}
+              {:else}<p>{t('Check the connection and whole MiB values.','Bağlantıyı ve tam sayı MiB değerlerini kontrol edin.')}</p>{/if}
+            </div>
+          </details>
         {/if}
       </aside>
 
