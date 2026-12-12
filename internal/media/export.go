@@ -348,6 +348,20 @@ func (s *Service) copyExport(ctx context.Context, req ExportRequest, infos []Med
 	return s.ffmpegRun(ctx, opts, appendOutput([]string{"-xerror", "-f", "concat", "-safe", "0", "-auto_convert", "0", "-protocol_whitelist", "file", "-format_whitelist", "concat," + inputFormats, "-i", path, "-map", "0", "-c", "copy"}, temp)...)
 }
 
+// Some decoders expose the last AAC block including its trailing padding.
+// The concat filter starts the next segment at the longest decoded track.
+// Bound the tail only for a complete, zero-origin track whose declared end
+// is corroborated by both the video and the container. Preserve real offsets.
+func concatAudioRange(base string, seg Segment, info MediaInfo, video, audio Stream) string {
+	if !fullSegment(seg) || audio.Codec != "aac" || audio.SampleRate <= 0 ||
+		audio.StartSeconds == nil || video.StartSeconds == nil || *audio.StartSeconds != 0 || *video.StartSeconds != 0 ||
+		!qualityFinite(audio.DurationSeconds) || audio.DurationSeconds <= 0 ||
+		audio.DurationSeconds != video.DurationSeconds || audio.DurationSeconds != info.DurationSeconds {
+		return base
+	}
+	return base + ":end=" + strconv.FormatFloat(audio.DurationSeconds, 'f', 9, 64)
+}
+
 func encodeArgs(segments []Segment, infos []MediaInfo, temp string, report *Report, threads int, copyAudio bool) ([]string, error) {
 	if len(segments) == 0 || len(segments) != len(infos) || (copyAudio && (len(segments) != 1 || !fullSegment(segments[0]))) {
 		return nil, errors.New("invalid encode segment or audio-copy selection")
@@ -408,7 +422,11 @@ func encodeArgs(segments []Segment, infos []MediaInfo, temp string, report *Repo
 		fmt.Fprintf(&concatInputs, "[v%d]", i)
 		if !copyAudio {
 			for j, a := range audio {
-				filters = append(filters, fmt.Sprintf("[%d:%d]atrim=%s[a%d_%d]", i, a.Index, rangeArgs, i, j))
+				audioRange := rangeArgs
+				if len(segments) > 1 {
+					audioRange = concatAudioRange(rangeArgs, seg, info, v, a)
+				}
+				filters = append(filters, fmt.Sprintf("[%d:%d]atrim=%s[a%d_%d]", i, a.Index, audioRange, i, j))
 				fmt.Fprintf(&concatInputs, "[a%d_%d]", i, j)
 			}
 		}
