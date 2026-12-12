@@ -68,7 +68,7 @@ func runWithInput(ctx context.Context, args []string, in io.Reader, out, stderr 
 		return runScheduledCLI(ctx, cmd, args[1:], in, out)
 	case "admin-enroll", "admin-rotate":
 		return runAdminEnrollment(ctx, cmd, args[1:], in, out)
-	case "verify-update", "plan-update", "stage-update", "inspect-update", "inspect-update-activation", "recover-update-stage", "abandon-update-stage":
+	case "verify-update", "plan-update", "stage-update", "inspect-update", "inspect-update-activation", "inspect-update-slot", "recover-update-stage", "abandon-update-stage":
 		return runUpdate(ctx, cmd, args[1:], out, stderr)
 	}
 	if cmd == "proxy-gc" {

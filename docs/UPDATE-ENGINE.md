@@ -115,3 +115,11 @@ Use `errors.Is` for `ErrInvalid`, `ErrSignature`, `ErrVersion`, `ErrIntegrity`, 
 Focused Go tests exercise the existing verifier and the new isolated staging API using synthetic local package bytes, including pre-write rejection, same-length package tamper, manifest/key/plan/platform/version mismatch, cancellation retaining partial bytes, unsafe path/junction/hardlink rejection, journal corruption and ordering, replay, explicit stage and rollback recovery, and separate test subprocess reopening/cross-process lock contention. No actual updater process is executed.
 
 Still open for V1 product acceptance: a trusted installed-version/configuration source, distribution/channel policy and signed release retrieval, installed application quiescence, backup/restore compatibility, a reviewed native activation and rollback adapter for actual Core/tray binaries, migration safety, native old-to-new-to-old installation testing, post-activation health checks, native power-loss/ENOSPC validation, and UI integration. The offline CLI is limited to verification, planning, isolated staging, evidence inspection, staging receipt recovery and staging abandonment. A rollback tombstone is not a binary rollback or a data backup. The engine must not be exposed as an installed updater before independent integration and review.
+
+## Offline slot verification · 2026-12-12
+
+With all writers stopped after a maintenance transaction, run:
+
+    vod-maintenance inspect-update-slot --expected-activation-plan PLAN --plan-sha256 SHA256 --public-key KEY
+
+Use a separately reviewed activation plan and trust anchor outside all transaction roots. The command checks the signed staging evidence and terminal activation receipt, reads the selection markers before and after verifying the selected Core executable and sealed jobs SQLite database, and rechecks the pinned roots. It checks the data hash, schema, SQLite integrity, foreign keys and installation identity. The result is evidence only. It does not launch a binary, inspect a live service, authorize activation or restore files. Pending, absent and conflicting receipts, missing markers after a switch, unexpected SQLite sidecars, or changed bytes fail verification. Do not use this historical hash check after ordinary user writes have resumed.

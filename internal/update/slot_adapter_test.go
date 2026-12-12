@@ -245,6 +245,9 @@ func TestV2SlotActivation(t *testing.T) {
 				if err := os.Remove(filepath.Join(p.InstallRoot, p.ID+".selected")); err != nil {
 					t.Fatal(err)
 				}
+				if got, err := InspectReceiptSlot(t.Context(), p, key); !errors.Is(err, ErrReview) || got.State != ActivationReview {
+					t.Fatal("missing selection accepted", got, err)
+				}
 				if _, err := a.Observe(t.Context(), p); !errors.Is(err, ErrReview) {
 					t.Fatal(err)
 				}
@@ -264,6 +267,9 @@ func TestV2SlotActivation(t *testing.T) {
 					t.Fatal(e)
 				}
 				before := digest(d)
+				if got, err := InspectReceiptSlot(t.Context(), p, key); !errors.Is(err, ErrIntegrity) || got.State != ActivationReview {
+					t.Fatal("modified data accepted", got, err)
+				}
 				_, e = RollbackActivation(t.Context(), p, key, "rollback:"+p.ID, a)
 				if e == nil || digest(d) != before {
 					t.Fatal("rollback discarded candidate data", e)

@@ -130,6 +130,10 @@ func (a *SlotAdapter) selected(ctx context.Context, p ActivationPlan) (bool, err
 	if err := a.guard(ctx, p); err != nil {
 		return false, err
 	}
+	return readSlotSelection(p)
+}
+
+func readSlotSelection(p ActivationPlan) (bool, error) {
 	root, err := safeDir(p.InstallRoot)
 	if err != nil {
 		return false, err
@@ -352,27 +356,54 @@ func (a *SlotAdapter) ResolveReceiptSlot(ctx context.Context, p ActivationPlan, 
 	if err := a.guard(ctx, p); err != nil {
 		return "", "", err
 	}
-	receipt, err := InspectActivation(ctx, p, key)
+	receipt, err := InspectReceiptSlot(ctx, p, key)
 	if err != nil {
 		return "", "", err
 	}
-	if receipt.State != ActivationCommitted && receipt.State != ActivationRolledBack {
-		return "", "", ErrReview
-	}
-	next, err := a.selected(ctx, p)
-	if err != nil {
+	if err = a.guard(ctx, p); err != nil {
 		return "", "", err
 	}
-	if next != (receipt.State == ActivationCommitted) {
-		return "", "", ErrReview
-	}
-	b, d := slotPaths(p, next)
-	id := p.Old
-	if next {
-		id = p.Next
-	}
-	if err = verifySlot(ctx, b, d, id); err != nil {
-		return "", "", err
-	}
+	b, d := slotPaths(p, receipt.State == ActivationCommitted)
 	return b, d, nil
+}
+
+// InspectReceiptSlot verifies the quiescent, selected binary and jobs DB
+// against a terminal receipt under the same staging lock. This evidence
+// never authorizes startup or substitutes for a runtime maintenance lease.
+func InspectReceiptSlot(ctx context.Context, p ActivationPlan, key string) (ActivationResult, error) {
+	return withActivation(ctx, p, key, func(s *activationSession, j *activationJournal) (ActivationResult, error) {
+		if j == nil {
+			return ActivationResult{}, ErrReview
+		}
+		r := j.result()
+		if r.State != ActivationCommitted && r.State != ActivationRolledBack {
+			return ActivationResult{}, ErrReview
+		}
+		next := r.State == ActivationCommitted
+		check := func() error {
+			selected, err := readSlotSelection(p)
+			if err != nil {
+				return err
+			}
+			if selected != next {
+				return ErrReview
+			}
+			return nil
+		}
+		err := s.call(ctx, func() error {
+			if err := check(); err != nil {
+				return err
+			}
+			b, d := slotPaths(p, next)
+			id := p.Old
+			if next {
+				id = p.Next
+			}
+			if err := verifySlot(ctx, b, d, id); err != nil {
+				return err
+			}
+			return check()
+		})
+		return r, err
+	})
 }

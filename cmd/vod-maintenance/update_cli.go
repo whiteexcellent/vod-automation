@@ -21,6 +21,7 @@ func updateUsage(w io.Writer) {
 	fmt.Fprintln(w, "  vod-maintenance recover-update-stage --expected-plan FILE --plan-sha256 SHA256 --staging-root PATH --public-key FILE --confirm-recover recover:PLAN_ID")
 	fmt.Fprintln(w, "  vod-maintenance abandon-update-stage --expected-plan FILE --plan-sha256 SHA256 --staging-root PATH --public-key FILE --confirm-abandon abandon:PLAN_ID")
 	fmt.Fprintln(w, "  vod-maintenance inspect-update-activation --expected-activation-plan FILE --plan-sha256 SHA256 --public-key FILE")
+	fmt.Fprintln(w, "  vod-maintenance inspect-update-slot --expected-activation-plan FILE --plan-sha256 SHA256 --public-key FILE")
 	fmt.Fprintln(w, "Offline updates require separately trusted key, installed version and reviewed plan; stage only copies signed bytes into an existing private update-staging directory. Recover only completes a missing receipt for an already verified complete copy. Abandon records a permanent staging tombstone (rolled_back) and retains all bytes. Neither changes installed software or data. Inspection reports evidence, not current runtime health. No install, activation or installed rollback command is available.")
 }
 
@@ -157,7 +158,7 @@ func runUpdate(ctx context.Context, cmd string, args []string, out, stderr io.Wr
 		required = append(review, "public-key", "confirm-recover")
 	case "abandon-update-stage":
 		required = append(review, "public-key", "confirm-abandon")
-	case "inspect-update-activation":
+	case "inspect-update-activation", "inspect-update-slot":
 		required = []string{"expected-activation-plan", "plan-sha256", "public-key"}
 	default:
 		return update.ErrInvalid
@@ -173,7 +174,7 @@ func runUpdate(ctx context.Context, cmd string, args []string, out, stderr io.Wr
 		}
 		return json.NewEncoder(out).Encode(p)
 	}
-	if cmd == "inspect-update-activation" {
+	if cmd == "inspect-update-activation" || cmd == "inspect-update-slot" {
 		p, err := update.ReadReviewedActivationPlan(ctx, v["expected-activation-plan"], v["plan-sha256"])
 		if err != nil {
 			return err
@@ -182,6 +183,18 @@ func runUpdate(ctx context.Context, cmd string, args []string, out, stderr io.Wr
 			if err := update.RequireExternalUpdateFiles(root, v["expected-activation-plan"], v["public-key"]); err != nil {
 				return err
 			}
+		}
+		if cmd == "inspect-update-slot" {
+			r, err := update.InspectReceiptSlot(ctx, p, v["public-key"])
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(out).Encode(struct {
+				update.ActivationResult
+				SelectedSlotVerified  bool `json:"selected_slot_verified"`
+				CurrentHealthVerified bool `json:"current_health_verified"`
+				EvidenceOnly          bool `json:"evidence_only"`
+			}{ActivationResult: r, SelectedSlotVerified: true, EvidenceOnly: true})
 		}
 		r, err := update.InspectActivation(ctx, p, v["public-key"])
 		if r.State == "" {

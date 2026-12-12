@@ -450,6 +450,10 @@ func TestCLIUpdateActivationInspectionNoAdapter(t *testing.T) {
 	path := filepath.Join(f.home, "activation-plan.json")
 	writeUpdateCLIFixture(t, path, planBytes)
 	args := []string{"inspect-update-activation", "--expected-activation-plan", path, "--plan-sha256", updateCLIHash(planBytes), "--public-key", f.key}
+	slotArgs := append([]string{"inspect-update-slot"}, args[1:]...)
+	if b, e := updateCLIRun(t, ctx, slotArgs); !errors.Is(e, update.ErrReview) || len(b) != 0 {
+		t.Fatal("absent receipt verified", e, string(b))
+	}
 	raw, err := updateCLIRun(t, ctx, args)
 	var report struct {
 		update.ActivationResult
@@ -484,6 +488,9 @@ func TestCLIUpdateActivationInspectionNoAdapter(t *testing.T) {
 	raw, err = updateCLIRun(t, ctx, args)
 	if !errors.Is(err, update.ErrReview) || json.Unmarshal(raw, &report) != nil || report.State != update.ActivationPending || !report.EvidenceOnly || report.CurrentHealthVerified {
 		t.Fatal("pending activation did not require review", err, string(raw))
+	}
+	if b, e := updateCLIRun(t, ctx, slotArgs); !errors.Is(e, update.ErrReview) || len(b) != 0 {
+		t.Fatal("pending receipt verified", e, string(b))
 	}
 	entries, err := os.ReadDir(journal)
 	if err != nil || len(entries) != 1 || entries[0].Name() != "intent.json" {
