@@ -80,6 +80,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/jobs/{id}", s.getJob)
 	mux.HandleFunc("GET /api/v1/jobs/{id}/render-checkpoint", s.fullRenderCheckpoint)
 	mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.cancelJob)
+	mux.HandleFunc("POST /api/v1/jobs/cancel-queued", s.cancelQueued)
 	mux.HandleFunc("PUT /api/v1/jobs/{id}/schedule", s.setJobSchedule)
 	mux.HandleFunc("POST /api/v1/jobs/{id}/resume", s.resumeJob)
 	mux.HandleFunc("POST /api/v1/automation/pause", func(w http.ResponseWriter, r *http.Request) { s.pause(w, r, true) })
@@ -520,6 +521,37 @@ func (s *Server) setJobSchedule(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, 200, j)
 }
 
+func (s *Server) cancelQueued(w http.ResponseWriter, r *http.Request) {
+	if !waveformRequestScope(r) || r.Header.Get("X-VOD-Instance-ID") != s.InstanceID {
+		s.failure(w, jobs.ErrConflict)
+		return
+	}
+	var body struct {
+		Items []jobs.QueuedSelection `json:"items"`
+	}
+	if err := readJSON(w, r, &body); err != nil {
+		s.failure(w, jobs.ErrInvalid)
+		return
+	}
+	for _, v := range body.Items {
+		// Waveform jobs require their own source and range review.
+		if !localID.MatchString(v.ID) || v.Kind == AudioWaveformKind {
+			s.failure(w, jobs.ErrInvalid)
+			return
+		}
+	}
+	canceled, err := s.Store.CancelQueued(r.Context(), r.Header.Get("X-VOD-Data-ID"), body.Items)
+	if err != nil {
+		s.failure(w, err)
+		return
+	}
+	ids := make([]string, 0, len(canceled))
+	for _, j := range canceled {
+		s.Bus.Publish(jobs.Event{Type: "job", ID: j.ID, State: j.State})
+		ids = append(ids, j.ID)
+	}
+	jsonResponse(w, 200, map[string]any{"ids": ids})
+}
 func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 	// Waveform cancellation is an identity-fenced mutation even when
 	// initiated from the general queue rather than the source panel.

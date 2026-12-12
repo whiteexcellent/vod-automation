@@ -320,6 +320,29 @@
         }
       }
     },
+    "/jobs/cancel-queued": {
+      "post": {
+        "summary":"Cancel one to fifty observed queued jobs atomically",
+        "description":"Requires both current identity headers. Rejects duplicate IDs and media_waveform. No running job is stopped. A stale observation rejects the whole request. Ambiguous external effects can require review. Read back job states after cancellation.",
+        "parameters":[
+          {"name":"X-VOD-Data-ID","in":"header","required":true,"schema":{"type":"string","pattern":"^[a-f0-9]{32}$"}},
+          {"name":"X-VOD-Instance-ID","in":"header","required":true,"schema":{"type":"string","minLength":1,"maxLength":128}}
+        ],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{
+          "type":"object","additionalProperties":false,"required":["items"],"properties":{
+            "items":{"type":"array","minItems":1,"maxItems":50,"items":{
+              "type":"object","additionalProperties":false,"required":["id","kind","attempts","updated_at"],
+              "properties":{"id":{"type":"string","pattern":"^[a-f0-9]{32}$"},"kind":{"type":"string","minLength":1},"attempts":{"type":"integer","minimum":0},"updated_at":{"type":"string","format":"date-time"}}
+            }}
+          }
+        }}}},
+        "responses":{
+          "200":{"description":"IDs in request order","content":{"application/json":{"schema":{"type":"object","required":["ids"],"properties":{"ids":{"type":"array","items":{"type":"string"}}}}}}},
+          "400":{"description":"Invalid selection"},
+          "409":{"description":"Missing or stale identity, job changed or no longer queued"}
+        }
+      }
+    },
     "/jobs/{id}/cancel": {
       "post": {
         "summary": "cancel a supported job",

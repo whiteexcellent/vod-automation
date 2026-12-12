@@ -134,6 +134,37 @@ try {
   assert.equal((await partial.arrayBuffer()).byteLength, 16)
   await ui("document.querySelector('video')?.readyState >= 1", 'range-based video preview metadata', 15000)
   console.log('PASS browser import, registered bytes, HTTP Range 206, real video metadata')
+  const deferredChecks = []
+  for (let i = 0; i < 2; i++) {
+    deferredChecks.push(await json(base + '/jobs', {
+      method:'POST', headers:{'Content-Type':'application/json','X-VOD-Instance-ID':instance,'X-VOD-Data-ID':health.data_id},
+      body:JSON.stringify({kind:'verify_media',idempotency_key:randomUUID(),not_before:new Date(Date.now()+3600000).toISOString(),
+        payload:{asset_id:asset.id,sha256:asset.sha256,bytes:asset.bytes}})
+    }))
+  }
+  await click('Verify SHA-256')
+  await ui(`document.body.innerText.includes('Verified SHA-256 · ${asset.sha256}')`, 'verified media receipt')
+  console.log('PASS queued media integrity check displays the registered SHA-256')
+  for (const j of deferredChecks) {
+    const selector = `document.querySelector('input[aria-label="Select queued task ${j.id.slice(0,8)}"]')`
+    await ui(`${selector}?.disabled===false`, 'select scheduled verification')
+    await evaluate(`${selector}.click()`)
+  }
+  const confirmBatch = e => {
+    const msg=JSON.parse(e.data)
+    if(msg.method==='Page.javascriptDialogOpening'){
+      const accept=msg.params.type==='confirm' && msg.params.message.startsWith('Cancel 2 queued tasks?')
+      void command('Page.handleJavaScriptDialog',{accept})
+    }
+  }
+  ws.addEventListener('message',confirmBatch)
+  try { await click('Cancel selected (2/50)') }
+  finally { ws.removeEventListener('message',confirmBatch) }
+  for (const j of deferredChecks) {
+    await waitFor(async()=> (await json(base+'/jobs/'+j.id)).state==='canceled','batch cancellation receipt')
+  }
+  console.log('PASS confirmed two scheduled jobs canceled together from the queue')
+  await click('Studio')
   assert.equal(health.capabilities.media_proxy.available,true)
   await click('Create preview proxy')
   const proxyJob = await waitFor(async()=>{

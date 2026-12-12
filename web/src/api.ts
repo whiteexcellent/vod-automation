@@ -278,6 +278,10 @@ export const api = {
     request<Job>('/jobs', 'POST', { kind, idempotency_key: key, payload, ...schedule },expectedDataId,15_000,expectedInstanceId),
   setJobSchedule: (id: string, schedule: JobSchedule, expected: JobSchedule,scope?:WorkflowScope) => request<Job>(`/jobs/${idPath(id)}/schedule`, 'PUT', { ...schedule, expected },scope?.dataId,15_000,scope?.instanceId),
   cancelJob: (id: string,scope:WorkflowScope) => scopedJobMutation<Job>(`/jobs/${idPath(id)}/cancel`,scope),
+  cancelQueued: (items:Pick<Job,'id'|'kind'|'attempts'|'updated_at'>[],scope:WorkflowScope) => {
+    if(!validWorkflowScope(scope))throw new ApiError(409,'Current Core and data identity required')
+    return request<{ids:string[]}>('/jobs/cancel-queued','POST',{items},scope.dataId,15_000,scope.instanceId)
+  },
   resumeJob: (id: string,scope:WorkflowScope,timeout=15_000) => scopedJobMutation<Job>(`/jobs/${idPath(id)}/resume`,scope,timeout),
   pause: (paused: boolean) => request<{ paused: boolean }>(`/automation/${paused ? 'pause' : 'resume'}`, 'POST'),
   content: (id: string) => `${base}/assets/${idPath(id)}/content`,

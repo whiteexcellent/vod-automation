@@ -750,6 +750,41 @@
   let submitting = $state(false)
   let automationBusy = $state(false)
   let canceling = $state<string[]>([])
+  type QueueSelection = Pick<Job,'id'|'kind'|'attempts'|'updated_at'>
+  let batch = $state<QueueSelection[]>([])
+  let batchBusy = $state(false)
+  const selectionScope=$derived(section==='queue'&&jobsCurrent?JSON.stringify([jobScopeKey(liveJobScope),adminView.generation]):'')
+  $effect(()=>{ selectionScope; batch=[] })
+  const batchStale=$derived(batch.some(v=>!jobs.some(j=>j.id===v.id&&j.kind===v.kind&&j.state==='queued'&&!j.cancel_requested&&j.attempts===v.attempts&&j.updated_at===v.updated_at)))
+  function selectQueued(job:Job,checked:boolean){
+    if(batchBusy||!selectionScope)return
+    batch=batch.filter(v=>v.id!==job.id)
+    if(checked&&batch.length<50&&job.state==='queued'&&!job.cancel_requested&&job.kind!==WAVEFORM_KIND){
+      const {id,kind,attempts,updated_at}=job
+      batch=[...batch,{id,kind,attempts,updated_at}]
+    }
+  }
+  async function cancelSelected(){
+    const scope=liveJobScope,key=selectionScope,selected=batch
+    if(!scope||!key||batchBusy||batchStale||!selected.length||canceling.length||!can('job_queue'))return
+    if(!confirm(t(`Cancel ${selected.length} queued tasks? Dependent tasks may also stop. Running tasks will continue.`,`${selected.length} kuyruk işi iptal edilsin mi? Bağımlı işler de durabilir. Çalışan işler devam edecek.`)))return
+    batchBusy=true
+    const ids=selected.map(v=>v.id)
+    canceling=[...canceling,...ids]
+    try{
+      const result=await api.cancelQueued(selected,scope)
+      if(key!==selectionScope)return
+      if(!Array.isArray(result.ids)||result.ids.length!==ids.length||result.ids.some((id,i)=>id!==ids[i]))throw Error()
+      tell(t(`Cancellation recorded for ${ids.length} tasks. Check any items requiring review.`,`${ids.length} iş için iptal kaydedildi. İnceleme bekleyen işleri kontrol edin.`))
+    }catch{
+      if(key===selectionScope)tell(t('Batch cancellation was not confirmed. Check the refreshed queue before retrying.','Toplu iptal doğrulanamadı. Tekrar denemeden önce yenilenen kuyruğu kontrol edin.'),true)
+    }finally{
+      if(key===selectionScope){batch=[];jobListScope=''}
+      canceling=canceling.filter(id=>!ids.includes(id))
+      batchBusy=false
+      scheduleRefresh()
+    }
+  }
   let nextPriority = $state(0)
   let nextTime = $state('')
   let nextTimeValid = $state(true)
@@ -1397,6 +1432,13 @@
     {#if !demo&&!jobsCurrent}<p class="banner warning" role="status">{t('Job list or Core identity is not verified current. Refresh before canceling or resuming existing jobs.','İş listesi veya çekirdek kimliğinin güncelliği doğrulanmadı. Mevcut işleri iptal etmeden veya sürdürmeden önce yenileyin.')}</p>{/if}
     <div class="stat-grid">{#each ['queued','running','succeeded','needs_review'] as state}<div class="panel stat"><span>{statusLabel(state as JobState)}</span><strong>{demo ? '—' : jobs.filter(j => j.state === state).length}</strong><small>{t('Loaded records', 'Yüklenen kayıtlar')}</small></div>{/each}</div>
     <section class="panel"><div class="panel-head"><h2>{t('Jobs', 'İşler')}</h2><span class="subtle">{!demo && eventConnected ? t('Live updates', 'Canlı güncelleme') : t('Refresh updates', 'Yenileyerek güncelle')}</span></div>
+      {#if batch.length}
+        <div class="padded">
+          <button class="secondary" disabled={batchBusy||batchStale||!!canceling.length||!selectionScope} onclick={cancelSelected}>{t('Cancel selected','Seçilenleri iptal et')} ({batch.length}/50)</button>
+          <button class="quiet" disabled={batchBusy} onclick={()=>batch=[]}>{t('Clear selection','Seçimi temizle')}</button>
+          {#if batchStale}<p role="status">{t('The queue changed. Clear the selection and review the tasks again.','Kuyruk değişti. Seçimi temizleyip işleri yeniden inceleyin.')}</p>{/if}
+        </div>
+      {/if}
       {#if demo}<div class="empty">{t('No real tasks are shown in demo.', 'Demoda gerçek işler gösterilmez.')}</div>{:else}
         {#each jobs as job (job.id)}
           {@const retry=queueRetryEvidence(job)}
@@ -1408,7 +1450,12 @@
           {@const downloaded = ['media_download','media_hls_download','media_verify_import'].includes(job.kind) ? asDownload(job.result) : null}
           {@const archive = job.kind === 'channel_archive' && job.state === 'succeeded' ? (job.result as {archive?: {path?: string; sha256?: string; bytes?: number}} | null)?.archive : null}
           {@const overlayStats = ['chat_overlay','multitrack_export','multitrack_preview'].includes(job.kind) ? (job.result as {chat?: {rendered?: number; seen?: number; skipped?: number; replaced?: number; text_truncated?: number}; coverage_complete?: boolean} | null) : null}
-          <article class="job-row"><div class="job-main"><div><strong>{jobLabel(job.kind)}</strong><small>{job.id.slice(0,8)} · {dateLabel(job.created_at)}</small></div><span class="status-pill" data-state={job.state}>{job.cancel_requested && job.state === 'running' ? t('Cancel requested', 'İptal istendi') : statusLabel(job.state)}</span></div>
+          <article class="job-row"><div class="job-main">
+            {#if selectionScope&&can('job_queue')&&job.state==='queued'&&!job.cancel_requested&&job.kind!==WAVEFORM_KIND}
+              {@const picked=batch.some(v=>v.id===job.id)}
+              <input type="checkbox" aria-label={t('Select queued task','Kuyruktaki işi seç')+' '+job.id.slice(0,8)} checked={picked} disabled={batchBusy||canceling.includes(job.id)||(!picked&&batch.length>=50)} onchange={event=>selectQueued(job,event.currentTarget.checked)}/>
+            {/if}
+            <div><strong>{jobLabel(job.kind)}</strong><small>{job.id.slice(0,8)} · {dateLabel(job.created_at)}</small></div><span class="status-pill" data-state={job.state}>{job.cancel_requested && job.state === 'running' ? t('Cancel requested', 'İptal istendi') : statusLabel(job.state)}</span></div>
             <div class="job-progress"><progress value={job.progress} max="100"></progress><span>{job.progress}%</span>{#if cancelEligible(job)}<button class="secondary" disabled={!jobsCurrent||!can('job_queue') || canceling.includes(job.id)} onclick={() => cancelJob(job)}>{t('Cancel', 'İptal')}</button>{/if}{#if resumeEligible(job)}<button class="secondary" disabled={!jobsCurrent||!can(job.kind) || canceling.includes(job.id)} onclick={() => resumeJob(job)}>{job.state === 'needs_review' ? (job.kind === 'youtube_upload' ? t('Resume checkpoint', 'Kontrol noktasından sürdür') : job.kind.startsWith('youtube_') ? t('Read-only reconciliation', 'Salt okunur uzlaştırma') : t('Verify / resume safely', 'Doğrula / güvenle sürdür')) : t('Resume', 'Sürdür')}</button>{/if}</div>
             {#if job.kind==='verify_media' && job.state==='succeeded' && job.result}
               <small style="overflow-wrap:anywhere">{t('Verified SHA-256','Doğrulanan SHA-256')} · {(job.result as {sha256:string}).sha256}</small>
