@@ -103,8 +103,13 @@ test('queue action eligibility preserves explicit waiting-space and reconciliati
     assert(resumeEligible({ kind, state: 'waiting_space' }))
     assert(!resumeEligible({ kind, state: 'running' }))
   }
-  for (const kind of ['youtube_upload', 'media_download', 'media_hls_download']) assert(resumeEligible({ kind, state: 'needs_review' }))
-  for (const kind of ['media_export', 'chat_overlay', 'composition_export', 'youtube_metadata', 'media_probe']) assert(!resumeEligible({ kind, state: 'needs_review' }))
+  for (const kind of ['youtube_upload', 'media_download', 'media_hls_download', 'youtube_metadata', 'youtube_playlist_add']) {
+    assert(resumeEligible({ kind, state: 'needs_review' }))
+    assert(!resumeEligible({ kind, state: 'needs_review', cancel_requested: true }))
+  }
+  for (const kind of ['media_export', 'chat_overlay', 'composition_export', 'youtube_thumbnail', 'media_verify_import', 'media_probe']) assert(!resumeEligible({ kind, state: 'needs_review' }))
+  assert(cancelEligible({ kind: 'media_download', state: 'needs_review', cancel_requested: false }))
+  assert(!cancelEligible({ kind: 'media_download', state: 'needs_review', cancel_requested: true }))
 })
 
 test('restricted HLS and explicit overlay range validation', () => {

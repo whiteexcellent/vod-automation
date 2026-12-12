@@ -2,7 +2,7 @@
 
 | Sınır | Uygulanan kontrol | İnceleme kaynağı |
 | --- | --- | --- |
-| Yerel yönetim | Loopback dinleyici, oturum ve origin kontrolleri | `internal/core/http.go`, `internal/core/http_test.go` |
+| Yerel yönetim | Dış katman AdminGate; açık auth-required başlangıcı, OS-doğrulanmış verifier-store/DataID bağlaması, oturum/CSRF/Host/Origin; yalnız açık PC legacy seçeneği kimlik doğrulamasızdır | `internal/adminauth`, `internal/core/admin_auth.go`, `internal/core/admin_startup.go`, `cmd/vod-core/main.go` |
 | Sağlayıcı işlemleri | Kanal kimliği kontrolü, korumalı OAuth verileri ve yükleme oturumu | `internal/oauth`, `internal/youtube` |
 | Kick teslimatı | İmza, zaman damgası ve teslimat kimliği doğrulaması | `internal/kick`, `internal/core/kickchat.go` |
 | Uzak ajan | TLS, cihaz kapsamı, süreli görev sahipliği | `internal/remote` |

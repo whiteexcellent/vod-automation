@@ -19,6 +19,11 @@ func (s *Coordinator) Cancel(ctx context.Context, id string) (Job, error) {
 		if e != nil {
 			return Job{}, e
 		}
+		// An expired opt-in job is otherwise explicitly recoverable. Preserve
+		// an administrative cancellation even if expiry won the race.
+		if _, optedIn := optedInDownload(j); optedIn && j.State == StateNeedsReview && j.Reason == "lease_expired" {
+			return scanJob(tx.QueryRowContext(ctx, "UPDATE remote_jobs SET reason='cancel_requested',updated_ms=? WHERE id=? AND state='needs_review' AND reason='lease_expired' RETURNING "+jobCols, now, id))
+		}
 		if j.State != StateQueued && j.State != StateLeased {
 			return j, nil
 		}

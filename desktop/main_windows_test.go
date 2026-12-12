@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,13 +26,22 @@ func TestNativeStudioRequiresMatchingCore(t *testing.T) {
 		}
 		switch mode.Load() {
 		case 0:
-			fmt.Fprintf(w, `{"status":"ok","instance_id":%q}`, id)
+			fmt.Fprintf(w, `{"status":"ok","mode":"pc","instance_id":%q}`, id)
 		case 1:
 			io.WriteString(w, `{"status":"ok","instance_id":"foreign"}`)
 		case 2:
 			w.WriteHeader(503)
 		case 3:
 			io.WriteString(w, strings.Repeat("x", 65537))
+		case 4:
+			fmt.Fprintf(w, `{"status":"ok","mode":"server","instance_id":%q}`, id)
+		case 5:
+			fmt.Fprintf(w, `{"status":"ok","mode":"hybrid","instance_id":%q}`, id)
+		case 6:
+			fmt.Fprintf(w, `{"status":"ok","instance_id":%q}`, id)
+		case 7:
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprintf(w, `{"status":"ok","mode":"pc","instance_id":%q}`, id)
 		}
 	}))
 	defer s.Close()
@@ -38,7 +49,7 @@ func TestNativeStudioRequiresMatchingCore(t *testing.T) {
 	if err := checkCoreAt(ctx, s.URL, id); err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range []int32{1, 2, 3} {
+	for _, m := range []int32{1, 2, 3, 4, 5, 6, 7} {
 		mode.Store(m)
 		if err := checkCoreAt(ctx, s.URL, id); err == nil {
 			t.Errorf("accepted unhealthy or foreign core: %d", m)
@@ -58,5 +69,21 @@ func TestNativeStudioDoesNotFollowHealthRedirect(t *testing.T) {
 	defer s.Close()
 	if err := checkCoreAt(context.Background(), s.URL, strings.Repeat("b", 64)); err == nil || calls.Load() != 0 {
 		t.Fatal("health redirect accepted")
+	}
+}
+
+func TestNativeWebViewProfilePathValidation(t *testing.T) {
+	root := t.TempDir()
+	if err := validateWebviewDataDir(filepath.Join(root, "new", "profile")); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "not-directory")
+	if err := os.WriteFile(file, []byte("retain"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"relative", filepath.Join(root, ".legacy-local", "profile"), file, filepath.Join(file, "profile")} {
+		if err := validateWebviewDataDir(p); err == nil {
+			t.Fatalf("accepted invalid path %q", p)
+		}
 	}
 }

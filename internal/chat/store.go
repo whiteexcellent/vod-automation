@@ -34,7 +34,11 @@ const maxEncodedMetadataBytes = 6 * (16 << 10)
 // arrays, the escaped message and identity fields, and the envelope.
 const maxJSONLLineBytes = 384 << 10
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db           *sql.DB
+	path         string
+	snapshotSlot chan struct{}
+}
 type Message struct {
 	Channel   string          `json:"channel"`
 	ID        string          `json:"message_id"`
@@ -56,7 +60,10 @@ type Stream struct {
 	EndedAt       *time.Time `json:"ended_at,omitempty"`
 	EndSource     string     `json:"end_source,omitempty"`
 	LastObserved  time.Time  `json:"last_observed"`
-	VODStatus     string     `json:"vod_status"`
+	// A polling response can arrive after a newer signed observation.
+	// Its request start fences which rows an offline response may bound.
+	ObservationStarted time.Time `json:"-"`
+	VODStatus          string    `json:"vod_status"`
 }
 
 func Open(ctx context.Context, path string) (*Store, error) {
@@ -71,19 +78,63 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	db.SetMaxIdleConns(1)
 	for _, q := range []string{
 		"PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL", "PRAGMA cache_size=-2048", "PRAGMA temp_store=FILE",
-		`CREATE TABLE IF NOT EXISTS messages(channel TEXT NOT NULL,message_id TEXT NOT NULL,event_id TEXT UNIQUE,user_id TEXT NOT NULL,username TEXT NOT NULL,content TEXT NOT NULL,ts_ms INTEGER NOT NULL,color TEXT NOT NULL,badges TEXT,emotes TEXT,source TEXT NOT NULL,PRIMARY KEY(channel,message_id))`,
-		"CREATE INDEX IF NOT EXISTS messages_time ON messages(channel,ts_ms,message_id)",
-		"CREATE TABLE IF NOT EXISTS chat_events(event_id TEXT PRIMARY KEY,channel TEXT NOT NULL,message_id TEXT NOT NULL)",
-		`CREATE TABLE IF NOT EXISTS streams(channel TEXT NOT NULL,broadcaster_id TEXT NOT NULL,title TEXT NOT NULL,start_ms INTEGER NOT NULL,end_ms INTEGER,end_source TEXT NOT NULL DEFAULT '',observed_ms INTEGER NOT NULL,PRIMARY KEY(channel,start_ms))`,
-		"CREATE INDEX IF NOT EXISTS streams_latest ON streams(channel,start_ms DESC)",
-		"CREATE TABLE IF NOT EXISTS stream_events(event_id TEXT PRIMARY KEY)",
 	} {
 		if _, err = db.ExecContext(ctx, q); err != nil {
 			db.Close()
 			return nil, err
 		}
 	}
-	return &Store{db: db}, nil
+	if err = migrateChat(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{db: db, path: filepath.ToSlash(path), snapshotSlot: make(chan struct{}, 1)}, nil
+}
+
+func migrateChat(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var version int
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version < 0 || version > 1 {
+		return fmt.Errorf("unsupported chat schema %d", version)
+	}
+	for _, q := range []string{
+		`CREATE TABLE IF NOT EXISTS messages(channel TEXT NOT NULL,message_id TEXT NOT NULL,event_id TEXT UNIQUE,user_id TEXT NOT NULL,username TEXT NOT NULL,content TEXT NOT NULL,ts_ms INTEGER NOT NULL,color TEXT NOT NULL,badges TEXT,emotes TEXT,source TEXT NOT NULL,PRIMARY KEY(channel,message_id))`,
+		"CREATE INDEX IF NOT EXISTS messages_time ON messages(channel,ts_ms,message_id)",
+		"CREATE TABLE IF NOT EXISTS chat_events(event_id TEXT PRIMARY KEY,channel TEXT NOT NULL,message_id TEXT NOT NULL)",
+		`CREATE TABLE IF NOT EXISTS streams(channel TEXT NOT NULL,broadcaster_id TEXT NOT NULL,title TEXT NOT NULL,start_ms INTEGER NOT NULL,end_ms INTEGER,end_source TEXT NOT NULL DEFAULT '',observed_ms INTEGER NOT NULL,PRIMARY KEY(channel,start_ms))`,
+		"CREATE INDEX IF NOT EXISTS streams_latest ON streams(channel,start_ms DESC)",
+		"CREATE TABLE IF NOT EXISTS stream_events(event_id TEXT PRIMARY KEY)",
+		`CREATE TABLE IF NOT EXISTS stream_event_evidence(event_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,channel TEXT NOT NULL,broadcaster_id TEXT NOT NULL,start_ms INTEGER NOT NULL,start_at TEXT NOT NULL,end_at TEXT NOT NULL)`,
+		"CREATE INDEX IF NOT EXISTS stream_evidence_interval ON stream_event_evidence(channel,start_ms,end_at)",
+		"CREATE TABLE IF NOT EXISTS stream_lifecycle_conflicts(channel TEXT NOT NULL,start_ms INTEGER NOT NULL,PRIMARY KEY(channel,start_ms))",
+		"PRAGMA user_version=1",
+	} {
+		if _, err = tx.ExecContext(ctx, q); err != nil {
+			return err
+		}
+	}
+	// Detect incompatible pre-existing development tables before publishing
+	// the migration version; a failed migration rolls back all new DDL.
+	for _, q := range []string{
+		"SELECT event_id,fingerprint,channel,broadcaster_id,start_ms,start_at,end_at FROM stream_event_evidence LIMIT 0",
+		"SELECT channel,start_ms FROM stream_lifecycle_conflicts LIMIT 0",
+	} {
+		rows, err := tx.QueryContext(ctx, q)
+		if err != nil {
+			return err
+		}
+		if err = rows.Close(); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 func (s *Store) Close() error { return s.db.Close() }
 func normalizedArray(raw json.RawMessage) (string, error) {
@@ -158,6 +209,13 @@ func (s *Store) Append(ctx context.Context, m Message) (bool, error) {
 		if c != m.Channel || id != m.ID {
 			return false, ErrConflict
 		}
+		var streamDelivery bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM stream_events WHERE event_id=?)", m.EventID).Scan(&streamDelivery); err != nil {
+			return false, err
+		}
+		if streamDelivery {
+			return false, ErrConflict
+		}
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO messages(channel,message_id,event_id,user_id,username,content,ts_ms,color,badges,emotes,source) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, m.Channel, m.ID, event, m.UserID, m.Username, m.Content, m.Timestamp.UnixMilli(), m.Color, badges, emotes, m.Source)
 	if err != nil {
@@ -201,27 +259,47 @@ type Positioned struct {
 }
 
 func (s *Store) Range(ctx context.Context, channel string, start, end time.Time, after Cursor, limit int) ([]Positioned, *Cursor, error) {
+	return s.RangeFiltered(ctx, channel, start, end, after, limit, Filter{})
+}
+
+func (s *Store) RangeFiltered(ctx context.Context, channel string, start, end time.Time, after Cursor, limit int, filter Filter) ([]Positioned, *Cursor, error) {
+	return rangeFiltered(ctx, s.db, channel, start, end, after, limit, filter)
+}
+
+func rangeArchiveQuery(channel string, start, end time.Time, after Cursor, limit int, filter Filter) (string, []any) {
+	// The cursor's timestamp is also a lower bound on the indexed time range.
+	// Keep it inclusive: messages at the same millisecond still need the
+	// strict tuple predicate to distinguish IDs. The original start is kept
+	// by rangeFiltered for offsets and validation.
+	lower := start
+	if after.TimestampMS > start.UnixMilli() {
+		lower = time.UnixMilli(after.TimestampMS)
+	}
+	query, args := archiveQuery(channel, lower, end, filter)
+	query += " AND (ts_ms,message_id)>(?,?) ORDER BY ts_ms,message_id LIMIT ?"
+	return query, append(args, after.TimestampMS, after.ID, limit+1)
+}
+
+func rangeFiltered(ctx context.Context, q archiveQueryer, channel string, start, end time.Time, after Cursor, limit int, filter Filter) ([]Positioned, *Cursor, error) {
 	channel = strings.ToLower(channel)
-	if !slugPattern.MatchString(channel) || end.UnixMilli() <= start.UnixMilli() || limit < 1 || limit > 500 || len(after.ID) > 128 {
+	if !slugPattern.MatchString(channel) || end.UnixMilli() <= start.UnixMilli() || limit < 1 || limit > 500 || len(after.ID) > 128 || !utf8.ValidString(after.ID) || filter.Validate() != nil {
 		return nil, nil, ErrInvalid
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT channel,message_id,COALESCE(event_id,''),user_id,username,content,ts_ms,color,badges,emotes,source FROM messages WHERE channel=? AND ts_ms>=? AND ts_ms<? AND (ts_ms,message_id)>(?,?) ORDER BY ts_ms,message_id LIMIT ?`, channel, start.UnixMilli(), end.UnixMilli(), after.TimestampMS, after.ID, limit+1)
+	if filter != (Filter{}) && end.Sub(start) > 31*24*time.Hour {
+		return nil, nil, ErrInvalid
+	}
+	query, args := rangeArchiveQuery(channel, start, end, after, limit, filter)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
 	out := make([]Positioned, 0, limit)
 	for rows.Next() {
-		var m Positioned
-		var ms int64
-		var badges, emotes string
-		if err = rows.Scan(&m.Channel, &m.ID, &m.EventID, &m.UserID, &m.Username, &m.Content, &ms, &m.Color, &badges, &emotes, &m.Source); err != nil {
+		m, err := scanPositioned(rows, start.UnixMilli())
+		if err != nil {
 			return nil, nil, err
 		}
-		m.Timestamp = time.UnixMilli(ms).UTC()
-		m.OffsetMS = ms - start.UnixMilli()
-		m.Badges = json.RawMessage(badges)
-		m.Emotes = json.RawMessage(emotes)
 		out = append(out, m)
 	}
 	if err = rows.Err(); err != nil {
@@ -237,14 +315,20 @@ func (s *Store) Range(ctx context.Context, channel string, start, end time.Time,
 }
 
 type Coverage struct {
-	ObservedCount  int64             `json:"observed_count"`
-	First          *time.Time        `json:"first,omitempty"`
-	Last           *time.Time        `json:"last,omitempty"`
-	Complete       bool              `json:"complete"`
-	Reason         string            `json:"reason"`
-	Unobserved     []UnobservedRange `json:"unobserved_ranges"`
-	GapThresholdMS int64             `json:"gap_threshold_ms"`
-	Truncated      bool              `json:"truncated"`
+	ObservedCount       int64             `json:"observed_count"`
+	First               *time.Time        `json:"first,omitempty"`
+	Last                *time.Time        `json:"last,omitempty"`
+	Complete            bool              `json:"complete"`
+	Reason              string            `json:"reason"`
+	Unobserved          []UnobservedRange `json:"unobserved_ranges"`
+	GapThresholdMS      int64             `json:"gap_threshold_ms"`
+	Truncated           bool              `json:"truncated"`
+	OfficialCount       int64             `json:"official_count"`
+	ImportedCount       int64             `json:"imported_count"`
+	OtherSourceCount    int64             `json:"other_source_count"`
+	InteriorGapCount    int64             `json:"interior_gap_count"`
+	OmittedInteriorGaps int64             `json:"omitted_interior_gaps"`
+	UnobservedMS        int64             `json:"unobserved_ms"`
 }
 
 // A gap describes absence of observations, not proof that messages were lost.
@@ -256,72 +340,12 @@ type UnobservedRange struct {
 
 func (s *Store) Coverage(ctx context.Context, channel string, start, end time.Time) (Coverage, error) {
 	var c Coverage
-	var first, last sql.NullInt64
-	channel = strings.ToLower(channel)
-	if !slugPattern.MatchString(channel) || end.UnixMilli() <= start.UnixMilli() {
-		return c, ErrInvalid
-	}
-	// Count, bounds and gaps describe one observation snapshot. A concurrent
-	// import/webhook must not make these fields contradict one another.
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return c, err
-	}
-	defer tx.Rollback()
-	err = tx.QueryRowContext(ctx, "SELECT COUNT(*),MIN(ts_ms),MAX(ts_ms) FROM messages WHERE channel=? AND ts_ms>=? AND ts_ms<?", channel, start.UnixMilli(), end.UnixMilli()).Scan(&c.ObservedCount, &first, &last)
-	if err != nil {
-		return c, err
-	}
-	if first.Valid {
-		t := time.UnixMilli(first.Int64).UTC()
-		c.First = &t
-	}
-	if last.Valid {
-		t := time.UnixMilli(last.Int64).UTC()
-		c.Last = &t
-	}
-	c.Reason = "Observed messages only; silence and delivery gaps cannot be distinguished without independent coverage evidence."
-	c.GapThresholdMS = 5 * 60 * 1000
-	c.Unobserved = make([]UnobservedRange, 0)
-	add := func(a, b int64, reason string) {
-		if b > a {
-			c.Unobserved = append(c.Unobserved, UnobservedRange{Start: time.UnixMilli(a).UTC(), End: time.UnixMilli(b).UTC(), Reason: reason})
-		}
-	}
-	if !first.Valid {
-		add(start.UnixMilli(), end.UnixMilli(), "no_observations")
-		return c, tx.Commit()
-	}
-	add(start.UnixMilli(), first.Int64, "before_first_observation")
-	rows, err := tx.QueryContext(ctx, `SELECT prior,ts FROM (
-	 SELECT ts_ms AS ts,LAG(ts_ms) OVER (ORDER BY ts_ms,message_id) AS prior
-	 FROM messages WHERE channel=? AND ts_ms>=? AND ts_ms<?
-) WHERE ts-prior>=? ORDER BY prior,ts LIMIT 101`, channel, start.UnixMilli(), end.UnixMilli(), c.GapThresholdMS)
-	if err != nil {
-		return c, err
-	}
-	defer rows.Close()
-	n := 0
-	for rows.Next() {
-		var a, b int64
-		if err = rows.Scan(&a, &b); err != nil {
-			return c, err
-		}
-		if n >= 100 {
-			c.Truncated = true
-			break
-		}
-		add(a, b, "silence_or_delivery_gap")
-		n++
-	}
-	if err = rows.Err(); err != nil {
-		return c, err
-	}
-	if err = rows.Close(); err != nil {
-		return c, err
-	}
-	add(last.Int64, end.UnixMilli(), "after_last_observation")
-	return c, tx.Commit()
+	err := s.WithArchiveSnapshot(ctx, func(reader ArchiveReader) error {
+		var e error
+		c, e = reader.Coverage(ctx, channel, start, end)
+		return e
+	})
+	return c, err
 }
 
 type ImportResult struct {
@@ -371,36 +395,23 @@ func (s *Store) ImportJSONL(ctx context.Context, r io.Reader) (ImportResult, err
 	return out, ctx.Err()
 }
 func (s *Store) ExportJSONL(ctx context.Context, w io.Writer, channel string, start, end time.Time) error {
-	var cur Cursor
-	enc := json.NewEncoder(w)
-	for {
-		items, next, err := s.Range(ctx, channel, start, end, cur, 500)
-		if err != nil {
-			return err
-		}
-		for _, m := range items {
-			if err = enc.Encode(m); err != nil {
-				return err
-			}
-		}
-		if next == nil {
-			return nil
-		}
-		cur = *next
-	}
+	return s.ExportJSONLFiltered(ctx, w, channel, start, end, Filter{})
 }
 
 // ObserveStream stores known starts and either signed exact ends or polling
 // observations. An offline observation cannot be used as an exact end time.
 func (s *Store) ObserveStream(ctx context.Context, stream Stream, live bool, eventID string) error {
 	stream.Channel = strings.ToLower(stream.Channel)
-	if !slugPattern.MatchString(stream.Channel) || !decimalPattern.MatchString(stream.BroadcasterID) || stream.LastObserved.IsZero() || len(stream.Title) > 512 {
+	if !slugPattern.MatchString(stream.Channel) || !validBroadcasterID(stream.BroadcasterID) || stream.LastObserved.IsZero() || len(stream.Title) > 512 || !utf8.ValidString(stream.Title) || len(eventID) > 128 || !utf8.ValidString(eventID) {
 		return ErrInvalid
 	}
 	if live && (stream.StartedAt.IsZero() || stream.StartedAt.After(stream.LastObserved.Add(2*time.Minute))) {
 		return ErrInvalid
 	}
-	if stream.EndedAt != nil && (live || stream.StartedAt.IsZero() || !stream.EndedAt.After(stream.StartedAt) || stream.EndSource != "signed_webhook" || eventID == "") {
+	if stream.EndedAt != nil && (live || stream.StartedAt.IsZero() || !stream.EndedAt.After(stream.StartedAt) || stream.EndedAt.After(stream.LastObserved.Add(2*time.Minute)) || stream.EndSource != "signed_webhook" || eventID == "") {
+		return ErrInvalid
+	}
+	if eventID != "" && (stream.StartedAt.IsZero() || stream.StartedAt.UTC().Year() < 2000 || stream.StartedAt.UTC().Year() > 2100 || (!live && stream.EndedAt == nil)) {
 		return ErrInvalid
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -418,28 +429,59 @@ func (s *Store) ObserveStream(ctx context.Context, stream Stream, live bool, eve
 			return err
 		}
 		if n == 0 {
-			return tx.Commit()
+			return checkStreamDelivery(ctx, tx, stream, eventID)
+		}
+		var chatDelivery bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM chat_events WHERE event_id=?)", eventID).Scan(&chatDelivery); err != nil {
+			return err
+		}
+		if chatDelivery {
+			return ErrConflict
+		}
+		// The stream row uses millisecond keys for historical compatibility.
+		// Keep the original signed instants separately, and reject collisions
+		// or inconsistent exact ends instead of rounding them into equality.
+		if conflict, err := signedIntervalConflict(ctx, tx, stream); err != nil {
+			return err
+		} else if conflict {
+			return recordStreamConflict(ctx, tx, stream, eventID)
+		}
+		if err = insertStreamEvidence(ctx, tx, stream, eventID); err != nil {
+			return err
 		}
 	}
 	var result sql.Result
 	if live {
+		stateObserved := stream.LastObserved
+		if eventID != "" {
+			// A delayed signed start describes when the stream began,
+			// not a claim that it remains live at delivery time.
+			stateObserved = stream.StartedAt
+		}
 		// Do not close other open streams using an invented exact time.
 		// A later live observation invalidates a polling-only offline bound for
 		// this same stream. A stale observation or a signed end cannot reopen it.
 		result, err = tx.ExecContext(ctx, `INSERT INTO streams(channel,broadcaster_id,title,start_ms,observed_ms) VALUES(?,?,?,?,?)
 ON CONFLICT(channel,start_ms) DO UPDATE SET
  title=CASE WHEN excluded.observed_ms>=streams.observed_ms AND streams.end_source<>'signed_webhook' THEN excluded.title ELSE streams.title END,
- end_ms=CASE WHEN streams.end_source='observed_offline' AND excluded.observed_ms>streams.observed_ms THEN NULL ELSE streams.end_ms END,
- end_source=CASE WHEN streams.end_source='observed_offline' AND excluded.observed_ms>streams.observed_ms THEN '' ELSE streams.end_source END,
+ end_ms=CASE WHEN streams.end_source='observed_offline' AND excluded.observed_ms>streams.observed_ms THEN NULL WHEN streams.end_source='observed_superseded' AND ?='' AND excluded.observed_ms>=streams.end_ms THEN NULL ELSE streams.end_ms END,
+ end_source=CASE WHEN streams.end_source='observed_offline' AND excluded.observed_ms>streams.observed_ms THEN '' WHEN streams.end_source='observed_superseded' AND ?='' AND excluded.observed_ms>=streams.end_ms THEN '' ELSE streams.end_source END,
  observed_ms=MAX(streams.observed_ms,excluded.observed_ms)
-WHERE streams.broadcaster_id=excluded.broadcaster_id`, stream.Channel, stream.BroadcasterID, stream.Title, stream.StartedAt.UnixMilli(), stream.LastObserved.UnixMilli())
+WHERE streams.broadcaster_id=excluded.broadcaster_id`, stream.Channel, stream.BroadcasterID, stream.Title, stream.StartedAt.UnixMilli(), stateObserved.UnixMilli(), eventID, eventID)
 	} else if stream.EndedAt != nil && stream.EndSource == "signed_webhook" {
 		// An incompatible exact end must not overwrite a previously accepted
 		// signed end; leave it for reconciliation, including the delivery ID.
 		result, err = tx.ExecContext(ctx, `INSERT INTO streams(channel,broadcaster_id,title,start_ms,end_ms,end_source,observed_ms) VALUES(?,?,?,?,?,'signed_webhook',?) ON CONFLICT(channel,start_ms) DO UPDATE SET end_ms=excluded.end_ms,end_source=excluded.end_source,observed_ms=MAX(streams.observed_ms,excluded.observed_ms) WHERE streams.broadcaster_id=excluded.broadcaster_id AND (streams.end_source<>'signed_webhook' OR streams.end_ms=excluded.end_ms)`, stream.Channel, stream.BroadcasterID, stream.Title, stream.StartedAt.UnixMilli(), stream.EndedAt.UnixMilli(), stream.LastObserved.UnixMilli())
 	} else {
 		// Mark only the last observation bound; never invent an exact end.
-		_, err = tx.ExecContext(ctx, `UPDATE streams SET end_ms=?,end_source='observed_offline',observed_ms=? WHERE channel=? AND broadcaster_id=? AND end_ms IS NULL AND start_ms<=? AND observed_ms<=?`, stream.LastObserved.UnixMilli(), stream.LastObserved.UnixMilli(), stream.Channel, stream.BroadcasterID, stream.LastObserved.UnixMilli(), stream.LastObserved.UnixMilli())
+		fence := stream.LastObserved
+		if !stream.ObservationStarted.IsZero() {
+			if stream.ObservationStarted.After(stream.LastObserved) {
+				return ErrInvalid
+			}
+			fence = stream.ObservationStarted
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE streams SET end_ms=?,end_source='observed_offline',observed_ms=? WHERE channel=? AND broadcaster_id=? AND end_ms IS NULL AND start_ms<=? AND observed_ms<=?`, stream.LastObserved.UnixMilli(), stream.LastObserved.UnixMilli(), stream.Channel, stream.BroadcasterID, fence.UnixMilli(), fence.UnixMilli())
 	}
 	if err != nil {
 		return err
@@ -450,7 +492,32 @@ WHERE streams.broadcaster_id=excluded.broadcaster_id`, stream.Channel, stream.Br
 			return err
 		}
 		if n == 0 {
+			if eventID != "" {
+				return recordStreamConflict(ctx, tx, stream, eventID)
+			}
 			return ErrConflict
+		}
+	}
+	if live || stream.EndedAt != nil {
+		// A later known start can bound a previously observed open interval,
+		// but never supplies that interval's exact end. A contradictory live
+		// observation or signed overlap is deliberately not "repaired".
+		if _, err = tx.ExecContext(ctx, `UPDATE streams SET end_ms=?,end_source='observed_superseded'
+		 WHERE channel=? AND broadcaster_id=? AND start_ms<? AND end_ms IS NULL AND observed_ms<?`,
+			stream.StartedAt.UnixMilli(), stream.Channel, stream.BroadcasterID, stream.StartedAt.UnixMilli(), stream.StartedAt.UnixMilli()); err != nil {
+			return err
+		}
+		// If an older start arrives after a newer stream is already known,
+		// the same upper-bound rule applies in reverse delivery order.
+		if live {
+			if _, err = tx.ExecContext(ctx, `UPDATE streams SET end_ms=(
+			 SELECT MIN(x.start_ms) FROM streams x WHERE x.channel=streams.channel AND x.broadcaster_id=streams.broadcaster_id AND x.start_ms>streams.start_ms),
+			 end_source='observed_superseded'
+			 WHERE channel=? AND broadcaster_id=? AND start_ms=? AND end_ms IS NULL
+			 AND observed_ms<(SELECT MIN(x.start_ms) FROM streams x WHERE x.channel=streams.channel AND x.broadcaster_id=streams.broadcaster_id AND x.start_ms>streams.start_ms)`,
+				stream.Channel, stream.BroadcasterID, stream.StartedAt.UnixMilli()); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
@@ -460,7 +527,11 @@ func (s *Store) Streams(ctx context.Context, channel string, limit int) ([]Strea
 	if limit < 1 || limit > 200 || (channel != "" && !slugPattern.MatchString(channel)) {
 		return nil, ErrInvalid
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT channel,broadcaster_id,title,start_ms,end_ms,end_source,observed_ms FROM streams WHERE (?='' OR channel=?) ORDER BY start_ms DESC,channel LIMIT ?`, channel, channel, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT channel,broadcaster_id,title,start_ms,end_ms,end_source,observed_ms,
+	 COALESCE((SELECT start_at FROM stream_event_evidence e WHERE e.channel=streams.channel AND e.start_ms=streams.start_ms AND e.end_at<>'' ORDER BY e.event_id LIMIT 1),''),
+	 COALESCE((SELECT end_at FROM stream_event_evidence e WHERE e.channel=streams.channel AND e.start_ms=streams.start_ms AND e.end_at<>'' ORDER BY e.event_id LIMIT 1),''),
+	 EXISTS(SELECT 1 FROM stream_lifecycle_conflicts c WHERE c.channel=streams.channel AND c.start_ms=streams.start_ms)
+	 FROM streams WHERE (?='' OR channel=?) ORDER BY start_ms DESC,channel LIMIT ?`, channel, channel, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -470,7 +541,9 @@ func (s *Store) Streams(ctx context.Context, channel string, limit int) ([]Strea
 		var item Stream
 		var start, obs int64
 		var end sql.NullInt64
-		if err = rows.Scan(&item.Channel, &item.BroadcasterID, &item.Title, &start, &end, &item.EndSource, &obs); err != nil {
+		var exactStart, exactEnd string
+		var conflict bool
+		if err = rows.Scan(&item.Channel, &item.BroadcasterID, &item.Title, &start, &end, &item.EndSource, &obs, &exactStart, &exactEnd, &conflict); err != nil {
 			return nil, err
 		}
 		item.StartedAt = time.UnixMilli(start).UTC()
@@ -482,7 +555,29 @@ func (s *Store) Streams(ctx context.Context, channel string, limit int) ([]Strea
 		} else {
 			item.VODStatus = "stream_open_or_unknown"
 		}
+		if exactStart != "" && exactEnd != "" && item.EndSource == "signed_webhook" {
+			a, ea := time.Parse(time.RFC3339Nano, exactStart)
+			b, eb := time.Parse(time.RFC3339Nano, exactEnd)
+			if ea != nil || eb != nil || a.UnixMilli() != start || !end.Valid || b.UnixMilli() != end.Int64 {
+				return nil, ErrConflict
+			}
+			item.StartedAt, item.EndedAt = a.UTC(), &b
+		}
+		if conflict {
+			item.VODStatus = "lifecycle_conflict"
+		}
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+// StreamIdentityCompatible guards the first provider-ID binding of an older
+// slug-only registration. Never attach another broadcaster to its archive.
+func (s *Store) StreamIdentityCompatible(ctx context.Context, channel, broadcaster string) (bool, error) {
+	if !slugPattern.MatchString(channel) || broadcaster == "" {
+		return false, ErrInvalid
+	}
+	var conflicts bool
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM streams WHERE channel=? AND broadcaster_id<>?)", channel, broadcaster).Scan(&conflicts)
+	return !conflicts, err
 }

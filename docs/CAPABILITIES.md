@@ -1,5 +1,7 @@
 # Capability and release-gate matrix — 0.3.1-dev
 
+**2026-12-10 source update (0.3.2-dev working tree):** [Multitrack V2 contract](MULTITRACK.md) and [current candidate evidence](VALIDATION-2026-12-10-P1-MULTITRACK.md) supersede the older composition/proxy/cover/chat/profile source limits below only for the explicitly tested bounded V2 paths. V1 remains unchanged. Public release HOLD remains in force.
+
 **Public release: HOLD.** This table describes source capabilities and release gates. The current [0.3.1 validation record](VALIDATION-0.3.1.md) supersedes the pending local regression entries for the tested candidate only; it records exactly which fixture checks, builds and smoke tests passed and which gates remain open. The earlier [0.3.0 validation record](VALIDATION-0.3.0.md), [0.2.0 record](VALIDATION-0.2.0.md) and [initial record](VALIDATION.md) describe their own snapshots only. Do not reuse prior hashes, test counts or runtime results as evidence for a newly modified tree.
 
 Status vocabulary:
@@ -50,3 +52,6 @@ Before a V1.0 candidate can be considered:
 5. Treat automatic Kick VOD discovery and historical chat as provider limitations until a documented supported path is demonstrated. No fallback may bypass authentication, rate limits or private-data restrictions.
 
 For setup and limits see [SETUP.md](SETUP.md); for endpoint shape see [openapi.json](openapi.json).
+# 2026-12-11 P1 full update
+
+Whole saved V3 revision export, fenced section/final receipts, verified MP4 assembly and explicit same-job reconciliation now have local synthetic real-process evidence. Adjacent verified proxies can auto-advance with user opt-in, not a gapless guarantee. The newer v2 resumable artifact path is integrated into the explicitly configured TLS Core coordinator/agent; it is not enabled by default, and local sealed publication is separately confirmed. Same live lease continuation is tested; post-expiry/restart, two physical hosts and real-provider media remain open. Earlier capability entries are historical where superseded. See [current validation](VALIDATION-2026-12-11-P1-FULL.md) and [current limits](LONG-TIMELINE.md).

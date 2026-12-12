@@ -39,8 +39,9 @@ var artifactSHA = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // All remote operations require the exact live job lease, in addition to the
 // bearer. Scope comes exclusively from the authenticated device and job.
 type ArtifactLease struct {
-	JobID string `json:"job_id"`
-	Fence string `json:"fence"`
+	JobID         string `json:"job_id"`
+	Fence         string `json:"fence"`
+	PayloadSHA256 string `json:"payload_sha256"`
 }
 
 type ArtifactBeginRequest struct {
@@ -76,7 +77,9 @@ type ArtifactChunk struct {
 	Data   []byte         `json:"data"`
 }
 
-func validArtifactLease(l ArtifactLease) bool { return validToken(l.JobID) && validToken(l.Fence) }
+func validArtifactLease(l ArtifactLease) bool {
+	return validToken(l.JobID) && validToken(l.Fence) && artifactSHA.MatchString(l.PayloadSHA256)
+}
 func validArtifactStatus(a ArtifactStatus) bool {
 	return validToken(a.JobID) && identifier.MatchString(a.Scope) && validToken(a.DeviceID) && a.Size > 0 && a.Size <= MaxArtifactBytes && artifactSHA.MatchString(a.SHA256) && a.Received >= 0 && a.Received <= a.Size && (a.Received == a.Size || a.Received%ArtifactChunkBytes == 0) && (!a.Sealed || a.Received == a.Size)
 }
@@ -113,6 +116,9 @@ func (s *Coordinator) AuthorizeArtifact(ctx context.Context, jobID string) error
 	if !validToken(jobID) {
 		return ErrInvalid
 	}
+	if s.transferAdmissionDenied(ctx) {
+		return ErrConflict
+	}
 	_, err := transact(ctx, s, func(tx *sql.Tx, now int64) (bool, error) {
 		j, e := scanJob(tx.QueryRowContext(ctx, "SELECT "+jobCols+" FROM remote_jobs WHERE id=?", jobID))
 		if e != nil {
@@ -120,6 +126,9 @@ func (s *Coordinator) AuthorizeArtifact(ctx context.Context, jobID string) error
 		}
 		if j.State != StateQueued || !s.kinds[j.Kind] || (j.Kind != "media_download" && j.Kind != "media_hls_download") {
 			return false, ErrConflict
+		}
+			if e = pinQueuedRemotePayload(ctx, tx, j); e != nil {
+			return false, e
 		}
 		var existing int
 		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM remote_artifacts WHERE job_id=? AND scope=?)", j.ID, j.Scope).Scan(&existing); e != nil {
@@ -177,6 +186,9 @@ func (s *Coordinator) activeArtifact(ctx context.Context, tx *sql.Tx, now int64,
 	if !s.kinds[j.Kind] || (j.Kind != "media_download" && j.Kind != "media_hls_download") {
 		return zero, Job{}, ErrConflict
 	}
+	if err = s.checkPayloadFence(ctx, tx, j, l.PayloadSHA256, true); err != nil {
+		return zero, Job{}, err
+	}
 	a, err := scanArtifact(tx.QueryRowContext(ctx, "SELECT "+artifactCols+" FROM remote_artifacts a WHERE a.job_id=? AND a.scope=?", j.ID, j.Scope))
 	if err != nil {
 		return zero, Job{}, err
@@ -214,6 +226,9 @@ func (s *Coordinator) BeginArtifact(ctx context.Context, bearer string, req Arti
 	}
 	if !validArtifactLease(req.ArtifactLease) || req.Size <= 0 || req.Size > s.artifacts.MaxFileBytes || !artifactSHA.MatchString(req.SHA256) {
 		return ArtifactStatus{}, ErrInvalid
+	}
+	if s.transferAdmissionDenied(ctx) {
+		return ArtifactStatus{}, ErrConflict
 	}
 	return transact(ctx, s, func(tx *sql.Tx, now int64) (ArtifactStatus, error) {
 		a, j, err := s.activeArtifact(ctx, tx, now, bearer, req.ArtifactLease)
@@ -265,6 +280,9 @@ func (s *Coordinator) AppendArtifact(ctx context.Context, bearer string, req Art
 	}
 	if !validArtifactLease(req.ArtifactLease) || req.Offset < 0 || req.Offset%ArtifactChunkBytes != 0 || len(req.Data) == 0 || len(req.Data) > ArtifactChunkBytes {
 		return ArtifactStatus{}, ErrInvalid
+	}
+	if s.transferAdmissionDenied(ctx) {
+		return ArtifactStatus{}, ErrConflict
 	}
 	return transact(ctx, s, func(tx *sql.Tx, now int64) (ArtifactStatus, error) {
 		a, j, err := s.activeArtifact(ctx, tx, now, bearer, req.ArtifactLease)
@@ -350,6 +368,9 @@ func (s *Coordinator) SealArtifact(ctx context.Context, bearer string, req Artif
 	if !validArtifactLease(req) {
 		return ArtifactStatus{}, ErrInvalid
 	}
+	if s.transferAdmissionDenied(ctx) {
+		return ArtifactStatus{}, ErrConflict
+	}
 	return transact(ctx, s, func(tx *sql.Tx, now int64) (ArtifactStatus, error) {
 		a, j, err := s.activeArtifact(ctx, tx, now, bearer, req)
 		if err != nil {
@@ -404,6 +425,9 @@ func (s *Coordinator) ReadArtifactChunk(ctx context.Context, bearer string, req 
 	if !validArtifactLease(req.ArtifactLease) || req.Offset < 0 || req.Offset%ArtifactChunkBytes != 0 {
 		return ArtifactChunk{}, ErrInvalid
 	}
+	if s.transferAdmissionDenied(ctx) {
+		return ArtifactChunk{}, ErrConflict
+	}
 	return transact(ctx, s, func(tx *sql.Tx, now int64) (ArtifactChunk, error) {
 		a, j, err := s.activeArtifact(ctx, tx, now, bearer, req.ArtifactLease)
 		if err != nil {
@@ -456,11 +480,7 @@ func (s *Coordinator) PublishArtifact(ctx context.Context, scope, jobID, directo
 	if !identifier.MatchString(scope) || !validToken(jobID) || !filepath.IsAbs(directory) {
 		return ArtifactStatus{}, ErrInvalid
 	}
-	info, err := os.Lstat(directory)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return ArtifactStatus{}, ErrInvalid
-	}
-	root, err := os.OpenRoot(directory)
+	root, err := openDirectoryRoot(directory)
 	if err != nil {
 		return ArtifactStatus{}, err
 	}
@@ -505,7 +525,7 @@ func (s *Coordinator) PublishArtifact(ctx context.Context, scope, jobID, directo
 		return ArtifactStatus{}, err
 	}
 	// Verify the actual staged file, not just the bytes passed to Write.
-	info, err = f.Stat()
+	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() != a.Size {
 		return ArtifactStatus{}, ErrConflict
 	}

@@ -3,6 +3,7 @@ package youtube
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,9 +16,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/whiteexcellent/vod-automation/internal/resource"
+	"github.com/whiteexcellent/vod-automation/internal/transferbudget"
 )
 
 const (
@@ -29,13 +35,16 @@ const (
 )
 
 var (
-	ErrCheckpointNotFound = errors.New("youtube: checkpoint not found")
-	ErrSessionExpired     = errors.New("youtube: upload session expired; review before starting a new upload")
-	ErrSourceChanged      = errors.New("youtube: upload source or settings changed")
-	ErrProtocol           = errors.New("youtube: unexpected resumable upload response")
-	ErrRetryExhausted     = errors.New("youtube: upload interrupted; resume with the existing checkpoint")
-	ErrVideoNotFound      = errors.New("youtube: video not found")
-	ErrOwnershipMismatch  = errors.New("youtube: video or authenticated channel does not belong to the configured account")
+	ErrCheckpointNotFound         = errors.New("youtube: checkpoint not found")
+	ErrSessionExpired             = errors.New("youtube: upload session expired; review before starting a new upload")
+	ErrSourceChanged              = errors.New("youtube: upload source or settings changed")
+	ErrProtocol                   = errors.New("youtube: unexpected resumable upload response")
+	ErrRetryExhausted             = errors.New("youtube: upload interrupted; resume with the existing checkpoint")
+	ErrRetryAfterPending          = errors.New("youtube: provider retry deadline has not elapsed")
+	ErrRetryCheckpointUnconfirmed = errors.New("youtube: provider retry deadline could not be durably recorded; review required")
+	ErrVideoNotFound              = errors.New("youtube: video not found")
+	ErrOwnershipMismatch          = errors.New("youtube: video or authenticated channel does not belong to the configured account")
+	ErrMutationUnconfirmed        = errors.New("youtube: requested mutation was not confirmed; review before retrying")
 )
 
 // APIError exposes the HTTP status, but never includes credentials, response bodies or session URLs.
@@ -67,12 +76,15 @@ type Config struct {
 }
 
 type Client struct {
-	http         *http.Client
-	token        TokenSource
-	base, upload *url.URL
-	chunkSize    int64
-	maxRetries   int
-	channelID    string
+	http             *http.Client
+	token            TokenSource
+	base, upload     *url.URL
+	chunkSize        int64
+	maxRetries       int
+	channelID        string
+	identityMu       sync.Mutex
+	verifiedBearer   [sha256.Size]byte
+	verifiedIdentity bool
 }
 
 func NewClient(cfg Config) (*Client, error) {
@@ -153,7 +165,11 @@ func endpoint(base *url.URL, path string, q url.Values) string {
 // with the configured origin (or the documented Google API aliases for production).
 func (c *Client) sessionURL(raw string) (string, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" || !secureURL(u) || u.Path != c.upload.Path+"/videos" || u.Query().Get("upload_id") == "" {
+	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" || !secureURL(u) || u.Path != c.upload.Path+"/videos" {
+		return "", ErrProtocol
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(q["upload_id"]) != 1 || strings.TrimSpace(q["upload_id"][0]) == "" {
 		return "", ErrProtocol
 	}
 	sameOrigin := u.Scheme == c.upload.Scheme && strings.EqualFold(u.Host, c.upload.Host)
@@ -167,13 +183,32 @@ func (c *Client) sessionURL(raw string) (string, error) {
 }
 
 func (c *Client) request(ctx context.Context, method, raw string, body io.Reader, n int64, headers map[string]string) (*http.Response, error) {
-	token, err := c.token(ctx)
+	token, err := c.accessToken(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if token == "" || strings.IndexFunc(token, func(r rune) bool { return r <= ' ' || r > '~' }) >= 0 {
-		return nil, errors.New("youtube: invalid access token")
+	// A token source can refresh or change credentials between requests. Do
+	// not authorize a different bearer using an earlier channel verification.
+	if c.channelID != "" {
+		if err = c.verifyBearer(ctx, token); err != nil {
+			return nil, err
+		}
 	}
+	return c.requestWithToken(ctx, token, method, raw, body, n, headers)
+}
+
+func (c *Client) accessToken(ctx context.Context) (string, error) {
+	token, err := c.token(ctx)
+	if err != nil {
+		return "", err
+	}
+	if token == "" || strings.IndexFunc(token, func(r rune) bool { return r <= ' ' || r > '~' }) >= 0 {
+		return "", errors.New("youtube: invalid access token")
+	}
+	return token, nil
+}
+
+func (c *Client) requestWithToken(ctx context.Context, token, method, raw string, body io.Reader, n int64, headers map[string]string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, raw, body)
 	if err != nil {
 		return nil, ErrProtocol
@@ -351,15 +386,58 @@ type MetadataPatch struct {
 	CategoryID  *string
 }
 
-func (c *Client) UpdateMetadata(ctx context.Context, id string, p MetadataPatch) (Video, error) {
+// Snapshot once before provider reads so a callback cannot change the desired patch.
+func snapshotMetadataPatch(p MetadataPatch) (MetadataPatch, error) {
 	if p.Title == nil && p.Description == nil && p.Tags == nil && p.CategoryID == nil {
-		return Video{}, errors.New("youtube: empty metadata patch")
+		return MetadataPatch{}, errors.New("youtube: empty metadata patch")
 	}
 	if p.Title != nil && strings.TrimSpace(*p.Title) == "" {
-		return Video{}, errors.New("youtube: video title required")
+		return MetadataPatch{}, errors.New("youtube: video title required")
 	}
 	if p.CategoryID != nil && strings.TrimSpace(*p.CategoryID) == "" {
-		return Video{}, errors.New("youtube: category required")
+		return MetadataPatch{}, errors.New("youtube: category required")
+	}
+	if p.Title != nil {
+		v := *p.Title
+		p.Title = &v
+	}
+	if p.Description != nil {
+		v := *p.Description
+		p.Description = &v
+	}
+	if p.CategoryID != nil {
+		v := *p.CategoryID
+		p.CategoryID = &v
+	}
+	if p.Tags != nil {
+		v := slices.Clone(*p.Tags)
+		p.Tags = &v
+	}
+	return p, nil
+}
+
+func metadataMatches(v Video, p MetadataPatch) bool {
+	return (p.Title == nil || v.Snippet.Title == *p.Title) &&
+		(p.Description == nil || v.Snippet.Description == *p.Description) &&
+		(p.CategoryID == nil || v.Snippet.CategoryID == *p.CategoryID) &&
+		(p.Tags == nil || slices.Equal(v.Snippet.Tags, *p.Tags))
+}
+
+// CheckMetadata reads the owned video and compares the requested fields.
+// A mismatch is not authorization to replay a previous ambiguous mutation.
+func (c *Client) CheckMetadata(ctx context.Context, id string, p MetadataPatch) (Video, bool, error) {
+	p, err := snapshotMetadataPatch(p)
+	if err != nil {
+		return Video{}, false, err
+	}
+	v, err := c.GetVideo(ctx, id)
+	return v, err == nil && metadataMatches(v, p), err
+}
+
+func (c *Client) UpdateMetadata(ctx context.Context, id string, p MetadataPatch) (Video, error) {
+	p, err := snapshotMetadataPatch(p)
+	if err != nil {
+		return Video{}, err
 	}
 	raw, err := c.getRawVideo(ctx, id)
 	if err != nil {
@@ -422,6 +500,9 @@ func (c *Client) UpdateMetadata(ctx context.Context, id string, p MetadataPatch)
 	// The response includes only the updated part; retain the status observed
 	// immediately before this metadata-only operation.
 	video.Status = prior.Status
+	if !metadataMatches(video, p) {
+		return video, ErrMutationUnconfirmed
+	}
 	return video, nil
 }
 
@@ -450,20 +531,56 @@ func (c *Client) SetThumbnail(ctx context.Context, id, path string) error {
 	if int64(len(data)) != info.Size() {
 		return ErrSourceChanged
 	}
-	return c.setThumbnailSnapshot(ctx, id, data)
+	return c.setThumbnailSnapshot(ctx, id, data, "", nil, 0)
 }
 
 // SetThumbnailBytes accepts a caller-verified, bounded image snapshot. Copy
 // the slice before any provider request, then validate and send those exact
 // bytes without reopening a pathname or referencing the caller's buffer.
 func (c *Client) SetThumbnailBytes(ctx context.Context, id string, data []byte) error {
+	return c.SetThumbnailBytesAccounted(ctx, id, data, nil, 0)
+}
+
+// SetThumbnailBytesAccounted meters the attempted image payload independently
+// of provider success. A thumbnail is indivisible: a partial grant cannot
+// authorize any body, and a failed or canceled request still settles facts.
+func (c *Client) SetThumbnailBytesAccounted(ctx context.Context, id string, data []byte, accounting *transferbudget.Hooks, rate int64) error {
 	if len(data) < 4 || int64(len(data)) > MaxThumbnailSize {
 		return errors.New("youtube: thumbnail must be a PNG/JPEG image up to 2 MiB")
 	}
-	return c.setThumbnailSnapshot(ctx, id, bytes.Clone(data))
+	return c.setThumbnailSnapshot(ctx, id, bytes.Clone(data), "", accounting, rate)
 }
 
-func (c *Client) setThumbnailSnapshot(ctx context.Context, id string, data []byte) error {
+// SetThumbnailBytesForPrivacy applies a thumbnail to an exact channel-bound
+// video only when its latest ownership read also confirms the requested
+// visibility. This is for upload completion and recovery; generic standalone
+// thumbnail edits have no expected-privacy contract. The provider does not
+// expose an atomic privacy precondition for thumbnails.set, so this check
+// narrows the read-to-write window without promising remote atomicity.
+func (c *Client) SetThumbnailBytesForPrivacy(ctx context.Context, id string, data []byte, wanted Privacy) error {
+	return c.SetThumbnailBytesForPrivacyAccounted(ctx, id, data, wanted, nil, 0)
+}
+
+func (c *Client) SetThumbnailBytesForPrivacyAccounted(ctx context.Context, id string, data []byte, wanted Privacy, accounting *transferbudget.Hooks, rate int64) error {
+	if c.channelID == "" {
+		return ErrOwnershipMismatch
+	}
+	if wanted != Private && wanted != Unlisted && wanted != Public {
+		return ErrPrivacyMismatch
+	}
+	if len(data) < 4 || int64(len(data)) > MaxThumbnailSize {
+		return errors.New("youtube: thumbnail must be a PNG/JPEG image up to 2 MiB")
+	}
+	return c.setThumbnailSnapshot(ctx, id, bytes.Clone(data), wanted, accounting, rate)
+}
+
+func (c *Client) setThumbnailSnapshot(ctx context.Context, id string, data []byte, wanted Privacy, accounting *transferbudget.Hooks, rate int64) error {
+	if !resource.ValidRate(rate) {
+		return resource.ErrInvalid
+	}
+	if err := accounting.Validate(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(id) == "" {
 		return errors.New("youtube: video ID required")
 	}
@@ -481,13 +598,50 @@ func (c *Client) setThumbnailSnapshot(ctx context.Context, id string, data []byt
 		return errors.New("youtube: invalid thumbnail image")
 	}
 	if c.channelID != "" {
-		if _, err = c.GetVideo(ctx, id); err != nil {
-			return err
+		video, lookupErr := c.GetVideo(ctx, id)
+		if lookupErr != nil {
+			return lookupErr
+		}
+		if wanted != "" && video.Status.Privacy != wanted {
+			return ErrPrivacyMismatch
 		}
 	}
-	body := bytes.NewReader(data)
+	var reservation *transferbudget.Reservation
+	if accounting != nil {
+		reservation, err = accounting.Begin(ctx, resource.Upload, int64(len(data)))
+		if err != nil {
+			return err
+		}
+		defer reservation.Cancel()
+		rate = resource.Limit(rate, reservation.Grant.BytesPerSecond)
+		deadline, _ := reservation.Context.Deadline()
+		if reservation.Grant.Bytes != int64(len(data)) || reservation.Expired() || reservation.Context.Err() != nil ||
+			(rate > 0 && time.Duration(int64(len(data))*int64(time.Second)/rate) >= time.Until(deadline)) {
+			return errors.Join(transferbudget.ErrDenied, reservation.Finish(0))
+		}
+		ctx = reservation.Context
+	}
+	var body io.Reader = resource.Reader(ctx, bytes.NewReader(data), rate)
+	var payload *uploadPayload
+	if reservation != nil {
+		payload = &uploadPayload{ctx: ctx, reader: body, reservation: reservation}
+		body = payload
+	}
 	u := endpoint(c.upload, "/thumbnails/set", url.Values{"videoId": {id}, "uploadType": {"media"}})
 	resp, err := c.request(ctx, http.MethodPost, u, body, int64(len(data)), map[string]string{"Content-Type": kind})
+	if reservation != nil {
+		actual := payload.freeze()
+		if settleErr := reservation.Finish(actual); settleErr != nil {
+			if resp != nil {
+				discard(resp)
+			}
+			return errors.Join(settleErr, err)
+		}
+		if resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && actual != int64(len(data)) {
+			discard(resp)
+			return ErrMutationUnconfirmed
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -527,31 +681,74 @@ func retryable(code int) bool {
 }
 
 // retryDelay honors Retry-After without creating an unbounded local wait.
+// Invalid, negative or unrepresentable values stop for review instead of
+// falling back to a shorter local backoff and retrying before the provider's
+// requested time.
 func retryDelay(value string, attempt int) (time.Duration, error) {
-	d := time.Second * time.Duration(1<<attempt)
 	if value == "" {
-		return d, nil
+		return retryDelayHeaders(nil, "", attempt)
 	}
-	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds >= 0 {
-		if seconds > 120 {
-			return 0, ErrRetryExhausted
-		}
-		return time.Duration(seconds) * time.Second, nil
-	}
-	if t, err := http.ParseTime(value); err == nil {
-		d = time.Until(t)
-		if d < 0 {
-			d = 0
-		}
-		if d > 2*time.Minute {
-			return 0, ErrRetryExhausted
-		}
-	}
-	return d, nil
+	return retryDelayHeaders([]string{value}, "", attempt)
 }
 
-func waitRetry(ctx context.Context, header string, attempt int) error {
-	d, err := retryDelay(header, attempt)
+func retryDelayHeaders(values []string, serverDate string, attempt int) (time.Duration, error) {
+	if attempt < 0 || attempt > 10 {
+		return 0, ErrRetryExhausted
+	}
+	d := time.Second * time.Duration(1<<attempt)
+	providerDelay, err := providerRetryDelay(values, serverDate, 2*time.Minute)
+	if err != nil {
+		return 0, err
+	}
+	return max(d, providerDelay), nil
+}
+
+// Parse the provider's longest advertised interval independently of the
+// local retry backoff. The durable upload checkpoint accepts longer waits
+// than a single invocation; an unrepresentable delay remains review-only.
+func providerRetryDelay(values []string, serverDate string, limit time.Duration) (time.Duration, error) {
+	var providerDelay time.Duration
+	for _, value := range values {
+		raw := strings.TrimSpace(value)
+		if raw == "" {
+			return 0, ErrRetryExhausted
+		}
+		var delay time.Duration
+		if strings.Trim(raw, "0123456789") == "" {
+			seconds, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil || seconds > uint64(limit/time.Second) {
+				return 0, ErrRetryExhausted
+			}
+			delay = time.Duration(seconds) * time.Second
+		} else {
+			target, err := http.ParseTime(raw)
+			if err != nil {
+				return 0, ErrRetryExhausted
+			}
+			// Retry-After HTTP dates use the provider's clock. When Date is
+			// available, calculate the full server-relative interval so a fast
+			// local clock cannot cause an early retry.
+			reference, dateErr := http.ParseTime(serverDate)
+			if serverDate == "" || dateErr != nil {
+				return 0, ErrRetryExhausted
+			}
+			delay = target.Sub(reference)
+			if delay < 0 {
+				delay = 0
+			}
+			if delay > limit {
+				return 0, ErrRetryExhausted
+			}
+		}
+		if delay > providerDelay {
+			providerDelay = delay
+		}
+	}
+	return providerDelay, nil
+}
+
+func waitRetry(ctx context.Context, headers []string, serverDate string, attempt int) error {
+	d, err := retryDelayHeaders(headers, serverDate, attempt)
 	if err != nil {
 		return err
 	}

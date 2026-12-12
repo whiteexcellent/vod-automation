@@ -11,12 +11,62 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/whiteexcellent/vod-automation/internal/backup"
 	"github.com/whiteexcellent/vod-automation/internal/jobs"
 	"github.com/whiteexcellent/vod-automation/internal/update"
 )
+
+func TestCLIProxyGCRequiresExactIdentityAndExistingDatabase(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dir := filepath.Join(root, "data")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "media"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 32)
+	sha := strings.Repeat("b", 64)
+	base := []string{"proxy-gc", "--data-dir", dir, "--data-id", id, "--asset-id", id, "--expected-sha256", sha}
+	for _, args := range [][]string{
+		{"proxy-gc"}, {"proxy-gc", "--data-dir", dir}, {"proxy-gc", "--data-dir", dir, "--data-id", id, "--asset-id", id},
+		append(append([]string(nil), base...), "unexpected"), base, append(append([]string(nil), base...), "--confirm"),
+	} {
+		if err := run(ctx, args, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+			t.Fatalf("invalid or absent database accepted: %v", args)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "studio.sqlite")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("maintenance created a database", err)
+	}
+	s, err := jobs.Open(ctx, filepath.Join(dir, "studio.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataID, err := s.DataID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	args := append([]string(nil), base...)
+	args[4] = dataID
+	var out bytes.Buffer
+	err = run(ctx, args, &out, &bytes.Buffer{})
+	var report struct {
+		DataID  string `json:"data_id"`
+		AssetID string `json:"asset_id"`
+		Status  string `json:"status"`
+	}
+	if err == nil || json.Unmarshal(out.Bytes(), &report) != nil || report.DataID != dataID || report.AssetID != id || report.Status != "blocked" {
+		t.Fatalf("missing target was not reported as blocked: %s %v", out.String(), err)
+	}
+}
 
 func TestCLIOfflineRoundTrip(t *testing.T) {
 	ctx := context.Background()

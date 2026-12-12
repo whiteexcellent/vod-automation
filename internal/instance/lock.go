@@ -14,16 +14,31 @@ type Lock struct{ file *os.File }
 
 func Acquire(dir string) (*Lock, error) {
 	p := filepath.Join(dir, "core.lock")
-	if s, err := os.Lstat(p); err == nil && !s.Mode().IsRegular() {
-		return nil, errors.New("invalid core lock file")
+	if s, err := os.Lstat(dir); err != nil || !s.IsDir() || s.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("invalid core lock directory")
 	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0600)
+	if s, err := os.Lstat(p); err == nil {
+		if !s.Mode().IsRegular() {
+			return nil, errors.New("invalid core lock file")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	f, err := openLockFile(p)
 	if err != nil {
 		return nil, err
 	}
 	if err = lockFile(f); err != nil {
 		f.Close()
 		return nil, err
+	}
+	// Confirm the path still identifies the locked file. Never delete or
+	// truncate an existing lock: other processes may still own it.
+	opened, openErr := f.Stat()
+	current, pathErr := os.Lstat(p)
+	if openErr != nil || pathErr != nil || !current.Mode().IsRegular() || !os.SameFile(opened, current) {
+		f.Close()
+		return nil, errors.New("core lock path changed during acquisition")
 	}
 	return &Lock{file: f}, nil
 }

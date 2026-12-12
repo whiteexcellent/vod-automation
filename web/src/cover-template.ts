@@ -4,6 +4,9 @@ export const COVER_LIMIT = 2 * 1024 * 1024
 export const COVER_TEMPLATE_LIMIT = 32 * 1024
 export const MAX_FRAME_SECONDS = 24 * 60 * 60
 export const MAX_COVER_IMAGE_BYTES = 16 * 1024 * 1024
+export const MAX_COVER_LAYERS = 8
+export const MAX_COVER_RASTER_BYTES = 64 * 1024 * 1024
+export const MAX_COVER_HISTORY = 40
 const MAX_IMAGE_PIXELS = 40_000_000
 const MAX_IMAGE_SIDE = 16_384
 
@@ -120,8 +123,7 @@ export interface CoverTextStyle {
   y: number
 }
 
-export interface CoverTemplate {
-  version: 1
+interface CoverTemplateBase {
   source: { kind: 'solid' | 'image' | 'video'; assetId: string; seconds: number }
   background: string
   shade: number
@@ -132,7 +134,23 @@ export interface CoverTemplate {
   filename: string
 }
 
-export function blankCoverTemplate(): CoverTemplate {
+export interface CoverTemplateV1 extends CoverTemplateBase {
+  version: 1
+}
+
+export type CoverLayer =
+  | { kind: 'text'; style: CoverTextStyle; opacity: number; rotation: number }
+  | { kind: 'image' | 'logo'; assetId: string; x: number; y: number; width: number; opacity: number; rotation: number }
+
+export interface CoverTemplateV2 extends CoverTemplateBase {
+  version: 2
+  // Additional overlays, from bottom to top, above the legacy title/subtitle/logo.
+  layers: CoverLayer[]
+}
+
+export type CoverTemplate = CoverTemplateV1 | CoverTemplateV2
+
+export function blankCoverTemplate(): CoverTemplateV1 {
   return {
     version: 1,
     source: { kind: 'solid', assetId: '', seconds: 0 },
@@ -166,12 +184,117 @@ function textStyle(value: unknown, maxLength: number): value is CoverTextStyle {
     typeof value.bold === 'boolean' && integer(value.x, 5, 95) && integer(value.y, 5, 95)
 }
 
+export function validCoverLayer(value: unknown): value is CoverLayer {
+  if (!value || typeof value !== 'object') return false
+  const layer = value as Record<string, unknown>
+  if (layer.kind === 'text') {
+    return record(layer, ['kind', 'style', 'opacity', 'rotation']) &&
+      textStyle(layer.style, 140) && integer(layer.opacity, 0, 100) && integer(layer.rotation, -180, 180)
+  }
+  return record(layer, ['kind', 'assetId', 'x', 'y', 'width', 'opacity', 'rotation']) &&
+    (layer.kind === 'image' || layer.kind === 'logo') && id(layer.assetId) &&
+    integer(layer.x, 0, 100) && integer(layer.y, 0, 100) &&
+    integer(layer.width, 5, layer.kind === 'logo' ? 40 : 100) &&
+    integer(layer.opacity, 0, 100) && integer(layer.rotation, -180, 180)
+}
+
+export function coverLayers(template: CoverTemplate): readonly CoverLayer[] {
+  return template.version === 2 ? template.layers : []
+}
+
+export function coverLayerAssetIds(template: CoverTemplate): string[] {
+  return coverLayers(template).flatMap(layer => layer.kind === 'text' ? [] : [layer.assetId])
+}
+
+export function appendCoverLayer(template: CoverTemplate, layer: CoverLayer): CoverTemplateV2 {
+  const layers = coverLayers(template)
+  if (layers.length >= MAX_COVER_LAYERS || !validCoverLayer(layer)) throw new Error('Invalid or too many cover layers')
+  return { ...template, version: 2, layers: [...layers, layer] }
+}
+
+export function moveCoverLayer(layers: readonly CoverLayer[], from: number, to: number): CoverLayer[] {
+  if (!integer(from, 0, layers.length - 1) || !integer(to, 0, layers.length - 1)) throw new Error('Invalid layer position')
+  const ordered = [...layers]
+  const [layer] = ordered.splice(from, 1)
+  ordered.splice(to, 0, layer)
+  return ordered
+}
+
+// Locks belong to the editing session, not the exported v1/v2 template.
+// A locked layer cannot be moved, and other layers cannot cross it.
+export function canMoveCoverLayer(locks: readonly boolean[], from: number, to: number): boolean {
+  return integer(from, 0, locks.length - 1) && integer(to, 0, locks.length - 1) && from !== to &&
+    locks.slice(Math.min(from, to), Math.max(from, to) + 1).every(locked => locked === false)
+}
+
+export function duplicateCoverLayer(template: CoverTemplate, index: number): CoverTemplateV2 {
+  const layers = coverLayers(template)
+  if (!integer(index, 0, layers.length - 1)) throw new Error('Invalid layer position')
+  if (layers.length >= MAX_COVER_LAYERS || !validCoverLayer(layers[index])) throw new Error('Invalid or too many cover layers')
+  const layer = layers[index]
+  const copy: CoverLayer = layer.kind === 'text' ? { ...layer, style: { ...layer.style } } : { ...layer }
+  // The new layer is placed immediately above the original and can be edited independently.
+  const next = [...layers]
+  next.splice(index + 1, 0, copy)
+  return { ...template, version: 2, layers: next }
+}
+
+export function nudgeCoverLayer(layer: CoverLayer, dx: number, dy: number): CoverLayer {
+  if (!validCoverLayer(layer) || !integer(dx, -100, 100) || !integer(dy, -100, 100)) throw new Error('Invalid layer movement')
+  const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value))
+  if (layer.kind === 'text') {
+    return { ...layer, style: { ...layer.style, x: clamp(layer.style.x + dx, 5, 95), y: clamp(layer.style.y + dy, 5, 95) } }
+  }
+  return { ...layer, x: clamp(layer.x + dx, 0, 100), y: clamp(layer.y + dy, 0, 100) }
+}
+
+export interface CoverEditorSnapshot {
+  readonly template: string
+  readonly locks: readonly boolean[]
+}
+export interface CoverEditorHistory {
+  readonly past: readonly CoverEditorSnapshot[]
+  readonly present: CoverEditorSnapshot
+  readonly future: readonly CoverEditorSnapshot[]
+}
+
+export function captureCoverEditor(template: CoverTemplate, locks: readonly boolean[]): CoverEditorSnapshot {
+  if (locks.length !== coverLayers(template).length || !Array.from(locks).every(locked => typeof locked === 'boolean')) throw new Error('Invalid layer locks')
+  return { template: serializeCoverTemplate(template), locks: [...locks] }
+}
+
+export function startCoverHistory(snapshot: CoverEditorSnapshot): CoverEditorHistory {
+  return { past: [], present: snapshot, future: [] }
+}
+
+export function recordCoverHistory(history: CoverEditorHistory, snapshot: CoverEditorSnapshot): CoverEditorHistory {
+  if (snapshot.template === history.present.template && snapshot.locks.length === history.present.locks.length &&
+      snapshot.locks.every((lock, i) => lock === history.present.locks[i])) return history
+  return { past: [...history.past, history.present].slice(-MAX_COVER_HISTORY), present: snapshot, future: [] }
+}
+
+export function undoCoverHistory(history: CoverEditorHistory): CoverEditorHistory {
+  if (!history.past.length) return history
+  return { past: history.past.slice(0, -1), present: history.past[history.past.length - 1], future: [history.present, ...history.future] }
+}
+
+export function redoCoverHistory(history: CoverEditorHistory): CoverEditorHistory {
+  if (!history.future.length) return history
+  return { past: [...history.past, history.present].slice(-MAX_COVER_HISTORY), present: history.future[0], future: history.future.slice(1) }
+}
+
 export function validCoverTemplate(value: unknown): value is CoverTemplate {
-  if (!record(value, ['version', 'source', 'background', 'shade', 'title', 'subtitle', 'logo', 'format', 'filename']) ||
-      value.version !== 1 || !color(value.background) || !integer(value.shade, 0, 100) ||
-      !textStyle(value.title, 100) || !textStyle(value.subtitle, 140) ||
-      !line(value.filename, 100) || (value.format !== 'jpg' && value.format !== 'png')) return false
-  const { source, logo } = value
+  if (!value || typeof value !== 'object') return false
+  const template = value as Record<string, unknown>
+  const keys = ['version', 'source', 'background', 'shade', 'title', 'subtitle', 'logo', 'format', 'filename']
+  if (template.version === 2) keys.push('layers')
+  if (!record(template, keys) ||
+      (template.version !== 1 && template.version !== 2) || !color(template.background) || !integer(template.shade, 0, 100) ||
+      !textStyle(template.title, 100) || !textStyle(template.subtitle, 140) ||
+      !line(template.filename, 100) || (template.format !== 'jpg' && template.format !== 'png')) return false
+  if (template.version === 2 && (!Array.isArray(template.layers) || template.layers.length > MAX_COVER_LAYERS ||
+      !Array.from(template.layers).every(validCoverLayer))) return false
+  const { source, logo } = template
   if (!record(source, ['kind', 'assetId', 'seconds']) || !seconds(source.seconds)) return false
   if (source.kind === 'solid') {
     if (source.assetId !== '' || source.seconds !== 0) return false
@@ -191,7 +314,7 @@ export function parseCoverTemplate(text: string): CoverTemplate {
   }
   let raw: unknown
   try { raw = JSON.parse(text) } catch { throw new Error('Invalid cover template JSON') }
-  if (!validCoverTemplate(raw)) throw new Error('Invalid or unsupported cover template (version 1 required)')
+  if (!validCoverTemplate(raw)) throw new Error('Invalid or unsupported cover template (version 1 or 2 required)')
   return raw
 }
 
@@ -200,18 +323,31 @@ export function serializeCoverTemplate(template: CoverTemplate): string {
   return JSON.stringify(template, null, 2)
 }
 
-interface CoverAssetIdentity { id: string; sha256: string; bytes: number }
+export interface CoverAssetIdentity { id: string; sha256: string; bytes: number }
 
 // A render is usable only for its exact template, language and referenced
 // immutable asset identities. Unrelated media-list refreshes do not dirty it.
-export function coverRenderKey(template: CoverTemplate, lang: 'tr' | 'en', source?: CoverAssetIdentity, logo?: CoverAssetIdentity): string {
+export function coverRenderKey(template: CoverTemplate, lang: 'tr' | 'en', source?: CoverAssetIdentity, logo?: CoverAssetIdentity, layerAssets: readonly CoverAssetIdentity[] = []): string {
   const identity = (asset: CoverAssetIdentity | undefined, expected: string) => {
     if (!asset || asset.id !== expected || !id(asset.id) || !/^[a-f0-9]{64}$/.test(asset.sha256) || !Number.isSafeInteger(asset.bytes) || asset.bytes <= 0) throw new Error('Local cover asset unavailable')
     return [asset.id, asset.sha256, asset.bytes]
   }
-  return JSON.stringify([serializeCoverTemplate(template), lang,
-    template.source.kind === 'solid' ? null : identity(source, template.source.assetId),
-    template.logo.assetId ? identity(logo, template.logo.assetId) : null])
+  const serialized = serializeCoverTemplate(template)
+  let rasterBytes = 0
+  const rasterIdentity = (asset: CoverAssetIdentity | undefined, expected: string) => {
+    const result = identity(asset, expected)
+    rasterBytes += asset!.bytes
+    if (asset!.bytes > MAX_COVER_IMAGE_BYTES || rasterBytes > MAX_COVER_RASTER_BYTES) throw new Error('Cover image byte budget exceeded')
+    return result
+  }
+  const sourceKey = template.source.kind === 'solid' ? null
+    : template.source.kind === 'image' ? rasterIdentity(source, template.source.assetId) : identity(source, template.source.assetId)
+  const logoKey = template.logo.assetId ? rasterIdentity(logo, template.logo.assetId) : null
+  const ids = coverLayerAssetIds(template)
+  if (layerAssets.length !== ids.length) throw new Error('Local cover asset unavailable')
+  const layersKey = ids.map((assetId, i) => rasterIdentity(layerAssets[i], assetId))
+  const base = [serialized, lang, sourceKey, logoKey]
+  return JSON.stringify(template.version === 2 ? [...base, layersKey] : base)
 }
 
 // Require a finite seekable duration and a time strictly before EOF. Do not
@@ -242,4 +378,69 @@ export function logoRect(width: number, height: number, x: number, y: number, si
     y: Math.min(COVER_HEIGHT - h, Math.max(0, COVER_HEIGHT * y / 100 - h / 2)),
     width: w, height: h
   }
+}
+
+// A rotated raster retains its proportions. Its rotated bounding box, not just
+// its unrotated center, is clamped inside the canvas.
+export function coverLayerRect(width: number, height: number, layer: Exclude<CoverLayer, { kind: 'text' }>) {
+  if (!boundedImageDimensions(width, height) || !validCoverLayer(layer)) throw new Error('Invalid layer geometry')
+  const angle = layer.rotation * Math.PI / 180
+  const c = Math.abs(Math.cos(angle)), s = Math.abs(Math.sin(angle))
+  const scale = Math.min(COVER_WIDTH * layer.width / 100 / width, COVER_HEIGHT * layer.width / 100 / height,
+    COVER_WIDTH / (width * c + height * s), COVER_HEIGHT / (width * s + height * c))
+  const w = width * scale, h = height * scale
+  const halfW = (w * c + h * s) / 2, halfH = (w * s + h * c) / 2
+  return {
+    x: Math.min(COVER_WIDTH - halfW, Math.max(halfW, COVER_WIDTH * layer.x / 100)),
+    y: Math.min(COVER_HEIGHT - halfH, Math.max(halfH, COVER_HEIGHT * layer.y / 100)),
+    width: w, height: h, angle
+  }
+}
+
+// Shared text drawing for v1 controls and v2 overlays.
+export function drawCoverText(ctx: CanvasRenderingContext2D, style: CoverTextStyle, text: string, opacity = 100, rotation = 0) {
+  const x = COVER_WIDTH * style.x / 100
+  const y = COVER_HEIGHT * style.y / 100
+  const maxWidth = 2 * Math.min(x - 32, COVER_WIDTH - x - 32)
+  ctx.save()
+  try {
+    ctx.globalAlpha *= opacity / 100
+    ctx.translate(x, y)
+    ctx.rotate(rotation * Math.PI / 180)
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
+    ctx.fillStyle = style.color
+    const maxSize = Math.max(16, Math.floor(2 * Math.min(y, COVER_HEIGHT - y) - 8))
+    for (let size = Math.min(style.size, maxSize); size >= 16; size--) {
+      ctx.font = (style.bold ? '700 ' : '400 ') + size + 'px Arial, sans-serif'
+      if (ctx.measureText(text).width <= maxWidth) break
+    }
+    ctx.shadowColor = 'rgba(0,0,0,.65)'; ctx.shadowBlur = 5
+    ctx.fillText(text, 0, 0, maxWidth)
+  } finally { ctx.restore() }
+}
+
+// Decode/draw/release each raster in order; callers provide the bounded local
+// asset loader. No external URL or raw rendering command comes from a template.
+export async function drawCoverLayers(ctx: CanvasRenderingContext2D, layers: readonly CoverLayer[], signal: AbortSignal,
+  load: (id: string, draw: (media: CanvasImageSource, width: number, height: number) => void) => Promise<void>): Promise<void> {
+  if (layers.length > MAX_COVER_LAYERS || !Array.from(layers).every(validCoverLayer)) throw new Error('Invalid cover layers')
+  for (const layer of layers) {
+    signal.throwIfAborted()
+    if (layer.kind === 'text') {
+      if (layer.style.text.trim()) drawCoverText(ctx, layer.style, layer.style.text.trim(), layer.opacity, layer.rotation)
+    } else {
+      await load(layer.assetId, (media, width, height) => {
+        signal.throwIfAborted()
+        const rect = coverLayerRect(width, height, layer)
+        ctx.save()
+        try {
+          ctx.globalAlpha *= layer.opacity / 100
+          ctx.translate(rect.x, rect.y)
+          ctx.rotate(rect.angle)
+          ctx.drawImage(media, -rect.width / 2, -rect.height / 2, rect.width, rect.height)
+        } finally { ctx.restore() }
+      })
+    }
+  }
+  signal.throwIfAborted()
 }

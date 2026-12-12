@@ -17,11 +17,12 @@ import (
 )
 
 type KickMonitor struct {
-	Client   *kick.Client
-	Channels *jobs.Store
-	Chat     *chat.Store
-	Bus      *jobs.Bus
-	Logger   *slog.Logger
+	Client    *kick.Client
+	Channels  *jobs.Store
+	Chat      *chat.Store
+	Bus       *jobs.Bus
+	Logger    *slog.Logger
+	AfterPoll func(context.Context) error
 }
 
 func (m *KickMonitor) Run(ctx context.Context) {
@@ -37,6 +38,11 @@ func (m *KickMonitor) Run(ctx context.Context) {
 		case <-time.After(delay):
 		}
 		err := m.poll(ctx)
+		if err == nil && m.AfterPoll != nil {
+			if e := m.AfterPoll(ctx); e != nil && !errors.Is(e, jobs.ErrConflict) {
+				logger.Warn("Kick binding refresh failed", "error", e)
+			}
+		}
 		delay = 60 * time.Second
 		if err != nil {
 			if ctx.Err() != nil {
@@ -58,41 +64,100 @@ func (m *KickMonitor) Run(ctx context.Context) {
 	}
 }
 func (m *KickMonitor) poll(ctx context.Context) error {
-	channels, err := m.Channels.Channels(ctx)
-	if err != nil {
-		return err
-	}
-	for start := 0; start < len(channels); start += 50 {
-		end := min(start+50, len(channels))
-		slugs := make([]string, 0, end-start)
-		allowed := map[string]bool{}
-		for _, c := range channels[start:end] {
-			if c.Platform == "kick" {
-				slugs = append(slugs, c.Slug)
-				allowed[c.Slug] = true
-			}
-		}
-		if len(slugs) == 0 {
-			continue
-		}
-		result, err := m.Client.Channels(ctx, slugs)
+	for cursor := ""; ; {
+		channels, err := m.Channels.ActiveKickChannels(ctx, cursor)
 		if err != nil {
 			return err
 		}
-		observed := time.Now().UTC()
-		for _, c := range result {
-			// Missing channel rows or missing stream flags are unknown, not offline.
-			if !allowed[strings.ToLower(c.Slug)] || c.Stream == nil || c.Stream.Live == nil {
+		if len(channels) == 0 {
+			return nil
+		}
+		slugs := make([]string, 0, len(channels))
+		ids := make([]kick.BroadcasterID, 0, len(channels))
+		bySlug := map[string]jobs.Channel{}
+		byID := map[kick.BroadcasterID]jobs.Channel{}
+		for _, c := range channels {
+			if c.BroadcasterID == "" {
+				slugs = append(slugs, c.Slug)
+				bySlug[c.Slug] = c
 				continue
 			}
-			item := chat.Stream{Channel: strings.ToLower(c.Slug), BroadcasterID: c.BroadcasterID.String(), Title: c.Title, StartedAt: c.Stream.Start, LastObserved: observed}
-			if err = m.Chat.ObserveStream(ctx, item, *c.Stream.Live, ""); err != nil {
-				return err
+			id, e := strconv.ParseInt(c.BroadcasterID, 10, 64)
+			if e != nil || id <= 0 {
+				return jobs.ErrInvalid
+			}
+			ids = append(ids, kick.BroadcasterID(id))
+			byID[kick.BroadcasterID(id)] = c
+		}
+		if len(slugs) > 0 {
+			observed := time.Now().UTC()
+			rows, e := m.Client.Channels(ctx, slugs)
+			if e != nil {
+				return e
+			}
+			received := time.Now().UTC()
+			for _, row := range rows {
+				if e = m.observe(ctx, bySlug[row.Slug], row, observed, received); e != nil {
+					return e
+				}
 			}
 		}
-		m.Bus.Publish(jobs.Event{Type: "refresh"})
+		if len(ids) > 0 {
+			observed := time.Now().UTC()
+			rows, e := m.Client.ChannelsByID(ctx, ids)
+			if e != nil {
+				return e
+			}
+			received := time.Now().UTC()
+			for _, row := range rows {
+				if e = m.observe(ctx, byID[row.BroadcasterID], row, observed, received); e != nil {
+					return e
+				}
+			}
+		}
+		if m.Bus != nil {
+			m.Bus.Publish(jobs.Event{Type: "refresh"})
+		}
+		if len(channels) < 50 {
+			return nil
+		}
+		cursor = channels[len(channels)-1].ID
 	}
-	return nil
+}
+
+func (m *KickMonitor) observe(ctx context.Context, registered jobs.Channel, row kick.Channel, observed, received time.Time) error {
+	if registered.ID == "" {
+		return jobs.ErrInvalid
+	}
+	if registered.BroadcasterID == "" {
+		matches, err := m.Chat.StreamIdentityCompatible(ctx, registered.Slug, row.BroadcasterID.String())
+		if err != nil {
+			return err
+		}
+		if !matches {
+			return nil
+		}
+	}
+	c, err := m.Channels.BindKickObservation(ctx, registered.ID, row.BroadcasterID.String(), row.Slug, observed)
+	if errors.Is(err, jobs.ErrConflict) || errors.Is(err, jobs.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// A successful identity lookup is not necessarily an observed stream status.
+	if row.Stream == nil || row.Stream.Live == nil {
+		return nil
+	}
+	bound := observed
+	if !*row.Stream.Live {
+		bound = received
+	}
+	err = m.Chat.ObserveStream(ctx, chat.Stream{Channel: c.Slug, BroadcasterID: row.BroadcasterID.String(), Title: row.Title, StartedAt: row.Stream.Start, LastObserved: bound, ObservationStarted: observed}, *row.Stream.Live, "")
+	if errors.Is(err, chat.ErrConflict) {
+		return nil
+	}
+	return err
 }
 
 // WebhookHandler is served only on a separately configured listener. The
@@ -115,25 +180,56 @@ func WebhookHandler(verifier *kick.Verifier, store *chat.Store, channels *jobs.S
 		}
 		e, err := verifier.Verify(r.Context(), r.Header, body, time.Now())
 		if err != nil {
+			if errors.Is(err, kick.ErrSigningKeyUnavailable) {
+				var he *kick.HTTPError
+				if errors.As(err, &he) && he.RetryAfter > 0 {
+					w.Header().Set("Retry-After", strconv.FormatInt(int64(he.RetryAfter/time.Second)+1, 10))
+				}
+				http.Error(w, "Signing key temporarily unavailable", 503)
+				return
+			}
 			http.Error(w, "Invalid webhook", 403)
 			return
 		}
-		list, err := channels.Channels(r.Context())
+		c, err := channels.KickChannelByBroadcaster(r.Context(), e.Subscription.BroadcasterID)
+		if errors.Is(err, jobs.ErrNotFound) {
+			c, err = channels.RegisteredChannel(r.Context(), "kick", strings.ToLower(e.Subscription.Channel))
+		}
+		if errors.Is(err, jobs.ErrNotFound) || errors.Is(err, jobs.ErrInvalid) || (err == nil && (!c.Enabled || (e.Type == "chat.message.sent" && !c.CollectChat))) {
+			http.Error(w, "Channel is not configured", 403)
+			return
+		}
 		if err != nil {
 			http.Error(w, "Storage unavailable", 503)
 			return
 		}
-		allowed := false
-		for _, c := range list {
-			if c.Platform == "kick" && c.Slug == strings.ToLower(e.Subscription.Channel) {
-				allowed = true
-				break
+		if c.BroadcasterID == "" {
+			matches, checkErr := store.StreamIdentityCompatible(r.Context(), c.Slug, e.Subscription.BroadcasterID)
+			if checkErr != nil {
+				http.Error(w, "Storage unavailable", 503)
+				return
+			}
+			if !matches {
+				http.Error(w, "Channel identity conflict", 403)
+				return
 			}
 		}
-		if !allowed {
-			http.Error(w, "Channel is not configured", 403)
+		c, err = channels.BindKickObservation(r.Context(), c.ID, e.Subscription.BroadcasterID, strings.ToLower(e.Subscription.Channel), e.Timestamp)
+		if errors.Is(err, jobs.ErrConflict) || errors.Is(err, jobs.ErrNotFound) || errors.Is(err, jobs.ErrInvalid) {
+			http.Error(w, "Channel identity conflict", 403)
 			return
 		}
+		if err != nil {
+			http.Error(w, "Storage unavailable", 503)
+			return
+		}
+		if e.Type == "chat.message.sent" && !c.CollectChat {
+			http.Error(w, "Chat collection disabled", 403)
+			return
+		}
+		// The signature has already authenticated the configured provider slug;
+		// store all historical deliveries under the original archive registration.
+		e.Subscription.Channel = c.Slug
 		err = applyEvent(r.Context(), store, e)
 		if err != nil {
 			if errors.Is(err, chat.ErrInvalid) || errors.Is(err, chat.ErrConflict) {
@@ -143,10 +239,52 @@ func WebhookHandler(verifier *kick.Verifier, store *chat.Store, channels *jobs.S
 			}
 			return
 		}
-		bus.Publish(jobs.Event{Type: "refresh"})
+		// The archive commit precedes candidate creation in a separate DB.
+		// A duplicate signed delivery retries this idempotent local insert if
+		// the jobs DB was unavailable. Polls and imports never enter here.
+		if err = ensureSignedEndCandidate(r.Context(), store, channels, c, e); err != nil {
+			http.Error(w, "Source candidate storage unavailable", 503)
+			return
+		}
+		if bus != nil {
+			bus.Publish(jobs.Event{Type: "refresh"})
+		}
 		w.WriteHeader(204)
 	})
 	return mux
+}
+
+func ensureSignedEndCandidate(ctx context.Context, archive *chat.Store, channels *jobs.Store, c jobs.Channel, e kick.Event) error {
+	if e.Type != kick.EventLivestreamStatus {
+		return nil
+	}
+	var payload struct {
+		Live  *bool      `json:"is_live"`
+		Start time.Time  `json:"started_at"`
+		End   *time.Time `json:"ended_at"`
+	}
+	if err := json.Unmarshal(e.Body, &payload); err != nil || payload.Live == nil {
+		return chat.ErrInvalid
+	}
+	if *payload.Live || payload.End == nil {
+		return nil
+	}
+	matched, err := archive.MatchCompletedStream(ctx, c.Slug, c.BroadcasterID, payload.Start, *payload.End)
+	if errors.Is(err, chat.ErrConflict) || errors.Is(err, chat.ErrInvalid) {
+		// A valid signed observation may still be ambiguous. Keep the
+		// observation without inventing an eligible source candidate.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, _, err = channels.EnsureWorkflowCandidate(ctx, c.ID, c.BroadcasterID, matched.StartedAt, *matched.EndedAt)
+	if errors.Is(err, jobs.ErrInvalid) {
+		// The existing workflow policy bounds supported source intervals.
+		// Do not discard a signed observation outside that eligibility bound.
+		return nil
+	}
+	return err
 }
 func applyEvent(ctx context.Context, store *chat.Store, e kick.Event) error {
 	switch e.Type {
@@ -219,7 +357,8 @@ func (s *Server) chatMessages(w http.ResponseWriter, r *http.Request) {
 		s.failure(w, err)
 		return
 	}
-	items, next, err := s.Chat.Range(r.Context(), channel, start, end, after, limit)
+	filter := chat.Filter{Username: r.URL.Query().Get("username"), Text: r.URL.Query().Get("text")}
+	items, next, err := s.Chat.RangeFiltered(r.Context(), channel, start, end, after, limit, filter)
 	if err != nil {
 		s.failure(w, chatError(err))
 		return
@@ -261,14 +400,15 @@ func (s *Server) chatExport(w http.ResponseWriter, r *http.Request) {
 		s.failure(w, err)
 		return
 	}
-	// Validate range before committing response headers.
-	if _, _, err = s.Chat.Range(r.Context(), channel, start, end, chat.Cursor{}, 1); err != nil {
+	// Validate range and filter before committing response headers.
+	filter := chat.Filter{Username: r.URL.Query().Get("username"), Text: r.URL.Query().Get("text")}
+	if _, _, err = s.Chat.RangeFiltered(r.Context(), channel, start, end, chat.Cursor{}, 1, filter); err != nil {
 		s.failure(w, chatError(err))
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Content-Disposition", "attachment; filename=chat.jsonl")
-	if err = s.Chat.ExportJSONL(r.Context(), w, channel, start, end); err != nil {
+	if err = s.Chat.ExportJSONLFiltered(r.Context(), w, channel, start, end, filter); err != nil {
 		s.Logger.Warn("chat export interrupted", "error", err)
 		// Abort so clients cannot mistake a partial successful response for a complete export.
 		panic(http.ErrAbortHandler)
@@ -285,7 +425,45 @@ func (s *Server) streams(w http.ResponseWriter, r *http.Request) {
 		s.failure(w, chatError(err))
 		return
 	}
-	jsonResponse(w, 200, map[string]any{"items": rows})
+	type observation struct {
+		chat.Stream
+		Candidate *jobs.WorkflowCandidate `json:"workflow_candidate,omitempty"`
+	}
+	items := make([]observation, 0, len(rows))
+	registrations := map[string]jobs.Channel{}
+	for _, row := range rows {
+		item := observation{Stream: row}
+		if row.EndedAt != nil && row.EndSource == "signed_webhook" && s.Store != nil {
+			c, known := registrations[row.Channel]
+			if !known {
+				c, err = s.Store.RegisteredChannel(r.Context(), "kick", row.Channel)
+				if err != nil && !errors.Is(err, jobs.ErrNotFound) {
+					s.failure(w, err)
+					return
+				}
+				registrations[row.Channel] = c
+			}
+			if c.ID != "" {
+				candidate, e := s.Store.WorkflowCandidateByInterval(r.Context(), c.ID, row.BroadcasterID, row.StartedAt, *row.EndedAt)
+				if e == nil {
+					_, evidenceErr := s.Chat.MatchCompletedStream(r.Context(), row.Channel, row.BroadcasterID, row.StartedAt, *row.EndedAt)
+					if evidenceErr != nil && !errors.Is(evidenceErr, chat.ErrConflict) && !errors.Is(evidenceErr, chat.ErrInvalid) {
+						s.failure(w, evidenceErr)
+						return
+					}
+					if evidenceErr != nil || c.BroadcasterID != row.BroadcasterID {
+						candidate.State = jobs.WorkflowCandidateReview
+					}
+					item.Candidate = &candidate
+				} else if !errors.Is(e, jobs.ErrNotFound) && !errors.Is(e, jobs.ErrInvalid) {
+					s.failure(w, e)
+					return
+				}
+			}
+		}
+		items = append(items, item)
+	}
+	jsonResponse(w, 200, map[string]any{"items": items})
 }
 func chatError(err error) error {
 	if errors.Is(err, chat.ErrInvalid) {

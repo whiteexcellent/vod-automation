@@ -21,29 +21,32 @@ func inputRestrictions() []string {
 }
 
 type Stream struct {
-	Index             int     `json:"index"`
-	Type              string  `json:"type"`
-	Codec             string  `json:"codec"`
-	Profile           string  `json:"profile,omitempty"`
-	Width             int     `json:"width,omitempty"`
-	Height            int     `json:"height,omitempty"`
-	PixelFormat       string  `json:"pixelFormat,omitempty"`
-	SampleAspectRatio string  `json:"sampleAspectRatio,omitempty"`
-	FrameRate         string  `json:"frameRate,omitempty"`
-	AverageFrameRate  string  `json:"averageFrameRate,omitempty"`
-	FrameCount        int64   `json:"frameCount,omitempty"`
-	ColorSpace        string  `json:"colorSpace,omitempty"`
-	ColorTransfer     string  `json:"colorTransfer,omitempty"`
-	ColorPrimaries    string  `json:"colorPrimaries,omitempty"`
-	ColorRange        string  `json:"colorRange,omitempty"`
-	TimeBase          string  `json:"timeBase,omitempty"`
-	SampleRate        int     `json:"sampleRate,omitempty"`
-	Channels          int     `json:"channels,omitempty"`
-	ChannelLayout     string  `json:"channelLayout,omitempty"`
-	DurationSeconds   float64 `json:"durationSeconds,omitempty"`
-	BitRate           int64   `json:"bitRate,omitempty"`
-	ExtradataHash     string  `json:"extradataHash,omitempty"`
-	AttachedPicture   bool    `json:"attachedPicture,omitempty"`
+	Index              int      `json:"index"`
+	Type               string   `json:"type"`
+	Codec              string   `json:"codec"`
+	Profile            string   `json:"profile,omitempty"`
+	Width              int      `json:"width,omitempty"`
+	Height             int      `json:"height,omitempty"`
+	PixelFormat        string   `json:"pixelFormat,omitempty"`
+	SampleAspectRatio  string   `json:"sampleAspectRatio,omitempty"`
+	DisplayAspectRatio string   `json:"displayAspectRatio,omitempty"`
+	RotationDegrees    float64  `json:"rotationDegrees,omitempty"`
+	FrameRate          string   `json:"frameRate,omitempty"`
+	AverageFrameRate   string   `json:"averageFrameRate,omitempty"`
+	FrameCount         int64    `json:"frameCount,omitempty"`
+	ColorSpace         string   `json:"colorSpace,omitempty"`
+	ColorTransfer      string   `json:"colorTransfer,omitempty"`
+	ColorPrimaries     string   `json:"colorPrimaries,omitempty"`
+	ColorRange         string   `json:"colorRange,omitempty"`
+	TimeBase           string   `json:"timeBase,omitempty"`
+	SampleRate         int      `json:"sampleRate,omitempty"`
+	Channels           int      `json:"channels,omitempty"`
+	ChannelLayout      string   `json:"channelLayout,omitempty"`
+	StartSeconds       *float64 `json:"startSeconds,omitempty"`
+	DurationSeconds    float64  `json:"durationSeconds,omitempty"`
+	BitRate            int64    `json:"bitRate,omitempty"`
+	ExtradataHash      string   `json:"extradataHash,omitempty"`
+	AttachedPicture    bool     `json:"attachedPicture,omitempty"`
 }
 
 type MediaInfo struct {
@@ -53,6 +56,32 @@ type MediaInfo struct {
 	SizeBytes       int64    `json:"sizeBytes"`
 	BitRate         int64    `json:"bitRate,omitempty"`
 	Streams         []Stream `json:"streams"`
+}
+
+// AVTiming reports primary audio timestamps relative to primary video. Unknown
+// stream times stay absent. These are container measurements, not lip-sync tests.
+type AVTiming struct {
+	StartOffsetSeconds float64  `json:"startOffsetSeconds"`
+	EndOffsetSeconds   *float64 `json:"endOffsetSeconds,omitempty"`
+}
+
+func (m MediaInfo) AudioVideoTiming() *AVTiming {
+	video, hasVideo := m.Video()
+	audio, hasAudio := m.Audio()
+	if !hasVideo || !hasAudio || video.StartSeconds == nil || audio.StartSeconds == nil {
+		return nil
+	}
+	timing := &AVTiming{StartOffsetSeconds: *audio.StartSeconds - *video.StartSeconds}
+	if video.DurationSeconds > 0 && audio.DurationSeconds > 0 {
+		end := timing.StartOffsetSeconds + audio.DurationSeconds - video.DurationSeconds
+		timing.EndOffsetSeconds = &end
+	}
+	return timing
+}
+
+func (s Stream) HDRorWideGamut() bool {
+	return s.ColorTransfer == "smpte2084" || s.ColorTransfer == "arib-std-b67" ||
+		s.ColorPrimaries == "bt2020" || s.ColorSpace == "bt2020nc" || s.ColorSpace == "bt2020c"
 }
 
 func (m MediaInfo) Video() (Stream, bool) {
@@ -148,29 +177,37 @@ func (s *Service) Probe(ctx context.Context, path string) (MediaInfo, error) {
 			BitRate  string `json:"bit_rate"`
 		} `json:"format"`
 		Streams []struct {
-			Index             int    `json:"index"`
-			Type              string `json:"codec_type"`
-			Codec             string `json:"codec_name"`
-			Profile           string `json:"profile"`
-			Width             int    `json:"width"`
-			Height            int    `json:"height"`
-			PixelFormat       string `json:"pix_fmt"`
-			SampleAspectRatio string `json:"sample_aspect_ratio"`
-			FrameRate         string `json:"r_frame_rate"`
-			AverageFrameRate  string `json:"avg_frame_rate"`
-			FrameCount        string `json:"nb_frames"`
-			ColorSpace        string `json:"color_space"`
-			ColorTransfer     string `json:"color_transfer"`
-			ColorPrimaries    string `json:"color_primaries"`
-			ColorRange        string `json:"color_range"`
-			TimeBase          string `json:"time_base"`
-			SampleRate        string `json:"sample_rate"`
-			Channels          int    `json:"channels"`
-			ChannelLayout     string `json:"channel_layout"`
-			Duration          string `json:"duration"`
-			BitRate           string `json:"bit_rate"`
-			ExtradataHash     string `json:"extradata_hash"`
-			Disposition       struct {
+			Index              int    `json:"index"`
+			Type               string `json:"codec_type"`
+			Codec              string `json:"codec_name"`
+			Profile            string `json:"profile"`
+			Width              int    `json:"width"`
+			Height             int    `json:"height"`
+			PixelFormat        string `json:"pix_fmt"`
+			SampleAspectRatio  string `json:"sample_aspect_ratio"`
+			DisplayAspectRatio string `json:"display_aspect_ratio"`
+			SideData           []struct {
+				Rotation *float64 `json:"rotation"`
+			} `json:"side_data_list"`
+			Tags struct {
+				Rotate string `json:"rotate"`
+			} `json:"tags"`
+			FrameRate        string `json:"r_frame_rate"`
+			AverageFrameRate string `json:"avg_frame_rate"`
+			FrameCount       string `json:"nb_frames"`
+			ColorSpace       string `json:"color_space"`
+			ColorTransfer    string `json:"color_transfer"`
+			ColorPrimaries   string `json:"color_primaries"`
+			ColorRange       string `json:"color_range"`
+			TimeBase         string `json:"time_base"`
+			SampleRate       string `json:"sample_rate"`
+			Channels         int    `json:"channels"`
+			ChannelLayout    string `json:"channel_layout"`
+			Start            string `json:"start_time"`
+			Duration         string `json:"duration"`
+			BitRate          string `json:"bit_rate"`
+			ExtradataHash    string `json:"extradata_hash"`
+			Disposition      struct {
 				AttachedPicture int `json:"attached_pic"`
 			} `json:"disposition"`
 		} `json:"streams"`
@@ -190,6 +227,23 @@ func (s *Service) Probe(ctx context.Context, path string) (MediaInfo, error) {
 	for _, r := range raw.Streams {
 		v := Stream{Index: r.Index, Type: r.Type, Codec: r.Codec, Profile: r.Profile, Width: r.Width, Height: r.Height, PixelFormat: r.PixelFormat, SampleAspectRatio: r.SampleAspectRatio, FrameRate: r.FrameRate, AverageFrameRate: r.AverageFrameRate, TimeBase: r.TimeBase, SampleRate: int(positiveInt(r.SampleRate)), Channels: r.Channels, ChannelLayout: r.ChannelLayout, DurationSeconds: positiveFloat(r.Duration), BitRate: positiveInt(r.BitRate), ExtradataHash: r.ExtradataHash, AttachedPicture: r.Disposition.AttachedPicture != 0}
 		v.FrameCount = positiveInt(r.FrameCount)
+		v.DisplayAspectRatio = r.DisplayAspectRatio
+		if start, err := strconv.ParseFloat(r.Start, 64); err == nil && !math.IsNaN(start) && !math.IsInf(start, 0) {
+			v.StartSeconds = &start
+		}
+		if r.Tags.Rotate != "" {
+			degrees, err := strconv.ParseFloat(r.Tags.Rotate, 64)
+			if err != nil || math.IsNaN(degrees) || math.IsInf(degrees, 0) {
+				return MediaInfo{}, errors.New("invalid stream rotation metadata")
+			}
+			v.RotationDegrees = math.Mod(degrees, 360)
+		}
+		for _, side := range r.SideData {
+			if side.Rotation != nil {
+				v.RotationDegrees = math.Mod(*side.Rotation, 360)
+				break
+			}
+		}
 		v.ColorSpace, v.ColorTransfer, v.ColorPrimaries, v.ColorRange = r.ColorSpace, r.ColorTransfer, r.ColorPrimaries, r.ColorRange
 		info.Streams = append(info.Streams, v)
 		if v.DurationSeconds > maxDuration {

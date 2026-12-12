@@ -27,9 +27,13 @@ func (e *HTTPError) Error() string { return fmt.Sprintf("Kick API HTTP %d", e.St
 type Config struct {
 	ClientID     string
 	ClientSecret string
-	HTTPClient   *http.Client
-	APIBase      string
-	TokenURL     string
+	// SubscriptionAppID is the expected app_id in the subscription list.
+	// If omitted, the client ID is used. Configure explicitly if they differ.
+	SubscriptionAppID string
+	HTTPClient        *http.Client
+	APIBase           string
+	TokenURL          string
+	IntrospectURL     string
 }
 type Client struct {
 	cfg    Config
@@ -48,6 +52,12 @@ func New(cfg Config) (*Client, error) {
 	}
 	if cfg.TokenURL == "" {
 		cfg.TokenURL = "https://id.kick.com/oauth/token"
+	}
+	if cfg.IntrospectURL == "" {
+		cfg.IntrospectURL = strings.TrimRight(cfg.TokenURL, "/") + "/introspect"
+	}
+	if cfg.SubscriptionAppID == "" {
+		cfg.SubscriptionAppID = cfg.ClientID
 	}
 	hc := http.Client{Timeout: 20 * time.Second}
 	if cfg.HTTPClient != nil {
@@ -69,6 +79,9 @@ func retryAfter(raw string) time.Duration {
 	return 0
 }
 func (c *Client) do(req *http.Request, dst any) error {
+	return c.doExpected(req, dst, 0)
+}
+func (c *Client) doExpected(req *http.Request, dst any, status int) error {
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if req.Context().Err() != nil {
@@ -79,6 +92,15 @@ func (c *Client) do(req *http.Request, dst any) error {
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &HTTPError{Status: resp.StatusCode, RetryAfter: retryAfter(resp.Header.Get("Retry-After"))}
+	}
+	if status != 0 && resp.StatusCode != status {
+		return errors.New("unexpected Kick response status")
+	}
+	if dst == nil {
+		if resp.StatusCode != http.StatusNoContent {
+			return errors.New("unexpected Kick mutation response status")
+		}
+		return nil
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
 	if err != nil || len(b) > 2<<20 {
@@ -119,6 +141,18 @@ func (c *Client) accessToken(ctx context.Context) (string, error) {
 	c.token = result.AccessToken
 	c.expiry = time.Now().Add(time.Duration(result.ExpiresIn) * time.Second)
 	return c.token, nil
+}
+
+// Reject a revoked cached token without silently replaying the request.
+func (c *Client) invalidateUnauthorized(token string, err error) {
+	var he *HTTPError
+	if errors.As(err, &he) && he.Status == http.StatusUnauthorized {
+		c.mu.Lock()
+		if c.token == token {
+			c.token = ""
+		}
+		c.mu.Unlock()
+	}
 }
 
 type BroadcasterID int64
@@ -187,6 +221,28 @@ func (c *Client) Channels(ctx context.Context, slugs []string) ([]Channel, error
 		requested[slug] = true
 		query.Add("slug", slug)
 	}
+	return c.channels(ctx, query, requested, nil)
+}
+
+// ChannelsByID follows a verified channel across renames. The official API
+// supports repeated broadcaster_user_id parameters, but not mixed filters.
+func (c *Client) ChannelsByID(ctx context.Context, ids []BroadcasterID) ([]Channel, error) {
+	if len(ids) == 0 || len(ids) > 50 {
+		return nil, errors.New("Kick channel batch must contain 1–50 IDs")
+	}
+	query := url.Values{}
+	requested := make(map[BroadcasterID]bool, len(ids))
+	for _, id := range ids {
+		if id <= 0 || requested[id] {
+			return nil, errors.New("invalid or duplicate Kick broadcaster ID")
+		}
+		requested[id] = true
+		query.Add("broadcaster_user_id", id.String())
+	}
+	return c.channels(ctx, query, nil, requested)
+}
+
+func (c *Client) channels(ctx context.Context, query url.Values, slugs map[string]bool, ids map[BroadcasterID]bool) ([]Channel, error) {
 	token, err := c.accessToken(ctx)
 	if err != nil {
 		return nil, err
@@ -200,34 +256,30 @@ func (c *Client) Channels(ctx context.Context, slugs []string) ([]Channel, error
 		Data []Channel `json:"data"`
 	}
 	if err = c.do(req, &out); err != nil {
-		var he *HTTPError
-		if errors.As(err, &he) && he.Status == 401 {
-			c.mu.Lock()
-			if c.token == token {
-				c.token = ""
-			}
-			c.mu.Unlock()
-		}
+		c.invalidateUnauthorized(token, err)
 		return nil, err
 	}
 	if out.Data == nil {
 		return nil, errors.New("Kick response missing channel data")
 	}
 	seenIDs := make(map[BroadcasterID]bool, len(out.Data))
+	seenSlugs := make(map[string]bool, len(out.Data))
 	for i := range out.Data {
 		row := &out.Data[i]
 		if !slugPattern.MatchString(row.Slug) {
 			return nil, errors.New("invalid Kick response channel slug")
 		}
 		row.Slug = strings.ToLower(row.Slug)
-		if !requested[row.Slug] {
+		if slugs != nil && !slugs[row.Slug] || ids != nil && !ids[row.BroadcasterID] {
 			return nil, errors.New("unexpected or duplicate Kick response channel")
 		}
-		delete(requested, row.Slug)
-		if row.BroadcasterID <= 0 || seenIDs[row.BroadcasterID] {
+		delete(slugs, row.Slug)
+		delete(ids, row.BroadcasterID)
+		if row.BroadcasterID <= 0 || seenIDs[row.BroadcasterID] || seenSlugs[row.Slug] {
 			return nil, errors.New("invalid or duplicate Kick response broadcaster ID")
 		}
 		seenIDs[row.BroadcasterID] = true
+		seenSlugs[row.Slug] = true
 		if row.Stream != nil && row.Stream.Live != nil && *row.Stream.Live && row.Stream.Start.After(time.Now().Add(2*time.Minute)) {
 			return nil, errors.New("Kick live stream start time is in the future")
 		}

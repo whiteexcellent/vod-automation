@@ -92,7 +92,7 @@ func TestBoundClientRejectsForeignResourceBeforeWrite(t *testing.T) {
 	if err := c.SetThumbnail(ctx, ownedVideoID, path); err != nil {
 		t.Fatal(err)
 	}
-	if writes != 2 || reads != 6 {
+	if writes != 2 || reads != 7 {
 		t.Fatalf("expected exact owned writes: reads=%d writes=%d", reads, writes)
 	}
 }
@@ -113,6 +113,10 @@ func testAmbiguousCompletion(t *testing.T, delayed bool) {
 	posts, puts, probes := 0, 0, 0
 	var s *httptest.Server
 	s = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/youtube/v3/channels" {
+			fmt.Fprintf(w, `{"items":[{"id":%q}]}`, ownedChannel)
+			return
+		}
 		if r.Method == http.MethodPost {
 			posts++
 			w.Header().Set("Location", s.URL+"/upload/youtube/v3/videos?upload_id=mock-session")
@@ -171,6 +175,10 @@ func TestForeignUploadCompletionRetainsIdentityForReview(t *testing.T) {
 	posts, puts := 0, 0
 	var s *httptest.Server
 	s = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/youtube/v3/channels" {
+			fmt.Fprintf(w, `{"items":[{"id":%q}]}`, ownedChannel)
+			return
+		}
 		if r.Method == http.MethodPost {
 			posts++
 			w.Header().Set("Location", s.URL+"/upload/youtube/v3/videos?upload_id=mock-session")
@@ -190,5 +198,26 @@ func TestForeignUploadCompletionRetainsIdentityForReview(t *testing.T) {
 	}
 	if posts != 1 || puts != 1 {
 		t.Fatal("duplicate upload on ownership mismatch")
+	}
+}
+
+func TestBoundUploadRejectsWrongAuthenticatedChannelBeforeSessionCreation(t *testing.T) {
+	path, _ := fixture(t, 33)
+	store := &memoryStore{data: map[string]Checkpoint{}}
+	reads, writes := 0, 0
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/youtube/v3/channels" {
+			reads++
+			fmt.Fprintf(w, `{"items":[{"id":%q}]}`, foreignChannel)
+			return
+		}
+		writes++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer s.Close()
+	c := boundClient(t, s)
+	_, err := c.Upload(context.Background(), UploadRequest{Key: "job", Path: path, Metadata: Metadata{Title: "Synthetic"}}, store)
+	if !errors.Is(err, ErrOwnershipMismatch) || reads != 1 || writes != 0 || len(store.data) != 0 {
+		t.Fatalf("wrong account reached upload: reads=%d writes=%d checkpoints=%d err=%v", reads, writes, len(store.data), err)
 	}
 }

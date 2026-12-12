@@ -290,8 +290,17 @@ func TestReducedScopeReconnectAndRefreshPreserveStoredToken(t *testing.T) {
 	if _, err = c.Refresh(ctx); !errors.Is(err, ErrInsufficientScope) {
 		t.Fatalf("refresh: %v", err)
 	}
-	if saved, _ := store.Load(ctx); saved != old {
-		t.Fatal("rejected refresh changed existing token")
+	marked := old
+	marked.ReauthorizationRequired = true
+	if saved, _ := store.Load(ctx); saved != marked {
+		t.Fatal("rejected refresh replaced the existing credential or failed to persist the denial")
+	}
+	restarted, err := NewClient(Config{ClientID: "test-id", TokenURL: server.URL + "/token", Store: store, HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = restarted.AccessToken(ctx); !errors.Is(err, ErrReauthorize) || calls != 2 {
+		t.Fatal("reduced refresh scope allowed stale credentials after restart")
 	}
 	old.Scope = ScopeUpload
 	if err = store.Save(ctx, old); err != nil {

@@ -182,17 +182,33 @@ func Verify(ctx context.Context, manifestFile, signatureFile, keyFile, packageFi
 	if e != nil || len(key) != ed25519.PublicKeySize {
 		return m, ErrInvalid
 	}
+	m, e = verifyManifestBytes(raw, sig, key, filepath.Base(packageFile), current, goos, goarch)
+	if e != nil {
+		return Manifest{}, e
+	}
+	if e = verifyPackage(ctx, packageFile, m, nil); e != nil {
+		return Manifest{}, e
+	}
+	return m, nil
+}
+
+// Both offline planning and stage readback use this exact signed policy.
+func verifyManifestBytes(raw, sig, key []byte, packageName, current, goos, goarch string) (Manifest, error) {
+	var m Manifest
+	if len(raw) > 16<<10 || len(sig) != ed25519.SignatureSize || len(key) != ed25519.PublicKeySize {
+		return m, ErrInvalid
+	}
 	if !ed25519.Verify(ed25519.PublicKey(key), raw, sig) {
 		return m, ErrSignature
 	}
-	m, e = decodeManifest(raw)
+	m, e := decodeManifest(raw)
 	if e != nil {
 		return Manifest{}, e
 	}
 	if !newer(m.Version, current) {
 		return Manifest{}, ErrVersion
 	}
-	if m.Schema != 1 || m.OS != goos || m.Arch != goarch || goarch != "amd64" || m.Bytes < 1 || m.Bytes > maxPackage || m.File != filepath.Base(packageFile) {
+	if m.Schema != 1 || m.OS != goos || m.Arch != goarch || goarch != "amd64" || m.Bytes < 1 || m.Bytes > maxPackage || m.File != packageName {
 		return Manifest{}, ErrInvalid
 	}
 	prefix := "vod-automation-studio-" + m.Version + "-" + goos + "-" + goarch
@@ -211,55 +227,77 @@ func Verify(ctx context.Context, manifestFile, signatureFile, keyFile, packageFi
 	if e != nil || len(digest) != sha256.Size || m.SHA256 != strings.ToLower(m.SHA256) {
 		return Manifest{}, ErrInvalid
 	}
+	return m, nil
+}
+
+// A writer receives only the bytes hashed from this same opened handle.
+// A failed verification leaves any caller-owned partial uncommitted.
+func verifyPackage(ctx context.Context, packageFile string, m Manifest, dst io.Writer) error {
+	if ctx == nil {
+		return ErrInvalid
+	}
+	digest, e := hex.DecodeString(m.SHA256)
+	if e != nil || len(digest) != sha256.Size || m.Bytes < 1 || m.Bytes > maxPackage {
+		return ErrInvalid
+	}
 	if e = ctx.Err(); e != nil {
-		return Manifest{}, e
+		return e
 	}
 	f, e := openLocal(packageFile)
 	if e != nil {
-		return Manifest{}, e
+		return e
 	}
 	defer f.Close()
 	st, e := f.Stat()
 	if e != nil || st.Size() != m.Bytes {
-		return Manifest{}, ErrIntegrity
+		return ErrIntegrity
 	}
 	hash := sha256.New()
 	buf := make([]byte, 64<<10)
 	var n int64
 	for {
 		if e = ctx.Err(); e != nil {
-			return Manifest{}, e
+			return e
 		}
 		read, er := f.Read(buf)
 		if read > 0 {
 			n += int64(read)
 			if n > m.Bytes {
-				return Manifest{}, ErrIntegrity
+				return ErrIntegrity
 			}
 			hash.Write(buf[:read])
+			if dst != nil {
+				written, err := dst.Write(buf[:read])
+				if err != nil {
+					return err
+				}
+				if written != read {
+					return io.ErrShortWrite
+				}
+			}
 		}
 		if er == io.EOF {
 			break
 		}
 		if er != nil {
-			return Manifest{}, ErrIntegrity
+			return ErrIntegrity
 		}
 	}
 	if n != m.Bytes || !bytes.Equal(hash.Sum(nil), digest) {
-		return Manifest{}, ErrIntegrity
+		return ErrIntegrity
 	}
 	// Verification only authenticates the bytes read from this handle.
 	// Recheck local identity before reporting success, not just at open.
 	after, e := f.Stat()
 	if e != nil || after.Size() != st.Size() || !after.ModTime().Equal(st.ModTime()) || checkLocalHandle(f, packageFile) != nil {
-		return Manifest{}, ErrIntegrity
+		return ErrIntegrity
 	}
 	byPath, e := os.Lstat(packageFile)
 	if e != nil || !byPath.Mode().IsRegular() || !os.SameFile(after, byPath) {
-		return Manifest{}, ErrIntegrity
+		return ErrIntegrity
 	}
 	if e = ctx.Err(); e != nil {
-		return Manifest{}, e
+		return e
 	}
-	return m, nil
+	return nil
 }

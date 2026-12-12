@@ -140,7 +140,12 @@ func (c *Client) Enroll(ctx context.Context, req EnrollmentRequest) (Credentials
 func validJob(j Job) bool {
 	if !validToken(j.ID) || !identifier.MatchString(j.Scope) || !identifier.MatchString(j.Kind) ||
 		!idempotencyKey.MatchString(j.Key) || j.CreatedMS <= 0 || j.UpdatedMS < j.CreatedMS ||
-		!validToken(j.OwnerID) || len(j.Payload) > maxJSON || validateJSON(j.Payload, nil) != nil {
+		!validToken(j.OwnerID) || len(j.Payload) > maxJSON || validateJSON(j.Payload, nil) != nil ||
+		!artifactSHA.MatchString(j.PayloadSHA256) {
+		return false
+	}
+	digest, err := ResumablePayloadSHA256(j.Payload)
+	if err != nil || digest != j.PayloadSHA256 {
 		return false
 	}
 	if len(j.Result) > 0 && (len(j.Result) > maxJSON || validateJSON(j.Result, nil) != nil) {
@@ -183,7 +188,7 @@ func (c *Client) Heartbeat(ctx context.Context, bearer string, req HeartbeatRequ
 	if !validToken(bearer) {
 		return Job{}, ErrUnauthorized
 	}
-	if !validToken(req.JobID) || !validToken(req.Fence) {
+	if !validToken(req.JobID) || !validToken(req.Fence) || !artifactSHA.MatchString(req.PayloadSHA256) {
 		return Job{}, ErrInvalid
 	}
 	var out Job
@@ -192,7 +197,7 @@ func (c *Client) Heartbeat(ctx context.Context, bearer string, req HeartbeatRequ
 	if err != nil {
 		return Job{}, err
 	}
-	if out.ID != req.JobID || !validJob(out) || out.LeaseDuration() < 5*time.Second ||
+	if out.ID != req.JobID || out.PayloadSHA256 != req.PayloadSHA256 || !validJob(out) || out.LeaseDuration() < 5*time.Second ||
 		time.Since(started) >= out.LeaseDuration() {
 		return Job{}, ErrConflict
 	}
@@ -202,7 +207,8 @@ func (c *Client) Finish(ctx context.Context, bearer string, req FinishRequest) (
 	if !validToken(bearer) {
 		return Job{}, ErrUnauthorized
 	}
-	if !validToken(req.JobID) || !validToken(req.Fence) || (req.State != StateSucceeded && req.State != StateFailed && req.State != StateNeedsReview) {
+	if !validToken(req.JobID) || !validToken(req.Fence) || !artifactSHA.MatchString(req.PayloadSHA256) ||
+		(req.State != StateSucceeded && req.State != StateFailed && req.State != StateNeedsReview) {
 		return Job{}, ErrInvalid
 	}
 	result, err := canonicalObject(req.Result)
@@ -215,7 +221,7 @@ func (c *Client) Finish(ctx context.Context, bearer string, req FinishRequest) (
 	if err != nil {
 		return Job{}, err
 	}
-	if !validJob(out) || out.ID != req.JobID || out.State != req.State || !bytes.Equal(out.Result, result) {
+	if !validJob(out) || out.ID != req.JobID || out.PayloadSHA256 != req.PayloadSHA256 || out.State != req.State || !bytes.Equal(out.Result, result) {
 		return Job{}, fmt.Errorf("%w: finish response does not match the submitted result", ErrUnavailable)
 	}
 	return out, nil

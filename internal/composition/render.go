@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/whiteexcellent/vod-automation/internal/childproc"
 	"github.com/whiteexcellent/vod-automation/internal/media"
 )
 
@@ -133,7 +134,7 @@ func command(ctx context.Context, bin, dir string, stdout io.Writer, args ...str
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.WaitDelay = 5 * time.Second
-	err := cmd.Run()
+	err := childproc.Run(cmd)
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}

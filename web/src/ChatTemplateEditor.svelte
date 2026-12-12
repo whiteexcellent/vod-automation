@@ -1,15 +1,20 @@
 <script lang="ts">
   import {api} from './api'
+  import {adminSession} from './admin-session.ts'
   import {defaultChatTemplate,validChatTemplate,decodeChatTemplate,encodeChatTemplate,panelOrigin,rowHeight,fonts} from './chat-template'
   import type {ChatTemplate} from './chat-template'
-  let {lang,assetID,value,disabled,onChange}:{lang:'tr'|'en';assetID:string;value:ChatTemplate|null;disabled:boolean;onChange:(v:ChatTemplate|null)=>void}=$props()
+  let {lang,assetID,sourceProof,value,disabled,onChange}:{lang:'tr'|'en';assetID:string;sourceProof:string;value:ChatTemplate|null;disabled:boolean;onChange:(v:ChatTemplate|null)=>void}=$props()
   const t=(en:string,tr:string)=>lang==='tr'?tr:en
+  let admin=$state(adminSession.view())
+  $effect(()=>adminSession.subscribe(v=>admin=v))
+  const mediaReady=$derived(admin.mode==='legacy'||admin.mode==='authenticated'&&admin.mediaReady)
   let input=$state<HTMLInputElement>()
   let meta=$state({width:0,height:0})
   let status=$state('')
   let loading=$state(false)
   const storageKey='vod-chat-template-v1'
-  $effect(()=>{assetID;meta={width:0,height:0}})
+  $effect(()=>{sourceProof;admin.generation;mediaReady;meta={width:0,height:0}})
+  function releaseMedia(video:HTMLVideoElement){return {destroy(){video.pause();video.removeAttribute('src');video.load()}}}
   const fields=[
     ['canvas_width','Canvas width','Tuval genişliği',64,8192],['canvas_height','Canvas height','Tuval yüksekliği',64,8192],
     ['width','Panel width','Panel genişliği',1,8192],['height','Panel height','Panel yüksekliği',1,8192],
@@ -31,10 +36,10 @@
 <div class="template-editor">
   <label class="check-label"><input type="checkbox" checked={value!==null} {disabled} onchange={e=>e.currentTarget.checked?reset():onChange(null)}/>{t('Custom chat template','Özel sohbet şablonu')}</label>
   {#if value}
-    {#if assetID}
-      {#key assetID}
+    {#if /^[a-f0-9]{32}$/.test(assetID)&&sourceProof&&mediaReady&&!disabled}
+      {#key sourceProof}
         <!-- svelte-ignore a11y_media_has_caption -->
-        <video class="metadata-video" src={api.content(assetID)} preload="metadata" onloadedmetadata={e=>meta={width:e.currentTarget.videoWidth,height:e.currentTarget.videoHeight}} onerror={()=>meta={width:0,height:0}}></video>
+        <video class="metadata-video" data-source={sourceProof} src={api.content(assetID)} use:releaseMedia preload="metadata" onloadedmetadata={e=>{if(mediaReady&&e.currentTarget.dataset.source===sourceProof)meta={width:e.currentTarget.videoWidth,height:e.currentTarget.videoHeight}}} onerror={e=>{if((e.currentTarget as HTMLVideoElement).dataset.source===sourceProof)meta={width:0,height:0}}}></video>
       {/key}
     {/if}
     <p class="hint">{t('Canvas must exactly match the source video. Unsupported browser formats may require manual dimensions.','Tuval kaynak videoyla birebir aynı olmalı. Tarayıcının desteklemediği biçimlerde çözünürlüğü elle girin.')}</p>

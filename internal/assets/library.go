@@ -148,12 +148,25 @@ func (l *Library) OpenAsset(ctx context.Context, id string) (jobs.Asset, *os.Fil
 	if err != nil {
 		return jobs.Asset{}, nil, err
 	}
+	// Catalog entries must be direct, application-generated regular files.
+	// os.Root confines traversal, but alone does not prevent substitutions
+	// with another regular file via an in-root symlink.
+	if !isMediaFilename(a.Filename) || strings.TrimSuffix(a.Filename, filepath.Ext(a.Filename)) != a.ID {
+		return jobs.Asset{}, nil, jobs.ErrConflict
+	}
+	entry, err := l.Root.Lstat(a.Filename)
+	if err != nil {
+		return jobs.Asset{}, nil, err
+	}
+	if !entry.Mode().IsRegular() || entry.Size() != a.Bytes {
+		return jobs.Asset{}, nil, jobs.ErrConflict
+	}
 	file, err := l.Root.Open(a.Filename)
 	if err != nil {
 		return jobs.Asset{}, nil, err
 	}
 	st, err := file.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() != a.Bytes {
+	if err != nil || !st.Mode().IsRegular() || st.Size() != a.Bytes || !os.SameFile(entry, st) {
 		file.Close()
 		if err == nil {
 			err = errors.New("asset size or type changed")
@@ -208,6 +221,118 @@ func (l *Library) RegisterExport(ctx context.Context, id, name string) (jobs.Ass
 // RegisterGenerated publishes metadata only after validating the generated
 // file and (if provided) matching its independently computed download digest.
 func (l *Library) RegisterGenerated(ctx context.Context, id, name, ext, expectedSHA string) (jobs.Asset, error) {
+	a, err := l.verifyGenerated(ctx, id, name, ext, expectedSHA)
+	if err != nil {
+		return jobs.Asset{}, err
+	}
+	return l.Store.AddAsset(ctx, a)
+}
+
+// RegisterGeneratedForJob verifies an exact download digest and then records
+// the asset only while the original claimed payload and unexpired lease match.
+func (l *Library) RegisterGeneratedForJob(ctx context.Context, j jobs.Job, name, ext, expectedSHA string, beforeCommit ...func(context.Context) error) (jobs.Asset, error) {
+	if expectedSHA == "" || len(expectedSHA) != 64 || (j.Kind != "media_download" && j.Kind != "media_hls_download") {
+		return jobs.Asset{}, jobs.ErrInvalid
+	}
+	if err := l.Store.CheckLeaseChecked(ctx, j); err != nil {
+		return jobs.Asset{}, err
+	}
+	a, err := l.verifyGenerated(ctx, j.ID, name, ext, expectedSHA)
+	if err != nil {
+		return jobs.Asset{}, err
+	}
+	if a.Bytes > l.MaxBytes {
+		return jobs.Asset{}, jobs.ErrInvalid
+	}
+	if err := checkGeneratedCommit(ctx, beforeCommit); err != nil {
+		return jobs.Asset{}, err
+	}
+	return l.Store.AddAssetForJobChecked(ctx, j, a)
+}
+
+// RegisterGeneratedForRemoteJob registers a file produced by a remote-agent
+// job. The remote coordinator owns the lease, so this path intentionally does
+// not consult a local jobs row or lease token. A non-nil coordinator-backed
+// check is required immediately before the local asset metadata commit.
+func (l *Library) RegisterGeneratedForRemoteJob(ctx context.Context, id, name, ext, expectedSHA string, beforeCommit func(context.Context) error) (jobs.Asset, error) {
+	if l == nil || l.Store == nil || ctx == nil || beforeCommit == nil || expectedSHA == "" || len(expectedSHA) != 64 {
+		return jobs.Asset{}, jobs.ErrInvalid
+	}
+	a, err := l.verifyGenerated(ctx, id, name, ext, expectedSHA)
+	if err != nil {
+		return jobs.Asset{}, err
+	}
+	if a.Bytes > l.MaxBytes {
+		return jobs.Asset{}, jobs.ErrInvalid
+	}
+	if err = checkGeneratedCommit(ctx, []func(context.Context) error{beforeCommit}); err != nil {
+		return jobs.Asset{}, err
+	}
+	return l.Store.AddAsset(ctx, a)
+}
+
+// RegisterRenderedForJob binds a generated local MP4 to the original claim.
+// A changed payload, late cancellation or expired lease leaves an unregistered artifact
+// for review, not make an old worker's output available to dependent jobs.
+func (l *Library) RegisterRenderedForJob(ctx context.Context, j jobs.Job, name, expectedSHA string) (jobs.Asset, error) {
+	switch j.Kind {
+	case "media_export", "chat_overlay", "composition_export", "multitrack_export", "multitrack_preview":
+	default:
+		return jobs.Asset{}, jobs.ErrInvalid
+	}
+	if expectedSHA != "" && len(expectedSHA) != 64 {
+		return jobs.Asset{}, jobs.ErrInvalid
+	}
+	if err := l.Store.CheckLeaseChecked(ctx, j); err != nil {
+		return jobs.Asset{}, err
+	}
+	a, err := l.verifyGenerated(ctx, j.ID, name, ".mp4", expectedSHA)
+	if err != nil {
+		return jobs.Asset{}, err
+	}
+	if a.Bytes > l.MaxBytes {
+		return jobs.Asset{}, jobs.ErrInvalid
+	}
+	return l.Store.AddAssetForJobChecked(ctx, j, a)
+}
+
+// RegisterGeneratedForReview binds a verified publication to an unchanged,
+// uncanceled download review snapshot, with the same digest and size checks.
+func (l *Library) RegisterGeneratedForReview(ctx context.Context, j jobs.Job, name, ext, expectedSHA string, beforeCommit ...func(context.Context) error) (jobs.Asset, error) {
+	if len(expectedSHA) != 64 || j.State != jobs.NeedsReview || j.CancelRequested || j.LeaseToken != "" || (j.Kind != "media_download" && j.Kind != "media_hls_download") {
+		return jobs.Asset{}, jobs.ErrInvalid
+	}
+	a, err := l.verifyGenerated(ctx, j.ID, name, ext, expectedSHA)
+	if err != nil {
+		return jobs.Asset{}, err
+	}
+	if a.Bytes > l.MaxBytes {
+		return jobs.Asset{}, jobs.ErrInvalid
+	}
+	if err := checkGeneratedCommit(ctx, beforeCommit); err != nil {
+		return jobs.Asset{}, err
+	}
+	return l.Store.AddAssetForDownloadReview(ctx, j, a)
+}
+
+// Caller-provided policy checks run after the full digest verification and
+// outside the store write transaction; the store still fences job identity.
+func checkGeneratedCommit(ctx context.Context, checks []func(context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, check := range checks {
+		if check == nil {
+			return jobs.ErrInvalid
+		}
+		if err := check(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l *Library) verifyGenerated(ctx context.Context, id, name, ext, expectedSHA string) (jobs.Asset, error) {
 	if len(id) != 32 {
 		return jobs.Asset{}, jobs.ErrInvalid
 	}
@@ -230,6 +355,10 @@ func (l *Library) RegisterGenerated(ctx context.Context, id, name, ext, expected
 	if !st.Mode().IsRegular() || st.Size() < 1 {
 		return jobs.Asset{}, jobs.ErrInvalid
 	}
+	entry, err := l.Root.Lstat(final)
+	if err != nil || !entry.Mode().IsRegular() || !os.SameFile(st, entry) {
+		return jobs.Asset{}, jobs.ErrConflict
+	}
 	h := sha256.New()
 	n, err := io.CopyBuffer(h, &contextReader{ctx: ctx, r: f}, make([]byte, 64*1024))
 	if err != nil {
@@ -242,5 +371,9 @@ func (l *Library) RegisterGenerated(ctx context.Context, id, name, ext, expected
 	if expectedSHA != "" && digest != expectedSHA {
 		return jobs.Asset{}, errors.New("generated file digest mismatch")
 	}
-	return l.Store.AddAsset(ctx, jobs.Asset{ID: id, Name: name, Filename: final, Bytes: n, SHA256: digest})
+	entry, err = l.Root.Lstat(final)
+	if err != nil || !entry.Mode().IsRegular() || !os.SameFile(st, entry) || entry.Size() != n {
+		return jobs.Asset{}, jobs.ErrConflict
+	}
+	return jobs.Asset{ID: id, Name: name, Filename: final, Bytes: n, SHA256: digest}, nil
 }

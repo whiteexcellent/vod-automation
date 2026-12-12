@@ -65,12 +65,15 @@ func TestControllerOwnsOneCoreAndStopsThroughPipe(t *testing.T) {
 	var browsed string
 	launcher := func(exe string, args []string, dir, log string) (*managedChild, error) {
 		launched++
-		if exe != cfg.core || dir != filepath.Dir(cfg.core) || argValue(args, "--data-dir") != cfg.data || argValue(args, "--web-dir") != cfg.web || argValue(args, "--mode") != "pc" || !strings.Contains(strings.Join(args, " "), "--shutdown-stdin") {
+		if exe != cfg.core || dir != filepath.Dir(cfg.core) || argValue(args, "--data-dir") != cfg.data || argValue(args, "--web-dir") != cfg.web || argValue(args, "--mode") != "pc" || !strings.Contains(strings.Join(args, " "), "--shutdown-stdin") || !strings.Contains(strings.Join(args, " "), "--admin-auth-legacy-local") {
 			t.Errorf("unexpected launch args: %v", args)
 		}
 		instance = argValue(args, "--instance-id")
 		if len(instance) != 64 {
 			t.Error("missing instance identity")
+		}
+		if !strings.Contains(strings.Join(args, " "), "--disable-media") || argValue(args, "--ffmpeg") != "" || argValue(args, "--ffprobe") != "" {
+			t.Errorf("degraded start should explicitly disable media: %v", args)
 		}
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost && r.Header.Get("X-VOD-Instance-ID") != instance {
@@ -85,7 +88,7 @@ func TestControllerOwnsOneCoreAndStopsThroughPipe(t *testing.T) {
 				if wrong.Load() {
 					id = "foreign"
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "version": "test", "mode": "pc", "instance_id": id, "paused": paused.Load()})
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "version": "test", "mode": "pc", "instance_id": id, "paused": paused.Load(), "capabilities": map[string]any{"media_probe": map[string]bool{"available": false}}})
 			case "/api/v1/automation/pause", "/api/v1/automation/resume":
 				if r.Method != http.MethodPost {
 					t.Error("not POST")
@@ -104,6 +107,7 @@ func TestControllerOwnsOneCoreAndStopsThroughPipe(t *testing.T) {
 		return testChild(s.Close), nil
 	}
 	c = newController(cfg, launcher, func(raw string) error { browsed = raw; return nil })
+	c.inspectMedia = func(string) mediaSetup { return mediaSetup{bundled: "missing", path: "missing"} }
 	c.address = "127.0.0.1:0"
 	c.startWait = time.Second
 	c.stopWait = time.Second
@@ -118,7 +122,7 @@ func TestControllerOwnsOneCoreAndStopsThroughPipe(t *testing.T) {
 	if err := c.setPaused(true); err != nil || !paused.Load() {
 		t.Fatalf("pause: %v", err)
 	}
-	if text, err := c.status(); err != nil || !strings.Contains(text, "Paused") || !strings.Contains(text, "Recent jobs: 2 (first page)") {
+	if text, err := c.status(); err != nil || !strings.Contains(text, "Paused") || !strings.Contains(text, "Recent jobs: 2 (first page)") || !strings.Contains(text, "Media analysis: unavailable") || !strings.Contains(text, "Preview proxy: not reported") {
 		t.Fatalf("status %q: %v", text, err)
 	}
 	if err := c.setPaused(false); err != nil || paused.Load() {
@@ -139,6 +143,62 @@ func TestControllerOwnsOneCoreAndStopsThroughPipe(t *testing.T) {
 	}
 	if err := c.stop(); err != nil {
 		t.Fatalf("repeated stop: %v", err)
+	}
+}
+
+func TestControllerRefusesServerAndHybridWithoutAuthenticatedTrayClient(t *testing.T) {
+	for _, mode := range []string{"server", "hybrid"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := testConfig(t)
+			cfg.mode = mode
+			launched := false
+			c := newController(cfg, func(string, []string, string, string) (*managedChild, error) {
+				launched = true
+				return nil, errors.New("unexpected launch")
+			}, nil)
+			if err := c.start(); err == nil || !strings.Contains(err.Error(), "pre-enrolled admin store") {
+				t.Fatalf("server/hybrid tray policy was not refused: %v", err)
+			}
+			if launched || c.core != nil || c.instance != "" {
+				t.Fatal("unsupported tray mode launched a Core process")
+			}
+			if !strings.Contains(c.setupStatus(), "unavailable: server/hybrid require") {
+				t.Fatal("setup diagnostics did not explain the missing authenticated tray client")
+			}
+		})
+	}
+}
+
+func TestControllerUsesVerifiedMediaPairWithoutRepeatedProbes(t *testing.T) {
+	cfg := testConfig(t)
+	a := filepath.Join(filepath.Dir(cfg.core), "ffmpeg", "ffmpeg.exe")
+	b := filepath.Join(filepath.Dir(cfg.core), "ffmpeg", "ffprobe.exe")
+	var c *controller
+	var checks, launches int
+	c = newController(cfg, func(_ string, args []string, _, _ string) (*managedChild, error) {
+		launches++
+		if argValue(args, "--ffmpeg") != a || argValue(args, "--ffprobe") != b || strings.Contains(strings.Join(args, " "), "--disable-media") || !strings.Contains(strings.Join(args, " "), "--admin-auth-legacy-local") {
+			t.Errorf("incorrect media launch arguments: %v", args)
+		}
+		id := argValue(args, "--instance-id")
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "version": "test", "mode": "pc", "instance_id": id, "paused": false})
+		}))
+		c.baseURL = s.URL
+		return testChild(s.Close), nil
+	}, nil)
+	c.address = "127.0.0.1:0"
+	c.startWait, c.stopWait = time.Second, time.Second
+	c.inspectMedia = func(string) mediaSetup {
+		checks++
+		return mediaSetup{ffmpeg: a, ffprobe: b, source: "bundled", bundled: "version checks passed", path: "not needed"}
+	}
+	t.Cleanup(func() { _ = c.stop() })
+	if err := c.start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.start(); err != nil || checks != 1 || launches != 1 || c.takeSetupNotice() != "" {
+		t.Fatalf("unexpected repeated check or notice: checks=%d launches=%d err=%v", checks, launches, err)
 	}
 }
 
@@ -182,6 +242,7 @@ func TestStartupWithWrongIdentityClosesOnlyOwnedChild(t *testing.T) {
 		p = testChild(s.Close)
 		return p, nil
 	}, func(string) error { return errors.New("unexpected browser") })
+	c.inspectMedia = func(string) mediaSetup { return mediaSetup{bundled: "missing", path: "missing"} }
 	c.address = "127.0.0.1:0"
 	c.startWait = 300 * time.Millisecond
 	c.stopWait = time.Second
@@ -214,6 +275,33 @@ func TestShutdownTimeoutDoesNotForceOrForgetChild(t *testing.T) {
 	}
 }
 
+func TestShutdownReportsFailedStudioAndStillStopsCore(t *testing.T) {
+	c := newController(testConfig(t), nil, nil)
+	studioFailure := errors.New("studio shutdown failed")
+	c.studio = &managedChild{input: &countCloser{}, done: make(chan struct{}), err: studioFailure}
+	close(c.studio.done)
+	core := testChild(nil)
+	c.core = core
+	c.stopWait = time.Second
+	if err := c.stop(); !errors.Is(err, studioFailure) || core.alive() || c.studio != nil || c.core != nil {
+		t.Fatalf("shutdown lost a child failure or left Core active: %v", err)
+	}
+}
+
+func TestDataAndStaticTreeMustNotOverlap(t *testing.T) {
+	root := t.TempDir()
+	data := filepath.Join(root, "data")
+	web := filepath.Join(root, "web", "dist")
+	if err := validateLayout(data, web); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{{web, web}, {filepath.Join(web, "data"), web}, {root, web}, {data, filepath.Join(data, "web")}} {
+		if err := validateLayout(pair[0], pair[1]); err == nil {
+			t.Fatalf("accepted overlapping data and web paths: %v", pair)
+		}
+	}
+}
+
 func TestRequestRejectsRedirect(t *testing.T) {
 	var external atomic.Int32
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { external.Add(1) }))
@@ -226,5 +314,46 @@ func TestRequestRejectsRedirect(t *testing.T) {
 	c.baseURL = s.URL
 	if err := c.request(context.Background(), http.MethodGet, "/api/v1/health", nil); err == nil || external.Load() != 0 {
 		t.Fatal("redirect followed")
+	}
+}
+
+func TestStatusUsesOnlyOwnedLocalReadEndpointsAndLabelsPartialCounts(t *testing.T) {
+	c := newController(testConfig(t), nil, nil)
+	c.core = testChild(nil)
+	c.instance = "owned"
+	c.stopWait = time.Second
+	t.Cleanup(func() { _ = c.stop() })
+	var healthReads atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Error("unexpected mutation")
+			w.WriteHeader(500)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/health":
+			healthReads.Add(1)
+			_, _ = io.WriteString(w, `{"status":"ok","version":"test","mode":"pc","instance_id":"owned","paused":false}`)
+		case "/api/v1/jobs":
+			_, _ = io.WriteString(w, `{"items":[{"state":"running"},{"state":"waiting_space"},{"state":"future"}],"next_cursor":"more"}`)
+		case "/api/v1/storage":
+			_, _ = io.WriteString(w, `{"free_bytes":0,"reserve_bytes":20}`)
+		case "/api/v1/youtube/accounts":
+			_, _ = io.WriteString(w, `{"items":[{"id":"local"}]}`)
+		default:
+			t.Errorf("unexpected endpoint: %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer s.Close()
+	c.baseURL = s.URL
+	summary, err := c.status()
+	if err != nil || healthReads.Load() != 2 {
+		t.Fatalf("status: %q %v", summary, err)
+	}
+	for _, expected := range []string{"first page only; totals unknown", "running 1", "waiting for space 1", "unknown 1", "at or below reserve", "1 locally registered; connection not verified", "Live transfer rates and provider connection health: not reported"} {
+		if !strings.Contains(summary, expected) {
+			t.Fatalf("missing %q in %q", expected, summary)
+		}
 	}
 }

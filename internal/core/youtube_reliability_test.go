@@ -119,6 +119,13 @@ func TestYouTubeFreshWaitingSpaceRetryAndGuardedCancellation(t *testing.T) {
 			var server *httptest.Server
 			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method {
+				case http.MethodGet:
+					if r.URL.Path != "/youtube/v3/channels" || r.URL.Query().Get("mine") != "true" {
+						t.Error("unexpected channel preflight")
+						w.WriteHeader(400)
+						return
+					}
+					fmt.Fprintf(w, `{"items":[{"id":%q}]}`, a.ChannelID)
 				case http.MethodPost:
 					posts.Add(1)
 					var body struct {

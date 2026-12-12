@@ -3,8 +3,10 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -40,31 +42,50 @@ var (
 
 type Job struct {
 	Schedule
-	ID              string          `json:"id"`
-	Kind            string          `json:"kind"`
-	State           State           `json:"state"`
-	Payload         json.RawMessage `json:"payload"`
-	Progress        int             `json:"progress"`
-	Attempts        int             `json:"attempts"`
-	Error           string          `json:"error,omitempty"`
-	Result          json.RawMessage `json:"result,omitempty"`
-	CreatedAt       time.Time       `json:"created_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
-	CancelRequested bool            `json:"cancel_requested"`
-	LeaseToken      string          `json:"-"`
+	ChannelID        string           `json:"channel_id,omitempty"`
+	ChannelPaused    bool             `json:"channel_paused"`
+	DependsOn        []string         `json:"depends_on,omitempty"`
+	DependencyStatus DependencyStatus `json:"dependency_status"`
+	RetryNotBefore   *time.Time       `json:"retry_not_before,omitempty"`
+	ID               string           `json:"id"`
+	Kind             string           `json:"kind"`
+	State            State            `json:"state"`
+	Payload          json.RawMessage  `json:"payload"`
+	PayloadSHA256    string           `json:"-"`
+	Progress         int              `json:"progress"`
+	Attempts         int              `json:"attempts"`
+	Error            string           `json:"error,omitempty"`
+	Result           json.RawMessage  `json:"result,omitempty"`
+	CreatedAt        time.Time        `json:"created_at"`
+	UpdatedAt        time.Time        `json:"updated_at"`
+	CancelRequested  bool             `json:"cancel_requested"`
+	LeaseToken       string           `json:"-"`
 	// FreshUploadRetry is durable proof that an upload stopped for space
 	// before its first authorized provider write. BeginEffect consumes it.
 	FreshUploadRetry bool `json:"-"`
+	// Once a partial transfer is authorized for continuation, a later
+	// attempt must never silently start from an empty destination.
+	DownloadResumeRequired bool `json:"-"`
 }
 
 type Request struct {
 	Schedule
-	Kind    string          `json:"kind"`
-	Key     string          `json:"idempotency_key"`
-	Payload json.RawMessage `json:"payload"`
+	ChannelID string          `json:"channel_id,omitempty"`
+	DependsOn []string        `json:"depends_on,omitempty"`
+	Kind      string          `json:"kind"`
+	Key       string          `json:"idempotency_key"`
+	Payload   json.RawMessage `json:"payload"`
 }
 
 type Store struct{ db *sql.DB }
+
+// fenceStoreWrite acquires SQLite's write lock before a read-modify-write
+// transaction takes a snapshot. Otherwise a competing commit can make a
+// deferred reader fail to upgrade with SQLITE_BUSY_SNAPSHOT.
+func fenceStoreWrite(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, "UPDATE settings SET value=value WHERE key='paused'")
+	return err
+}
 
 type Schedule struct {
 	Priority  int        `json:"priority"`
@@ -122,17 +143,45 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if _, err = s.DataID(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// DataID identifies a local project database, not a process, user or secret.
+// Sanitized portable restores deliberately omit it and generate a new ID.
+func (s *Store) DataID(ctx context.Context) (string, error) {
+	var value string
+	err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key='data_id_v1'").Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		var random [16]byte
+		if _, err = rand.Read(random[:]); err != nil {
+			return "", err
+		}
+		if _, err = s.db.ExecContext(ctx, "INSERT INTO settings(key,value) VALUES('data_id_v1',?) ON CONFLICT(key) DO NOTHING", hex.EncodeToString(random[:])); err != nil {
+			return "", err
+		}
+		err = s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key='data_id_v1'").Scan(&value)
+	}
+	if err != nil {
+		return "", err
+	}
+	if b, e := hex.DecodeString(value); e != nil || len(b) != 16 || strings.ToLower(value) != value {
+		return "", ErrInvalid
+	}
+	return value, nil
+}
 
 func (s *Store) migrate(ctx context.Context, path string) error {
 	var previous int
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&previous); err != nil {
 		return err
 	}
-	if previous > 0 && previous < 4 {
+	if previous > 0 && previous < 5 {
 		if err := s.backupBeforeMigration(ctx, path, previous); err != nil {
 			return fmt.Errorf("pre-migration backup: %w", err)
 		}
@@ -149,8 +198,8 @@ func (s *Store) migrate(ctx context.Context, path string) error {
 	if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version > 4 {
-		return fmt.Errorf("database schema %d is newer than supported schema 4", version)
+	if version > 5 {
+		return fmt.Errorf("database schema %d is newer than supported schema 5", version)
 	}
 	if version == 0 {
 		for _, q := range []string{
@@ -203,6 +252,20 @@ func (s *Store) migrate(ctx context.Context, path string) error {
 			}
 		}
 	}
+	if version < 5 {
+		for _, q := range []string{
+			jobschema.JobDependencies, jobschema.DependencyReverseIndex,
+			jobschema.BackfillWorkflowDependencies, jobschema.KickChannelTracking,
+			jobschema.AddRetryNotBefore, jobschema.DropDispatchIndex, jobschema.RetryDispatchIndex,
+			jobschema.AddJobChannelID, jobschema.ChannelQueueIndex,
+			jobschema.BackfillDownloadChannel, jobschema.BackfillUploadChannel,
+			"PRAGMA user_version=5",
+		} {
+			if _, err = tx.ExecContext(ctx, q); err != nil {
+				return err
+			}
+		}
+	}
 	// Earlier builds could terminal-cancel a resumed upload that already
 	// recorded a remote identity. Preserve that evidence and restore the
 	// account deletion guard by making these rows review-only again. Rows
@@ -229,24 +292,34 @@ const uploadRetryPrefix = "upload_retry_v1:"
 const freshUploadSQL = `EXISTS(SELECT 1 FROM settings WHERE key='` + uploadRetryPrefix + `' || jobs.id AND value='fresh')`
 const ambiguousUploadMarkerSQL = `EXISTS(SELECT 1 FROM settings WHERE key='` + uploadRetryPrefix + `' || jobs.id AND value<>'fresh')`
 const knownUploadResultSQL = `(CASE WHEN json_valid(result) THEN COALESCE(json_extract(result,'$.video.id'),'')<>'' ELSE 0 END)`
-const columns = `id,kind,state,payload,progress,attempts,error,result,created_ms,updated_ms,cancel_requested,lease_token,priority,not_before_ms, (kind='youtube_upload' AND state IN ('queued','running','waiting_space') AND ` + freshUploadSQL + `)`
+const columns = `id,kind,state,payload,progress,attempts,error,result,created_ms,updated_ms,cancel_requested,lease_token,priority,not_before_ms,retry_not_before_ms, (kind='youtube_upload' AND state IN ('queued','running','waiting_space') AND ` + freshUploadSQL + `),` + dependencyColumns + `,COALESCE(channel_id,''),` + channelPausedSQL + `,` + downloadResumeRequiredSQL
 
 type scanner interface{ Scan(...any) error }
 
 func scanJob(row scanner) (Job, error) {
 	var j Job
 	var payload string
+	var dependencies string
 	var result sql.NullString
-	var created, updated, notBefore int64
+	var created, updated, notBefore, retryNotBefore int64
 	var cancel int
-	err := row.Scan(&j.ID, &j.Kind, &j.State, &payload, &j.Progress, &j.Attempts, &j.Error, &result, &created, &updated, &cancel, &j.LeaseToken, &j.Priority, &notBefore, &j.FreshUploadRetry)
+	err := row.Scan(&j.ID, &j.Kind, &j.State, &payload, &j.Progress, &j.Attempts, &j.Error, &result, &created, &updated, &cancel, &j.LeaseToken, &j.Priority, &notBefore, &retryNotBefore, &j.FreshUploadRetry, &dependencies, &j.DependencyStatus, &j.ChannelID, &j.ChannelPaused, &j.DownloadResumeRequired)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, ErrNotFound
 	}
 	if err != nil {
 		return Job{}, err
 	}
+	if err := json.Unmarshal([]byte(dependencies), &j.DependsOn); err != nil {
+		return Job{}, err
+	}
 	j.Payload = json.RawMessage(payload)
+	canonicalPayload, err := canonicalObject(j.Payload)
+	if err != nil {
+		return Job{}, ErrConflict
+	}
+	payloadDigest := sha256.Sum256([]byte(canonicalPayload))
+	j.PayloadSHA256 = hex.EncodeToString(payloadDigest[:])
 	if result.Valid {
 		j.Result = json.RawMessage(result.String)
 	}
@@ -255,6 +328,10 @@ func scanJob(row scanner) (Job, error) {
 	if notBefore != 0 {
 		utc := time.UnixMilli(notBefore).UTC()
 		j.NotBefore = &utc
+	}
+	if retryNotBefore != 0 {
+		utc := time.UnixMilli(retryNotBefore).UTC()
+		j.RetryNotBefore = &utc
 	}
 	j.CancelRequested = cancel != 0
 	return j, nil
@@ -289,12 +366,31 @@ func (s *Store) Create(ctx context.Context, r Request) (Job, bool, error) {
 	if err != nil {
 		return Job{}, false, err
 	}
+	prerequisites, err := normalizeDependencies(r.DependsOn)
+	if err != nil {
+		return Job{}, false, err
+	}
 	id, err := randomID()
 	if err != nil {
 		return Job{}, false, err
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Job{}, false, err
+	}
+	defer tx.Rollback()
+	if r.ChannelID != "" {
+		if err := fenceStoreWrite(ctx, tx); err != nil {
+			return Job{}, false, err
+		}
+		if err := checkQueueChannel(ctx, tx, r.ChannelID); err != nil {
+			return Job{}, false, err
+		}
+	}
 	now := time.Now().UnixMilli()
-	res, err := s.db.ExecContext(ctx, `INSERT INTO jobs(id,kind,idem_key,payload,state,created_ms,updated_ms,priority,not_before_ms) VALUES(?,?,?,?,'queued',?,?,?,?) ON CONFLICT(idem_key) DO NOTHING`, id, r.Kind, r.Key, payload, now, now, r.Priority, notBefore)
+	// Acquire the write lock before validating the edges. Claim cannot see the
+	// new job until its complete prerequisite set is committed.
+	res, err := tx.ExecContext(ctx, `INSERT INTO jobs(id,kind,idem_key,payload,state,created_ms,updated_ms,priority,not_before_ms,channel_id) VALUES(?,?,?,?,'queued',?,?,?,?,?) ON CONFLICT(idem_key) DO NOTHING`, id, r.Kind, r.Key, payload, now, now, r.Priority, notBefore, nullableChannelID(r.ChannelID))
 	if err != nil {
 		return Job{}, false, err
 	}
@@ -302,12 +398,29 @@ func (s *Store) Create(ctx context.Context, r Request) (Job, bool, error) {
 	if err != nil {
 		return Job{}, false, err
 	}
-	j, err := scanJob(s.db.QueryRowContext(ctx, "SELECT "+columns+" FROM jobs WHERE idem_key=?", r.Key))
+	if n == 1 {
+		if err := checkTransferIdentity(ctx, tx, r.Kind, payload, id, true); err != nil {
+			return Job{}, false, err
+		}
+		if err := addDependencies(ctx, tx, id, prerequisites); err != nil {
+			return Job{}, false, err
+		}
+		if err := failNewBlockedJob(ctx, tx, id); err != nil {
+			return Job{}, false, err
+		}
+	}
+	j, err := scanJob(tx.QueryRowContext(ctx, "SELECT "+columns+" FROM jobs WHERE idem_key=?", r.Key))
 	if err != nil {
 		return Job{}, false, err
 	}
-	if j.Kind != r.Kind || string(j.Payload) != payload {
+	if containsDependency(prerequisites, j.ID) {
+		return Job{}, false, fmt.Errorf("%w: self dependency", ErrInvalid)
+	}
+	if j.Kind != r.Kind || string(j.Payload) != payload || j.ChannelID != r.ChannelID || !sameDependencies(j.DependsOn, prerequisites) {
 		return Job{}, false, ErrConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return Job{}, false, err
 	}
 	return j, n == 1, nil
 }
@@ -315,6 +428,19 @@ func (s *Store) Create(ctx context.Context, r Request) (Job, bool, error) {
 // SetSchedule and Claim compete in the same SQLite write transaction order.
 // An already claimed job cannot have its dispatch settings changed.
 func (s *Store) SetSchedule(ctx context.Context, id string, schedule Schedule, expected *Schedule) (Job, error) {
+	return s.setSchedule(ctx, id, schedule, expected, "")
+}
+
+// SetWaveformSchedule requires the current data identity in the same write
+// that changes the queued job. The HTTP caller also fences the Core instance.
+func (s *Store) SetWaveformSchedule(ctx context.Context, id string, schedule Schedule, expected *Schedule, dataID string) (Job, error) {
+	if !validChannelID(dataID) || expected == nil {
+		return Job{}, ErrConflict
+	}
+	return s.setSchedule(ctx, id, schedule, expected, dataID)
+}
+
+func (s *Store) setSchedule(ctx context.Context, id string, schedule Schedule, expected *Schedule, dataID string) (Job, error) {
 	notBefore, err := schedule.notBeforeMillis()
 	if err != nil {
 		return Job{}, err
@@ -323,6 +449,12 @@ func (s *Store) SetSchedule(ctx context.Context, id string, schedule Schedule, e
 		updated_ms=MAX(updated_ms,CAST(unixepoch('subsec')*1000 AS INTEGER))
 		WHERE id=? AND state='queued'`
 	args := []any{schedule.Priority, notBefore, id}
+	if dataID == "" {
+		query += " AND kind<>'media_waveform'"
+	} else {
+		query += " AND kind='media_waveform' AND EXISTS(SELECT 1 FROM settings WHERE key='data_id_v1' AND value=?)"
+		args = append(args, dataID)
+	}
 	if expected != nil {
 		previous, err := expected.notBeforeMillis()
 		if err != nil {
@@ -402,9 +534,12 @@ func (s *Store) SetPaused(ctx context.Context, paused bool) error {
 
 // Keep the database clock as an uncast numeric expression. An INTEGER cast on
 // its result prevents SQLite from using the time range of the expression index.
-const nextDueJob = `(SELECT id FROM jobs INDEXED BY jobs_dispatch WHERE state='queued' AND priority=?
-	AND max(created_ms,not_before_ms)<=unixepoch('subsec')*1000
-	ORDER BY max(created_ms,not_before_ms),created_ms,id LIMIT 1)`
+const nextDueJobBase = `(SELECT id FROM jobs INDEXED BY jobs_dispatch WHERE state='queued' AND priority=?
+	AND ` + jobschema.RetryEligibility + `<=unixepoch('subsec')*1000
+	AND cancel_requested=0 AND NOT ` + dependencyUnreadySQL + `
+	AND NOT ` + channelPausedSQL
+const nextDueJobOrder = ` ORDER BY ` + jobschema.RetryEligibility + `,created_ms,id LIMIT 1)`
+const nextDueJob = nextDueJobBase + nextDueJobOrder
 
 // Claim is a single atomic write, also across multiple core processes. At most
 // one job can run in this database; no job starts while paused.
@@ -421,7 +556,8 @@ func (s *Store) Claim(ctx context.Context, lease time.Duration) (Job, error) {
 	return scanJob(s.db.QueryRowContext(ctx, `UPDATE jobs SET state='running',attempts=attempts+1,lease_token=?,
         lease_until_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)+?,updated_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)
         WHERE id=coalesce(`+nextDueJob+`,`+nextDueJob+`,`+nextDueJob+`)
-        AND state='queued' AND NOT EXISTS(SELECT 1 FROM jobs WHERE state='running')
+        AND state='queued' AND cancel_requested=0 AND NOT `+dependencyUnreadySQL+` AND NOT `+channelPausedSQL+`
+        AND NOT EXISTS(SELECT 1 FROM jobs WHERE state='running')
         AND (SELECT value FROM settings WHERE key='paused')='0'
         RETURNING `+columns, token, lease.Milliseconds(), 1, 0, -1))
 }
@@ -442,6 +578,44 @@ func (s *Store) Heartbeat(ctx context.Context, id, token string, lease time.Dura
 	return cancel != 0, err
 }
 
+// HeartbeatChecked renews only the exact payload revision originally claimed
+// by Runner. The revision comparison and lease extension share one transaction.
+func (s *Store) HeartbeatChecked(ctx context.Context, snapshot Job, lease time.Duration) (bool, error) {
+	if snapshot.ID == "" || snapshot.LeaseToken == "" || len(snapshot.PayloadSHA256) != 64 || lease < time.Second {
+		return false, ErrInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	j, err := lockRunning(ctx, tx, snapshot.ID, snapshot.LeaseToken)
+	if err != nil {
+		return false, err
+	}
+	if j.PayloadSHA256 != snapshot.PayloadSHA256 {
+		return false, ErrConflict
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE jobs SET lease_until_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)+?,
+		updated_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)
+		WHERE id=? AND state='running' AND lease_token=? AND lease_until_ms>CAST(unixepoch('subsec')*1000 AS INTEGER)
+		AND payload=? AND updated_ms=?`, lease.Milliseconds(), j.ID, snapshot.LeaseToken, string(j.Payload), j.UpdatedAt.UnixMilli())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if n != 1 {
+		return false, ErrLeaseLost
+	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	return j.CancelRequested, nil
+}
+
 // CheckLease is a non-consuming fence for pre-handler and read-only checks.
 // Unlike BeginEffect, it does not authorize a provider mutation or change
 // upload retry provenance.
@@ -450,6 +624,28 @@ func (s *Store) CheckLease(ctx context.Context, id, token string) error {
 		updated_ms=CASE WHEN cancel_requested=0 THEN CAST(unixepoch('subsec')*1000 AS INTEGER) ELSE updated_ms END
 		WHERE id=? AND state='running' AND lease_token=? AND lease_until_ms>CAST(unixepoch('subsec')*1000 AS INTEGER)
 		RETURNING cancel_requested`, id, token))
+}
+
+func (s *Store) CheckLeaseChecked(ctx context.Context, snapshot Job) error {
+	if snapshot.ID == "" || snapshot.LeaseToken == "" || len(snapshot.PayloadSHA256) != 64 {
+		return ErrConflict
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	j, err := lockRunning(ctx, tx, snapshot.ID, snapshot.LeaseToken)
+	if err != nil {
+		return err
+	}
+	if j.PayloadSHA256 != snapshot.PayloadSHA256 {
+		return ErrConflict
+	}
+	if j.CancelRequested {
+		return ErrCancelRequested
+	}
+	return tx.Commit()
 }
 
 // lockRunning obtains the SQLite write lock before inspecting provenance or
@@ -491,6 +687,9 @@ func (s *Store) BeginEffect(ctx context.Context, id, token string) error {
 	if j.CancelRequested {
 		return ErrCancelRequested
 	}
+	if err = checkRunnerTransferAdmissionTx(ctx, tx, j); err != nil {
+		return err
+	}
 	if j.Kind == "youtube_upload" {
 		if err = setUploadRetry(ctx, tx, id, "ambiguous"); err != nil {
 			return err
@@ -510,6 +709,43 @@ func (s *Store) Progress(ctx context.Context, id, token string, progress int) er
 		updated_ms=CASE WHEN cancel_requested=0 THEN CAST(unixepoch('subsec')*1000 AS INTEGER) ELSE updated_ms END
 		WHERE id=? AND state='running' AND lease_token=? AND lease_until_ms>CAST(unixepoch('subsec')*1000 AS INTEGER)
 		RETURNING cancel_requested`, progress, id, token))
+}
+
+func (s *Store) ProgressChecked(ctx context.Context, snapshot Job, progress int) error {
+	if snapshot.ID == "" || snapshot.LeaseToken == "" || len(snapshot.PayloadSHA256) != 64 || progress < 0 || progress > 99 {
+		return ErrInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	j, err := lockRunning(ctx, tx, snapshot.ID, snapshot.LeaseToken)
+	if err != nil {
+		return err
+	}
+	if j.PayloadSHA256 != snapshot.PayloadSHA256 {
+		return ErrConflict
+	}
+	if j.CancelRequested {
+		return ErrCancelRequested
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE jobs SET progress=MAX(progress,?),
+		updated_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)
+		WHERE id=? AND state='running' AND cancel_requested=0 AND lease_token=?
+		AND lease_until_ms>CAST(unixepoch('subsec')*1000 AS INTEGER) AND payload=? AND updated_ms=?`,
+		progress, j.ID, snapshot.LeaseToken, string(j.Payload), j.UpdatedAt.UnixMilli())
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrLeaseLost
+	}
+	return tx.Commit()
 }
 
 func checkEffect(row scanner) error {
@@ -534,6 +770,24 @@ func (s *Store) Finish(ctx context.Context, id, token string, state State, resul
 // the same fenced write that records the outcome. Known success and ambiguous
 // effects reported by the handler are preserved, even after cancellation.
 func (s *Store) finish(ctx context.Context, id, token string, state State, result json.RawMessage, message string, interrupted bool) (State, error) {
+	return s.finishWithRecovery(ctx, id, token, state, result, message, interrupted, false, 0)
+}
+
+func (s *Store) finishWithRecovery(ctx context.Context, id, token string, state State, result json.RawMessage, message string, interrupted, checkpointRequired bool, retryAfter time.Duration) (State, error) {
+	return s.finishWithRecoveryExpected(ctx, id, token, "", state, result, message, interrupted, checkpointRequired, retryAfter)
+}
+
+// finishWithRecoveryChecked is the production runner path. It fences the
+// original claimed payload revision inside the same write transaction as the
+// terminal/review transition.
+func (s *Store) finishWithRecoveryChecked(ctx context.Context, snapshot Job, state State, result json.RawMessage, message string, interrupted, checkpointRequired bool, retryAfter time.Duration) (State, error) {
+	if snapshot.ID == "" || snapshot.LeaseToken == "" || len(snapshot.PayloadSHA256) != 64 {
+		return "", ErrConflict
+	}
+	return s.finishWithRecoveryExpected(ctx, snapshot.ID, snapshot.LeaseToken, snapshot.PayloadSHA256, state, result, message, interrupted, checkpointRequired, retryAfter)
+}
+
+func (s *Store) finishWithRecoveryExpected(ctx context.Context, id, token, expectedPayloadSHA256 string, state State, result json.RawMessage, message string, interrupted, checkpointRequired bool, retryAfter time.Duration) (State, error) {
 	switch state {
 	case Succeeded, Failed, Canceled, NeedsReview, WaitingSpace:
 	default:
@@ -554,12 +808,96 @@ func (s *Store) finish(ctx context.Context, id, token string, state State, resul
 	if err != nil {
 		return "", err
 	}
+	if expectedPayloadSHA256 != "" && j.PayloadSHA256 != expectedPayloadSHA256 {
+		return "", ErrConflict
+	}
 	if interrupted && (state == Canceled || state == Failed) {
 		if j.CancelRequested {
 			state = Canceled
 		} else {
 			state = NeedsReview
 			message = "Worker interrupted without an explicit cancel request; reconcile partial effects before retrying."
+		}
+	}
+	// Cancellation may commit after the handler reports waiting for disk space
+	// but before Finish obtains its write lock. Never revive a canceled job.
+	if state == WaitingSpace && j.CancelRequested {
+		state = Canceled
+	}
+	// Source waveform analysis is a pure read. Unlike a completed upload
+	// or published media artifact, its result can be discarded without
+	// losing evidence of an irreversible effect. Fence the late cancel in
+	// this same transaction, including after a handler returned success.
+	if j.Kind == "media_waveform" {
+		if j.CancelRequested {
+			state, message = Canceled, "Audio waveform analysis canceled; no result published."
+		} else if interrupted || (state == Succeeded && (len(result) == 0 || len(result) > 256<<10)) {
+			state, message = NeedsReview, "Audio waveform attempt interrupted or incomplete; start a new explicit analysis."
+		}
+		if state != Succeeded {
+			result = nil
+		}
+	}
+	if j.Kind == "multitrack_full_export" {
+		if state == Succeeded {
+			verified, e := finishFullRenderTx(ctx, tx, j, result)
+			if errors.Is(e, ErrConflict) || errors.Is(e, ErrNotFound) || errors.Is(e, ErrInvalid) {
+				// No catalog insertion may survive a failed proof. Validation
+				// errors are returned before the INSERT by finishFullRenderTx.
+				state = NeedsReview
+				result = nil
+				message = "Full render final proof, saved revision or ownership requires reconciliation."
+			} else if e != nil {
+				return "", e
+			} else {
+				result = verified
+			}
+		} else {
+			cp, e := loadRenderCheckpoint(ctx, tx, j.ID)
+			if e == nil && cp.Final != nil {
+				state = NeedsReview
+				result = nil
+				message = "Full render final proof retained; explicit reconciliation required."
+			} else if e != nil && !errors.Is(e, ErrNotFound) && !errors.Is(e, ErrConflict) {
+				return "", e
+			}
+		}
+	}
+	if j.Kind == "media_proxy" && state == Succeeded {
+		// Both new outputs and cache hits must still have an eligible source
+		// when the terminal result becomes durable. Preserve the registered
+		// asset and sealed receipt for review; never expose a false success.
+		if e := checkProxyPublicationSourceTx(ctx, tx, j); e != nil {
+			if !errors.Is(e, ErrConflict) && !errors.Is(e, ErrNotFound) && !errors.Is(e, ErrInvalid) {
+				return "", e
+			}
+			state = NeedsReview
+			result = nil
+			message = "Preview source or publication authorization changed; reconcile retained evidence before any retry."
+		}
+	}
+	var retryMS int64
+	if isDownloadKind(j.Kind) && state != Succeeded {
+		registered, err := registeredDownload(ctx, tx, j.ID)
+		if err != nil {
+			return "", err
+		}
+		if registered || len(j.Result) != 0 || len(result) != 0 {
+			state = NeedsReview
+			message = "Download has a registered artifact or result; reconcile before any new transfer."
+			if len(j.Result) != 0 {
+				result = j.Result
+			}
+		}
+		if checkpointRequired {
+			if err := requireDownloadCheckpoint(ctx, tx, id); err != nil {
+				return "", err
+			}
+		}
+		// Even if shutdown prevents a normal automatic retry transaction,
+		// preserve a reported provider delay with the same review transition.
+		if (checkpointRequired || j.DownloadResumeRequired) && retryAfter > 0 && (state == NeedsReview || state == WaitingSpace) {
+			retryMS = ceilRetryMilliseconds(retryAfter)
 		}
 	}
 	if j.Kind == "youtube_upload" {
@@ -576,9 +914,6 @@ func (s *Store) finish(ctx context.Context, id, token string, state State, resul
 				message = "Upload may have prior provider effects; reconcile before discarding or retrying."
 			}
 			state = NeedsReview
-		}
-		if state == WaitingSpace && j.CancelRequested {
-			state = Canceled
 		}
 		oldID := uploadVideoID(j.Result)
 		newID := uploadVideoID(result)
@@ -611,13 +946,17 @@ func (s *Store) finish(ctx context.Context, id, token string, state State, resul
 	var final State
 	err = tx.QueryRowContext(ctx, `UPDATE jobs SET
 		state=?,progress=CASE WHEN ?='succeeded' THEN 100 ELSE progress END,
+			retry_not_before_ms=CASE WHEN ?>0 THEN MAX(retry_not_before_ms,CAST(unixepoch('subsec')*1000 AS INTEGER)+?+1) ELSE retry_not_before_ms END,
 		result=?,error=?,lease_token='',lease_until_ms=0,updated_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)
 		WHERE id=? AND state='running' AND lease_token=? AND lease_until_ms>CAST(unixepoch('subsec')*1000 AS INTEGER)
-		RETURNING state`, state, state, val, message, id, token).Scan(&final)
+			RETURNING state`, state, state, retryMS, retryMS, val, message, id, token).Scan(&final)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrLeaseLost
 	}
 	if err != nil {
+		return "", err
+	}
+	if err = failDependentJobs(ctx, tx, id); err != nil {
 		return "", err
 	}
 	if err = tx.Commit(); err != nil {
@@ -645,13 +984,20 @@ const cancelStateSQL = `CASE WHEN state='running' THEN state WHEN ` + ambiguousQ
 const cancelErrorSQL = `CASE WHEN state<>'running' AND ` + ambiguousQueuedUploadSQL + ` THEN 'Upload canceled with possible prior provider effects; reconciliation required.' ELSE error END`
 
 func (s *Store) Cancel(ctx context.Context, id string) (Job, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Job{}, err
+	}
+	defer tx.Rollback()
 	now := time.Now().UnixMilli()
-	j, err := scanJob(s.db.QueryRowContext(ctx, `UPDATE jobs SET
-		state=`+cancelStateSQL+`,error=`+cancelErrorSQL+`,
-        cancel_requested=1,updated_ms=? WHERE id=? AND state IN ('queued','running','waiting_space')
+	j, err := scanJob(tx.QueryRowContext(ctx, `UPDATE jobs SET
+			state=CASE WHEN state='needs_review' THEN state ELSE `+cancelStateSQL+` END,
+			error=CASE WHEN state='needs_review' THEN error ELSE `+cancelErrorSQL+` END,
+	        cancel_requested=1,updated_ms=? WHERE id=? AND (state IN ('queued','running','waiting_space') OR
+			(kind IN ('media_download','media_hls_download') AND state='needs_review' AND cancel_requested=0))
         RETURNING `+columns, now, id))
 	if errors.Is(err, ErrNotFound) {
-		existing, e := s.Get(ctx, id)
+		existing, e := scanJob(tx.QueryRowContext(ctx, "SELECT "+columns+" FROM jobs WHERE id=?", id))
 		if e != nil {
 			return Job{}, e
 		}
@@ -659,6 +1005,15 @@ func (s *Store) Cancel(ctx context.Context, id string) (Job, error) {
 			return existing, nil
 		}
 		return Job{}, ErrConflict
+	}
+	if err != nil {
+		return Job{}, err
+	}
+	if err = failDependentJobs(ctx, tx, id); err != nil {
+		return Job{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Job{}, err
 	}
 	return j, err
 }
@@ -676,8 +1031,19 @@ func (s *Store) RecoverExpired(ctx context.Context) (int64, error) {
 }
 
 // Requeue preserves identity and payload; only the integration may authorize
-// a resume after checking its durable external checkpoint.
+// a resume after checking its durable external checkpoint. Downloads require
+// ResumeDownload's explicit evidence and snapshot fences instead.
 func (s *Store) Requeue(ctx context.Context, id string, expected State) (Job, error) {
+	return s.requeue(ctx, id, expected, nil)
+}
+
+// RequeueChecked consumes only the exact snapshot inspected by Core before
+// resuming a protected checkpoint. No stale authorization across attempts.
+func (s *Store) RequeueChecked(ctx context.Context, snapshot Job) (Job, error) {
+	return s.requeue(ctx, snapshot.ID, snapshot.State, &snapshot)
+}
+
+func (s *Store) requeue(ctx context.Context, id string, expected State, snapshot *Job) (Job, error) {
 	if expected != NeedsReview && expected != WaitingSpace {
 		return Job{}, ErrInvalid
 	}
@@ -686,8 +1052,23 @@ func (s *Store) Requeue(ctx context.Context, id string, expected State) (Job, er
 		return Job{}, err
 	}
 	defer tx.Rollback()
-	j, err := scanJob(tx.QueryRowContext(ctx, `UPDATE jobs SET state='queued',cancel_requested=0,error='',updated_ms=? WHERE id=? AND state=?
+	if snapshot != nil {
+		if err = fenceStoreWrite(ctx, tx); err != nil {
+			return Job{}, err
+		}
+		current, e := scanJob(tx.QueryRowContext(ctx, "SELECT "+columns+" FROM jobs WHERE id=?", id))
+		if e != nil {
+			return Job{}, e
+		}
+		if current.Kind != snapshot.Kind || current.State != snapshot.State || current.Attempts != snapshot.Attempts || current.Progress != snapshot.Progress || current.Error != snapshot.Error || !current.CreatedAt.Equal(snapshot.CreatedAt) || !current.UpdatedAt.Equal(snapshot.UpdatedAt) || !bytes.Equal(current.Payload, snapshot.Payload) || !bytes.Equal(current.Result, snapshot.Result) || current.CancelRequested || snapshot.CancelRequested || current.LeaseToken != "" || snapshot.LeaseToken != "" || current.FreshUploadRetry != snapshot.FreshUploadRetry || current.ChannelID != snapshot.ChannelID || !sameDependencies(current.DependsOn, snapshot.DependsOn) || current.DependencyStatus != DependenciesReady || current.Priority != snapshot.Priority || !sameEffectTime(current.NotBefore, snapshot.NotBefore) || !sameEffectTime(current.RetryNotBefore, snapshot.RetryNotBefore) {
+			return Job{}, ErrConflict
+		}
+	}
+	j, err := scanJob(tx.QueryRowContext(ctx, `UPDATE jobs SET state='queued',cancel_requested=0,error='',updated_ms=MAX(updated_ms+1,?) WHERE id=? AND state=?
+		AND kind NOT IN ('media_download','media_hls_download','youtube_metadata','youtube_playlist_add','youtube_thumbnail','multitrack_full_export','media_proxy','channel_archive','media_waveform')
+		AND NOT(kind IN ('multitrack_export','multitrack_preview') AND state='needs_review') AND cancel_requested=0
 		AND (kind<>'youtube_upload' OR state<>'waiting_space' OR `+freshUploadSQL+`)
+			AND NOT `+dependencyUnreadySQL+`
 		AND NOT EXISTS(SELECT 1 FROM workflows WHERE canceled=1 AND (download_job_id=jobs.id OR upload_job_id=jobs.id)) RETURNING `+columns, time.Now().UnixMilli(), id, expected))
 	if errors.Is(err, ErrNotFound) {
 		return Job{}, ErrConflict

@@ -28,6 +28,14 @@ const (
 )
 
 var ErrUnsupportedHLS = errors.New("unsupported or invalid finite unencrypted MPEG-TS HLS VOD playlist")
+var ErrQualityUnavailable = errors.New("requested HLS quality is not advertised by this playlist")
+
+type HLSQuality struct {
+	Width     int     `json:"width"`
+	Height    int     `json:"height"`
+	FPS       float64 `json:"fps"`
+	Bandwidth int64   `json:"bandwidth"`
+}
 
 // HLSResult contains the source's advertised variant quality (zero means not
 // advertised), total declared duration, and number of concatenated TS segments.
@@ -77,32 +85,29 @@ func DownloadHLS(ctx context.Context, req Request) (HLSResult, error) {
 
 func downloadHLS(ctx context.Context, req Request, transport http.RoundTripper) (HLSResult, error) {
 	var zero HLSResult
-	if ctx == nil || req.MaxBytes <= 0 || req.BytesPerSecond < 0 || req.Destination == "" || req.AllowQuery {
+	if ctx == nil || req.MaxBytes <= 0 || req.BytesPerSecond < 0 || req.Destination == "" || req.AllowQuery || req.QualityHeight < 0 || req.QualityHeight > 16384 || req.RequireCheckpoint && req.CheckpointID == "" {
 		return zero, ErrInvalidRequest
 	}
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
+	if err := req.Accounting.Validate(); err != nil {
+		return zero, err
+	}
+	transport = accountTransport(req, transport)
 	source, err := validateHLSURL(req.URL)
 	if err != nil {
 		return zero, err
+	}
+	if req.CheckpointID != "" {
+		return downloadHLSDurable(ctx, req, source, transport)
 	}
 	destination := filepath.Clean(req.Destination)
 	if _, err := os.Lstat(destination); !errors.Is(err, os.ErrNotExist) {
 		return zero, ErrDestination
 	}
 
-	client := &http.Client{
-		Transport: transport,
-		CheckRedirect: func(next *http.Request, via []*http.Request) error {
-			next.Header.Del("Referer")
-			if len(via) > maxRedirects {
-				return ErrResponse
-			}
-			_, err := validateHLSResource(next.URL.String(), source)
-			return err
-		},
-	}
+	client := hlsClient(source, transport)
 	first, err := fetchPlaylist(ctx, client, source, source)
 	if err != nil {
 		return zero, err
@@ -110,7 +115,7 @@ func downloadHLS(ctx context.Context, req Request, transport http.RoundTripper) 
 	var selected hlsVariant
 	media := first
 	if len(first.variants) != 0 {
-		selected, err = selectVariant(first.variants)
+		selected, err = selectHeight(first.variants, req.QualityHeight)
 		if err != nil {
 			return zero, err
 		}
@@ -121,12 +126,17 @@ func downloadHLS(ctx context.Context, req Request, transport http.RoundTripper) 
 		if len(media.variants) != 0 {
 			return zero, ErrUnsupportedHLS
 		}
+	} else if req.QualityHeight != 0 {
+		return zero, ErrQualityUnavailable
 	}
 	if len(media.segments) == 0 {
 		return zero, ErrUnsupportedHLS
 	}
 	if int64(len(media.segments)) > req.MaxBytes/tsPacketSize {
 		return zero, ErrTooLarge
+	}
+	if err := checkWriteSpace(ctx, req.CheckSpace, 0); err != nil {
+		return zero, err
 	}
 	file, err := os.CreateTemp(filepath.Dir(destination), ".vod-download-*.part")
 	if err != nil {
@@ -137,10 +147,12 @@ func downloadHLS(ctx context.Context, req Request, transport http.RoundTripper) 
 	hash := sha256.New()
 	stream := &transfer{
 		ctx: ctx, writer: io.MultiWriter(file, hash),
-		max: req.MaxBytes, rate: req.BytesPerSecond, buf: make([]byte, bufferSize),
+		max: req.MaxBytes, rate: downloadRate(req), buf: make([]byte, bufferSize),
+		checkSpace: req.CheckSpace,
 	}
+	seenFinal := make(map[string]bool, len(media.segments))
 	for _, segment := range media.segments {
-		if err := fetchTSSegment(ctx, client, segment, source, stream); err != nil {
+		if err := fetchTSSegment(ctx, client, segment, source, stream, seenFinal); err != nil {
 			return zero, err
 		}
 	}
@@ -156,6 +168,12 @@ func downloadHLS(ctx context.Context, req Request, transport http.RoundTripper) 
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
+	if err := checkWriteSpace(ctx, req.CheckSpace, 0); err != nil {
+		return zero, err
+	}
+	if err := checkPublishEffect(ctx, req); err != nil {
+		return zero, err
+	}
 	if err := os.Link(file.Name(), destination); err != nil {
 		return zero, ErrDestination
 	}
@@ -169,6 +187,54 @@ func downloadHLS(ctx context.Context, req Request, transport http.RoundTripper) 
 
 func originHost(u *url.URL) string {
 	return strings.ToLower(u.Hostname())
+}
+
+// Query-free HLS has one effective HTTPS port. Treat aliases with the same
+// decoded path as ambiguous rather than appending a possible repeated segment.
+func hlsResourceKey(u *url.URL) string {
+	return originHost(u) + "\x00" + u.Path
+}
+
+func hlsClient(source *url.URL, transport http.RoundTripper) *http.Client {
+	return &http.Client{
+		Transport: transport,
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			next.Header.Del("Referer")
+			if len(via) > maxRedirects {
+				return ErrResponse
+			}
+			_, err := validateHLSResource(next.URL.String(), source)
+			return err
+		},
+	}
+}
+
+// InspectHLS returns the root playlist's advertised qualities without requesting variants or media.
+func InspectHLS(ctx context.Context, raw string) ([]HLSQuality, error) {
+	if ctx == nil {
+		return nil, ErrInvalidRequest
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	transport := newTransport(false)
+	defer transport.CloseIdleConnections()
+	return inspectHLS(ctx, raw, transport)
+}
+
+func inspectHLS(ctx context.Context, raw string, transport http.RoundTripper) ([]HLSQuality, error) {
+	source, err := validateHLSURL(raw)
+	if err != nil {
+		return nil, err
+	}
+	playlist, err := fetchPlaylist(ctx, hlsClient(source, transport), source, source)
+	if err != nil {
+		return nil, err
+	}
+	qualities := make([]HLSQuality, 0, len(playlist.variants))
+	for _, v := range playlist.variants {
+		qualities = append(qualities, HLSQuality{Width: v.width, Height: v.height, FPS: v.fps, Bandwidth: v.bandwidth})
+	}
+	return qualities, nil
 }
 
 func validateHLSResource(raw string, origin *url.URL) (*url.URL, error) {
@@ -245,11 +311,17 @@ func fetchPlaylist(ctx context.Context, client *http.Client, uri, origin *url.UR
 		return zero, ErrUnsupportedHLS
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPlaylistBytes+1))
+	if blocked := budgetFailure(client); blocked != nil {
+		return zero, blocked
+	}
 	if ctx.Err() != nil {
 		return zero, ctx.Err()
 	}
-	if err != nil || len(body) > maxPlaylistBytes || (resp.ContentLength >= 0 && int64(len(body)) != resp.ContentLength) {
+	if len(body) > maxPlaylistBytes || (resp.ContentLength >= 0 && int64(len(body)) > resp.ContentLength) {
 		return zero, ErrUnsupportedHLS
+	}
+	if err != nil || (resp.ContentLength >= 0 && int64(len(body)) < resp.ContentLength) {
+		return zero, interruptedTransfer()
 	}
 	base := uri
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -258,7 +330,12 @@ func fetchPlaylist(ctx context.Context, client *http.Client, uri, origin *url.UR
 	if _, err := validateHLSResource(base.String(), origin); err != nil {
 		return zero, err
 	}
-	return parsePlaylist(body, base, origin)
+	p, err := parsePlaylist(body, base, origin)
+	if err != nil {
+		return zero, err
+	}
+	p.fingerprint = digestStrings(base.String(), digestBytes(body))
+	return p, nil
 }
 
 type hlsVariant struct {
@@ -268,15 +345,21 @@ type hlsVariant struct {
 	bandwidth     int64
 }
 type hlsPlaylist struct {
-	variants []hlsVariant
-	segments []*url.URL
-	duration time.Duration
+	variants    []hlsVariant
+	segments    []*url.URL
+	duration    time.Duration
+	fingerprint string
 }
 
 func parsePlaylist(body []byte, base, origin *url.URL) (hlsPlaylist, error) {
 	var p hlsPlaylist
 	if len(body) > maxPlaylistBytes || !utf8.Valid(body) {
 		return p, ErrUnsupportedHLS
+	}
+	for i, b := range body {
+		if b == '\r' && (i+1 == len(body) || body[i+1] != '\n') {
+			return p, ErrUnsupportedHLS
+		}
 	}
 	for _, r := range string(body) {
 		if (r < 0x20 && r != '\n' && r != '\r') || (r >= 0x7f && r <= 0x9f) || r == 0xfeff {
@@ -292,7 +375,10 @@ func parsePlaylist(body []byte, base, origin *url.URL) (hlsPlaylist, error) {
 	var pendingDuration time.Duration
 	var maxRoundedDuration int64
 	var target int64
+	version := int64(1)
+	fractionalDuration := false
 	seen := map[string]bool{}
+	seenResources := map[string]bool{}
 	end := false
 	master, media := false, false
 	for scanner.Scan() {
@@ -318,6 +404,11 @@ func parsePlaylist(body []byte, base, origin *url.URL) (hlsPlaylist, error) {
 			if err != nil {
 				return hlsPlaylist{}, err
 			}
+			key := hlsResourceKey(uri)
+			if seenResources[key] {
+				return hlsPlaylist{}, ErrUnsupportedHLS
+			}
+			seenResources[key] = true
 			if pendingVariant != nil {
 				if len(p.variants) >= maxVariants {
 					return hlsPlaylist{}, ErrUnsupportedHLS
@@ -367,9 +458,10 @@ func parsePlaylist(body []byte, base, origin *url.URL) (hlsPlaylist, error) {
 			media = true
 			duration, _, comma := strings.Cut(value, ",")
 			d, err := parseDecimalDuration(duration)
-			if !comma || err != nil {
+			if !comma || err != nil || d < time.Millisecond || d > 24*time.Hour {
 				return hlsPlaylist{}, ErrUnsupportedHLS
 			}
+			fractionalDuration = fractionalDuration || strings.Contains(duration, ".")
 			pendingDuration = d
 		case "#EXT-X-TARGETDURATION":
 			if master || seen[tag] || !hasValue {
@@ -412,6 +504,7 @@ func parsePlaylist(body []byte, base, origin *url.URL) (hlsPlaylist, error) {
 			if err != nil || n == 0 {
 				return hlsPlaylist{}, ErrUnsupportedHLS
 			}
+			version = n
 		case "#EXT-X-INDEPENDENT-SEGMENTS":
 			if seen[tag] || hasValue {
 				return hlsPlaylist{}, ErrUnsupportedHLS
@@ -431,7 +524,7 @@ func parsePlaylist(body []byte, base, origin *url.URL) (hlsPlaylist, error) {
 		if media || len(p.variants) == 0 {
 			return hlsPlaylist{}, ErrUnsupportedHLS
 		}
-	} else if !media || !end || target == 0 || len(p.segments) == 0 || maxRoundedDuration > target {
+	} else if !media || !end || target == 0 || len(p.segments) == 0 || maxRoundedDuration > target || (fractionalDuration && version < 3) {
 		return hlsPlaylist{}, ErrUnsupportedHLS
 	}
 	return p, nil
@@ -497,6 +590,7 @@ func parseAttributes(raw string) (map[string]attribute, error) {
 
 func parseVariant(raw string) (hlsVariant, error) {
 	var v hlsVariant
+	var averageBandwidth int64
 	attrs, err := parseAttributes(raw)
 	if err != nil {
 		return v, err
@@ -510,6 +604,8 @@ func parseVariant(raw string) (hlsVariant, error) {
 			}
 			if key == "BANDWIDTH" {
 				v.bandwidth = n
+			} else {
+				averageBandwidth = n
 			}
 		case "RESOLUTION":
 			w, h, ok := strings.Cut(a.value, "x")
@@ -521,12 +617,13 @@ func parseVariant(raw string) (hlsVariant, error) {
 			v.width, v.height = int(width), int(height)
 		case "FRAME-RATE":
 			n, err := parseDecimalDuration(a.value)
-			if a.quoted || err != nil || n > 1000*time.Second {
+			_, fraction, hasFraction := strings.Cut(a.value, ".")
+			if a.quoted || err != nil || n > 1000*time.Second || (hasFraction && len(fraction) > 3) {
 				return v, ErrUnsupportedHLS
 			}
 			v.fps = n.Seconds()
 		case "CODECS":
-			if !a.quoted {
+			if !a.quoted || !validCodecList(a.value) {
 				return v, ErrUnsupportedHLS
 			}
 		case "VIDEO-RANGE":
@@ -541,10 +638,36 @@ func parseVariant(raw string) (hlsVariant, error) {
 			return v, ErrUnsupportedHLS
 		}
 	}
-	if v.bandwidth == 0 {
+	if v.bandwidth == 0 || averageBandwidth > v.bandwidth {
 		return v, ErrUnsupportedHLS
 	}
 	return v, nil
+}
+
+// Accept only nonempty, bounded RFC 6381-style identifiers. These are source
+// declarations, not proof of the encoded streams; the local probe is independent.
+func validCodecList(raw string) bool {
+	if len(raw) > 1024 {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, codec := range strings.Split(raw, ",") {
+		if codec == "" || seen[codec] || len(seen) >= 32 {
+			return false
+		}
+		seen[codec] = true
+		for _, part := range strings.Split(codec, ".") {
+			if part == "" {
+				return false
+			}
+			for _, c := range part {
+				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // Use the greatest advertised pixel count, then FPS, then peak bandwidth.
@@ -573,6 +696,9 @@ func selectVariant(vs []hlsVariant) (hlsVariant, error) {
 		if v.width*v.height != area {
 			continue
 		}
+		if found && (v.width != best.width || v.height != best.height) {
+			return hlsVariant{}, ErrUnsupportedHLS
+		}
 		if v.fps == 0 {
 			missingFPS = true
 		} else {
@@ -587,6 +713,22 @@ func selectVariant(vs []hlsVariant) (hlsVariant, error) {
 		return hlsVariant{}, ErrUnsupportedHLS
 	}
 	return best, nil
+}
+
+func selectHeight(variants []hlsVariant, height int) (hlsVariant, error) {
+	if height == 0 {
+		return selectVariant(variants)
+	}
+	var matches []hlsVariant
+	for _, v := range variants {
+		if v.height == height {
+			matches = append(matches, v)
+		}
+	}
+	if len(matches) == 0 {
+		return hlsVariant{}, ErrQualityUnavailable
+	}
+	return selectVariant(matches)
 }
 
 func decimalInt(s string, max int64) (int64, error) {
@@ -631,9 +773,19 @@ func parseDecimalDuration(s string) (time.Duration, error) {
 	return d, nil
 }
 
-func fetchTSSegment(ctx context.Context, client *http.Client, uri, origin *url.URL, t *transfer) error {
+func fetchTSSegment(ctx context.Context, client *http.Client, uri, origin *url.URL, t *transfer, seenFinal map[string]bool) error {
+	return fetchTSSegmentEvidence(ctx, client, uri, origin, t, seenFinal, nil, nil)
+}
+
+// When verifying a completed segment, a matching strong validator and known
+// length permit reusing its already verified local bytes. Without this proof,
+// read and hash the entire segment into a discard writer instead.
+func fetchTSSegmentEvidence(ctx context.Context, client *http.Client, uri, origin *url.URL, t *transfer, seenFinal map[string]bool, evidence, expected *segmentEvidence) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if seenFinal[digestStrings(hlsResourceKey(uri))] {
+		return ErrUnsupportedHLS
 	}
 	resp, err := get(ctx, client, uri, "", "")
 	if err != nil {
@@ -645,9 +797,28 @@ func fetchTSSegment(ctx context.Context, client *http.Client, uri, origin *url.U
 		!hlsResponseType(resp, "video/mp2t", "video/mpeg", "application/mp2t", "application/octet-stream") {
 		return ErrUnsupportedHLS
 	}
+	finalURI := uri
 	if resp.Request != nil && resp.Request.URL != nil {
-		if _, err := validateHLSResource(resp.Request.URL.String(), origin); err != nil {
-			return err
+		finalURI = resp.Request.URL
+	}
+	if _, err := validateHLSResource(finalURI.String(), origin); err != nil {
+		return err
+	}
+	key := digestStrings(hlsResourceKey(finalURI))
+	if seenFinal[key] {
+		return ErrUnsupportedHLS
+	}
+	seenFinal[key] = true
+	proof := segmentEvidence{URI: digestStrings(uri.String()), Final: digestStrings(finalURI.String()), FinalKey: key}
+	if validator := strongETag(resp.Header); validator != "" {
+		proof.Validator = digestStrings(validator)
+	}
+	if expected != nil {
+		if proof.URI != expected.URI || proof.Final != expected.Final || proof.FinalKey != expected.FinalKey || (expected.Validator != "" && proof.Validator != expected.Validator) || (resp.ContentLength >= 0 && resp.ContentLength != expected.Bytes) {
+			return ErrSourceChanged
+		}
+		if proof.Validator != "" && proof.Validator == expected.Validator && resp.ContentLength == expected.Bytes {
+			return nil
 		}
 	}
 	if resp.ContentLength > t.max-t.total {
@@ -657,6 +828,12 @@ func fetchTSSegment(ctx context.Context, client *http.Client, uri, origin *url.U
 		return ErrUnsupportedHLS
 	}
 	start := t.total
+	segmentHash := sha256.New()
+	originalWriter := t.writer
+	if evidence != nil || expected != nil {
+		t.writer = io.MultiWriter(originalWriter, segmentHash)
+		defer func() { t.writer = originalWriter }()
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -667,6 +844,9 @@ func fetchTSSegment(ctx context.Context, client *http.Client, uri, origin *url.U
 			limit = int(remaining) + 1
 		}
 		n, readErr := readProbe(resp.Body, t.buf[:limit])
+		if blocked := budgetFailure(client); blocked != nil {
+			return blocked
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -674,7 +854,7 @@ func fetchTSSegment(ctx context.Context, client *http.Client, uri, origin *url.U
 			return ErrTooLarge
 		}
 		if readErr != nil && readErr != io.EOF {
-			return ErrInterrupted
+			return interruptedTransfer()
 		}
 		if resp.ContentLength >= 0 && int64(n) > resp.ContentLength-(t.total-start) {
 			return ErrResponse
@@ -689,7 +869,15 @@ func fetchTSSegment(ctx context.Context, client *http.Client, uri, origin *url.U
 		}
 		if readErr == io.EOF {
 			if t.total == start || (resp.ContentLength >= 0 && t.total-start != resp.ContentLength) {
-				return ErrInterrupted
+				return interruptedTransfer()
+			}
+			proof.Bytes = t.total - start
+			proof.SHA256 = hex.EncodeToString(segmentHash.Sum(nil))
+			if expected != nil && (proof.Bytes != expected.Bytes || proof.SHA256 != expected.SHA256) {
+				return ErrSourceChanged
+			}
+			if evidence != nil {
+				*evidence = proof
 			}
 			return nil
 		}
@@ -698,13 +886,49 @@ func fetchTSSegment(ctx context.Context, client *http.Client, uri, origin *url.U
 
 // Verify packet framing and reject transport-error or scrambled packets.
 // This is not a codec decoder or a substitute for ffprobe.
+func validTSHeader(p []byte) bool {
+	return len(p) >= 4 && p[0] == 0x47 && p[1]&0x80 == 0 && p[3]&0xc0 == 0 && p[3]&0x30 != 0
+}
+
+// Validate the lengths of declared adaptation fields without interpreting
+// PCR as decoded frame timestamps. A flag cannot refer beyond its own packet.
+func validTSAdaptation(p []byte) bool {
+	length := int(p[4])
+	if length == 0 {
+		return true
+	}
+	fields := p[5 : 5+length]
+	flags := fields[0]
+	fields = fields[1:]
+	for _, field := range []struct {
+		flag byte
+		size int
+	}{{0x10, 6}, {0x08, 6}, {0x04, 1}} {
+		if flags&field.flag != 0 {
+			if len(fields) < field.size {
+				return false
+			}
+			fields = fields[field.size:]
+		}
+	}
+	for _, flag := range []byte{0x02, 0x01} {
+		if flags&flag != 0 {
+			if len(fields) == 0 || int(fields[0]) > len(fields)-1 {
+				return false
+			}
+			fields = fields[1+int(fields[0]):]
+		}
+	}
+	return true
+}
+
 func validTSPackets(b []byte) bool {
 	if len(b) == 0 || len(b)%tsPacketSize != 0 {
 		return false
 	}
 	for len(b) > 0 {
 		p := b[:tsPacketSize]
-		if p[0] != 0x47 || p[1]&0x80 != 0 || p[3]&0xc0 != 0 {
+		if !validTSHeader(p) {
 			return false
 		}
 		control := (p[3] >> 4) & 3
@@ -712,11 +936,11 @@ func validTSPackets(b []byte) bool {
 		case 0:
 			return false
 		case 2:
-			if p[4] != 183 {
+			if p[4] != 183 || !validTSAdaptation(p) {
 				return false
 			}
 		case 3:
-			if p[4] > 182 {
+			if p[4] > 182 || !validTSAdaptation(p) {
 				return false
 			}
 		}

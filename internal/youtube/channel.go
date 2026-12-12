@@ -2,6 +2,7 @@ package youtube
 
 import (
 	"context"
+	"crypto/sha256"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -17,7 +18,43 @@ type Channel struct {
 
 // MyChannel verifies the authenticated identity, never the display name.
 func (c *Client) MyChannel(ctx context.Context) (Channel, error) {
-	resp, err := c.request(ctx, http.MethodGet, endpoint(c.base, "/channels", url.Values{"part": {"id,snippet,contentDetails"}, "mine": {"true"}, "maxResults": {"2"}}), nil, 0, nil)
+	token, err := c.accessToken(ctx)
+	if err != nil {
+		return Channel{}, err
+	}
+	return c.channelForBearer(ctx, token)
+}
+
+// The cached result is scoped to the exact bearer and this client. Never
+// substitute a new token after checking the identity. Explicit MyChannel
+// calls still force a fresh remote verification.
+func (c *Client) verifyBearer(ctx context.Context, token string) error {
+	digest := sha256.Sum256([]byte(token))
+	c.identityMu.Lock()
+	verified := c.verifiedIdentity && c.verifiedBearer == digest
+	c.identityMu.Unlock()
+	if verified {
+		return nil
+	}
+	_, err := c.channelForBearer(ctx, token)
+	return err
+}
+
+func (c *Client) channelForBearer(ctx context.Context, token string) (ch Channel, err error) {
+	if c.channelID != "" {
+		digest := sha256.Sum256([]byte(token))
+		defer func() {
+			c.identityMu.Lock()
+			defer c.identityMu.Unlock()
+			if err == nil {
+				c.verifiedBearer = digest
+				c.verifiedIdentity = true
+			} else if c.verifiedBearer == digest {
+				c.verifiedIdentity = false
+			}
+		}()
+	}
+	resp, err := c.requestWithToken(ctx, token, http.MethodGet, endpoint(c.base, "/channels", url.Values{"part": {"id,snippet,contentDetails"}, "mine": {"true"}, "maxResults": {"2"}}), nil, 0, nil)
 	if err != nil {
 		return Channel{}, err
 	}

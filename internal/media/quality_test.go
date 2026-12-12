@@ -1,6 +1,7 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,6 +30,22 @@ func qualityCommand(t *testing.T, ctx context.Context, binary string, args ...st
 		t.Fatalf("synthetic command failed: %v: %s", err, out)
 	}
 	return out
+}
+
+func qualityCommandMeasured(t *testing.T, ctx context.Context, binary string, args ...string) ([]byte, time.Duration, time.Duration) {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, binary, args...)
+	start := time.Now()
+	out, err := cmd.CombinedOutput()
+	wall := time.Since(start)
+	if err != nil {
+		t.Fatalf("measured synthetic command failed: %v: %s", err, out)
+	}
+	var cpu time.Duration
+	if cmd.ProcessState != nil {
+		cpu = cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime()
+	}
+	return out, wall, cpu
 }
 
 func qualityFixture(t *testing.T, ctx context.Context, s *Service, dir, name, rate string, width, height, duration int, vf string) string {
@@ -193,6 +211,20 @@ func TestMediaQualityMixedCadence(t *testing.T) {
 	if err != nil || r.Reencoded {
 		t.Fatalf("remux: %+v, %v", r, err)
 	}
+	if r.Quality == nil || r.Quality.Blocking || !r.Quality.PacketPTSVerified || r.Quality.MetadataOnly {
+		t.Fatalf("VFR remux did not prove ordered compressed timestamps: %+v", r.Quality)
+	}
+	validationCheck(t, *r.Quality, "evidence.video.decodedFrameCount", QualityPreserved, false)
+	validationCheck(t, *r.Quality, "evidence.video.decodedFramePTS", QualityPreserved, false)
+	validationCheck(t, *r.Quality, "evidence.video.decodedCadence", QualityPreserved, false)
+	validationCheck(t, *r.Quality, "evidence.audio[0].packet.trimSideData", QualityPreserved, false)
+	sourceVideo, _ := r.Inputs[0].Video()
+	outputVideo, _ := r.Output.Video()
+	sourceFPS, outputFPS := qualityRatio(sourceVideo.AverageFrameRate), qualityRatio(outputVideo.AverageFrameRate)
+	t.Logf("VFR aggregate header FPS: %.6f -> %.6f", sourceFPS, outputFPS)
+	if math.Abs(sourceFPS-outputFPS) > sourceFPS*.01 {
+		validationCheck(t, *r.Quality, fullCopyVFRRateField, QualityTransformed, false)
+	}
 	before, after := qualityPacketHashes(t, ctx, s, vfr), qualityPacketHashes(t, ctx, s, remux)
 	if !reflect.DeepEqual(before, after) {
 		t.Fatal("remux changed compressed packet payload hashes or ordering within a stream")
@@ -200,6 +232,14 @@ func TestMediaQualityMixedCadence(t *testing.T) {
 	t.Logf("remux packet SHA256 equality: video=%d audio=%d", len(before[0]), len(before[1]))
 	qualityCadence(t, qualityFrameTimes(t, ctx, s, remux), vfrTimes, "VFR remux")
 	qualityAudio(t, ctx, s, r.Output, 2)
+	decodePCM := func(path string) []byte {
+		return qualityCommand(t, ctx, s.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-threads", "1", "-i", path, "-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le", "-")
+	}
+	sourcePCM, remuxPCM := decodePCM(vfr), decodePCM(remux)
+	if len(sourcePCM) == 0 || !bytes.Equal(sourcePCM, remuxPCM) {
+		t.Fatalf("VFR remux decoded audio changed: source=%d output=%d bytes", len(sourcePCM), len(remuxPCM))
+	}
+	t.Logf("VFR remux exact decoded stereo PCM: %d samples/channel", len(sourcePCM)/4)
 
 	mixed := filepath.Join(dir, "mixed.mp4")
 	r, err = s.Export(ctx, ExportRequest{Output: mixed, Segments: []Segment{{Input: source}, {Input: vfr}}, Mode: ModeEncode, MaxOutputBytes: qualityFixtureLimit})
@@ -257,5 +297,181 @@ func TestMediaQualityMixedCadence(t *testing.T) {
 	if qualityDigest(t, source) != orig || qualityDigest(t, vfr) != origVFR {
 		t.Fatal("source content changed")
 	}
+	assertNoPartial(t, dir)
+}
+
+// Distinct, complete CFR sources with lossless, unprimed audio must still
+// support stream copy. Verify the real compressed packet sequence, decoded
+// 60 FPS timing and every decoded audio sample across the seam.
+func TestExportCopyConcatEvidenceNative(t *testing.T) {
+	s := testService(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	makeSource := func(name string, frequency int, hue int) string {
+		p := filepath.Join(dir, name+".mp4")
+		qualityCommand(t, ctx, s.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-n",
+			"-f", "lavfi", "-i", "testsrc2=size=160x90:rate=60:duration=1",
+			"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=%d:sample_rate=48000:duration=1", frequency),
+			"-filter_threads", "1", "-vf", fmt.Sprintf("hue=h=%d", hue), "-c:v", "libx264", "-preset", "veryfast",
+			"-threads:v", "1", "-pix_fmt", "yuv420p", "-c:a", "alac", "-ac", "2", "-threads:a", "1", p)
+		return p
+	}
+	a, b := makeSource("first", 440, 0), makeSource("second", 880, 90)
+	origA, origB := qualityDigest(t, a), qualityDigest(t, b)
+	out := filepath.Join(dir, "concat.mp4")
+	r, err := s.Concat(ctx, []string{a, b}, out, ModeCopy)
+	if err != nil || r.Reencoded || r.AudioMode != ModeCopy || r.Quality == nil || !r.Quality.PacketPTSVerified {
+		t.Fatalf("safe copy concat: %+v %v", r, err)
+	}
+	validationCheck(t, *r.Quality, "evidence.concat.packetSeams", QualityPreserved, false)
+	pa, pb, po := qualityPacketHashes(t, ctx, s, a), qualityPacketHashes(t, ctx, s, b), qualityPacketHashes(t, ctx, s, out)
+	for index, first := range pa {
+		want := append(append([]string(nil), first...), pb[index]...)
+		if !reflect.DeepEqual(want, po[index]) {
+			t.Fatalf("stream %d: ordered packet payload differs; want=%d got=%d", index, len(want), len(po[index]))
+		}
+	}
+	ta, tb, to := qualityFrameTimes(t, ctx, s, a), qualityFrameTimes(t, ctx, s, b), qualityFrameTimes(t, ctx, s, out)
+	if len(ta) != 60 || len(tb) != 60 || len(to) != 120 || math.Abs(to[60]-to[0]-1) > .001 {
+		t.Fatalf("60 FPS seam: first=%d second=%d output=%d", len(ta), len(tb), len(to))
+	}
+	qualityCadence(t, to[:60], ta, "copy concat first")
+	qualityCadence(t, to[60:], tb, "copy concat second")
+	pcm := func(p string) []byte {
+		return qualityCommand(t, ctx, s.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
+			"-threads", "1", "-i", p, "-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le", "-")
+	}
+	pcmA, pcmB, pcmOut := pcm(a), pcm(b), pcm(out)
+	if len(pcmA) != 48000*2*2 || len(pcmB) != len(pcmA) || !bytes.Equal(pcmOut, append(pcmA, pcmB...)) {
+		t.Fatalf("decoded audio sample continuity mismatch: %d %d %d bytes", len(pcmA), len(pcmB), len(pcmOut))
+	}
+	if qualityDigest(t, a) != origA || qualityDigest(t, b) != origB {
+		t.Fatal("copy concat changed source bytes")
+	}
+	t.Logf("copy concat: %d video frames, %d audio packets, %d decoded stereo samples per channel", len(to), len(po[1]), len(pcmOut)/4)
+	assertNoPartial(t, dir)
+}
+
+// This 120-second synthetic two-source fixture exercises the bounded streaming
+// proof with CFR, VFR, ALAC audio and mov_text subtitles. It never reads user
+// media; all inputs are generated from fixed lavfi sources and local SRT text.
+func TestMediaQualityLongStreamingConcat(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skipf("FFmpeg unavailable: %v", err)
+	}
+	s, err := New(Config{FFmpeg: ffmpeg, ProbeTimeout: 15 * time.Second, ProcessTimeout: 180 * time.Second, MaxConcurrent: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	makeSource := func(name string, frequency int, subtitle string, vfr bool) (string, time.Duration, time.Duration) {
+		t.Helper()
+		srt := filepath.Join(dir, name+".srt")
+		body := "1\n00:00:05,000 --> 00:00:10,000\n" + subtitle + " first\n\n" +
+			"2\n00:00:25,000 --> 00:00:30,000\n" + subtitle + " middle\n\n" +
+			"3\n00:00:55,000 --> 00:01:00,000\n" + subtitle + " final\n"
+		if err := os.WriteFile(srt, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, name+".mp4")
+		args := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-n", "-filter_threads", "1",
+			"-f", "lavfi", "-i", "testsrc2=size=160x90:rate=60:duration=60",
+			"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=%d:sample_rate=48000:duration=60", frequency),
+			"-i", srt, "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0"}
+		if vfr {
+			args = append(args, "-vf", "select='lt(n,1800)*not(mod(n,2))+gte(n,1800)*not(mod(n,3))'")
+		}
+		args = append(args, "-fps_mode:v", "vfr", "-enc_time_base:v", "1/60000",
+			"-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-threads:v", "1", "-pix_fmt", "yuv420p", "-g", "120",
+			"-c:a", "alac", "-ac", "2", "-threads:a", "1", "-c:s", "mov_text", "-t", "60", "-video_track_timescale", "60000", path)
+		_, wall, cpu := qualityCommandMeasured(t, ctx, s.ffmpeg, args...)
+		return path, wall, cpu
+	}
+	first, firstWall, firstCPU := makeSource("synthetic-cfr", 440, "source A", false)
+	second, secondWall, secondCPU := makeSource("synthetic-vfr", 880, "source B", true)
+	firstSHA, secondSHA := qualityDigest(t, first), qualityDigest(t, second)
+	a, err := s.Probe(ctx, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.Probe(ctx, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Streams) != 3 || len(b.Streams) != 3 || !copyCompatible(a, b) ||
+		!qualityLongPacketEligible(a) || !qualityLongPacketEligible(b) {
+		t.Fatalf("synthetic CFR/VFR stream inventory not copy compatible: A=%+v B=%+v", a.Streams, b.Streams)
+	}
+	if _, ok := qualityLongDecodeEligible(a); !ok {
+		t.Fatal("synthetic CFR fixture exceeds the declared long decode budget")
+	}
+	if _, ok := qualityLongDecodeEligible(b); !ok {
+		t.Fatal("synthetic VFR fixture exceeds the declared long decode budget")
+	}
+	output := filepath.Join(dir, "synthetic-long-concat.mp4")
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	report, err := s.Export(ctx, ExportRequest{
+		Output: output, Segments: []Segment{{Input: first}, {Input: second}},
+		Mode: ModeCopy, Threads: 1, MaxOutputBytes: 128 << 20,
+	})
+	exportWall := time.Since(start)
+	if err != nil {
+		t.Fatalf("120-second streaming copy concat: %+v %v", report, err)
+	}
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	if report.Mode != ModeCopy || report.Reencoded || report.UsedEncoder != "copy" ||
+		report.Quality == nil || report.Quality.Blocking || !report.Quality.PacketPTSVerified {
+		t.Fatalf("long streaming concat report: %+v", report)
+	}
+	validationCheck(t, *report.Quality, "evidence.concat.stream[0].packetSequence", QualityPreserved, false)
+	validationCheck(t, *report.Quality, "evidence.concat.stream[1].packetSequence", QualityPreserved, false)
+	validationCheck(t, *report.Quality, "evidence.concat.stream[2].packetSequence", QualityPreserved, false)
+	validationCheck(t, *report.Quality, "evidence.video.decodedFrameCount", QualityPreserved, false)
+	validationCheck(t, *report.Quality, "evidence.video.decodedFramePTS", QualityPreserved, false)
+	validationCheck(t, *report.Quality, "evidence.video.decodedCadence", QualityPreserved, false)
+	validationCheck(t, *report.Quality, "evidence.video.internalJoins", QualityPreserved, false)
+	outputSHA := qualityDigest(t, output)
+	if fmt.Sprintf("%x", outputSHA) != report.OutputSHA256 {
+		t.Fatalf("published output SHA mismatch: report=%s actual=%x", report.OutputSHA256, outputSHA)
+	}
+	firstFrames := qualityFrameTimes(t, ctx, s, first)
+	secondFrames := qualityFrameTimes(t, ctx, s, second)
+	outputFrames := qualityFrameTimes(t, ctx, s, output)
+	if len(firstFrames) < 3000 || len(secondFrames) < 1000 || len(outputFrames) != len(firstFrames)+len(secondFrames) {
+		t.Fatalf("long fixture decoded frame counts: CFR=%d VFR=%d output=%d", len(firstFrames), len(secondFrames), len(outputFrames))
+	}
+	qualityCadence(t, outputFrames[:len(firstFrames)], firstFrames, "long CFR segment")
+	qualityCadence(t, outputFrames[len(firstFrames):], secondFrames, "long VFR segment")
+	decodePCM := func(path string) ([]byte, time.Duration, time.Duration) {
+		return qualityCommandMeasured(t, ctx, s.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-threads", "1",
+			"-i", path, "-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le", "-")
+	}
+	pcmA, pcmAWall, pcmACPU := decodePCM(first)
+	pcmB, pcmBWall, pcmBCPU := decodePCM(second)
+	pcmOut, pcmOutWall, pcmOutCPU := decodePCM(output)
+	wantPCM := append(append([]byte(nil), pcmA...), pcmB...)
+	if len(pcmA) != 60*48000*2*2 || len(pcmB) != len(pcmA) || !bytes.Equal(pcmOut, wantPCM) {
+		t.Fatalf("long ALAC decoded sample continuity: A=%d B=%d output=%d", len(pcmA), len(pcmB), len(pcmOut))
+	}
+	if qualityDigest(t, first) != firstSHA || qualityDigest(t, second) != secondSHA {
+		t.Fatal("long synthetic source changed during copy concat")
+	}
+	info, err := os.Stat(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("synthetic provenance: lavfi testsrc2 160x90/60fps + sine 48kHz; CFR 60s and VFR 60s select(30s/30s: every 2nd/every 3rd frame); local SRT mov_text; ALAC stereo; all generated in %s", dir)
+	t.Logf("source SHA256: CFR=%x VFR=%x", firstSHA, secondSHA)
+	t.Logf("output SHA256=%s bytes=%d frames=%d (CFR=%d,VFR=%d) exact ALAC PCM=%d bytes", report.OutputSHA256, info.Size(), len(outputFrames), len(firstFrames), len(secondFrames), len(pcmOut))
+	t.Logf("wall: fixture CFR=%s VFR=%s export=%s PCM decode A/B/out=%s/%s/%s; child CPU: fixture CFR=%s VFR=%s PCM A/B/out=%s/%s/%s; Go heap sys before/after=%d/%d bytes, total alloc delta=%d bytes",
+		firstWall, secondWall, exportWall, pcmAWall, pcmBWall, pcmOutWall,
+		firstCPU, secondCPU, pcmACPU, pcmBCPU, pcmOutCPU, before.HeapSys, after.HeapSys, after.TotalAlloc-before.TotalAlloc)
 	assertNoPartial(t, dir)
 }

@@ -192,6 +192,10 @@ func TestThumbnailBytesSnapshotCannotBeChangedBeforeMutation(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			reads++
+			if strings.HasSuffix(r.URL.Path, "/channels") {
+				fmt.Fprintf(w, `{"items":[{"id":%q}]}`, ownedChannel)
+				return
+			}
 			fmt.Fprintf(w, `{"items":[{"id":%q,"snippet":{"channelId":%q}}]}`, ownedVideoID, ownedChannel)
 			return
 		}
@@ -216,10 +220,10 @@ func TestThumbnailBytesSnapshotCannotBeChangedBeforeMutation(t *testing.T) {
 	if err = c.SetThumbnailBytes(context.Background(), ownedVideoID, input); err != nil {
 		t.Fatal(err)
 	}
-	if reads != 1 || writes != 1 || tokenCalls != 2 {
+	if reads != 2 || writes != 1 || tokenCalls != 2 {
 		t.Fatal("unexpected thumbnail request flow")
 	}
-	if err = c.SetThumbnailBytes(context.Background(), ownedVideoID, make([]byte, MaxThumbnailSize+1)); err == nil || writes != 1 || reads != 1 {
+	if err = c.SetThumbnailBytes(context.Background(), ownedVideoID, make([]byte, MaxThumbnailSize+1)); err == nil || writes != 1 || reads != 2 {
 		t.Fatal("oversized byte snapshot reached provider")
 	}
 }

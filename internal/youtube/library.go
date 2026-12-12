@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -159,9 +160,10 @@ func (c *Client) OwnedPlaylists(ctx context.Context, channel, cursor string) (Pl
 	return out, nil
 }
 
-// AddOwnedPlaylistItem verifies both resources, then checks membership before
-// one POST. Ambiguous write failures are returned, never retried.
-func (c *Client) AddOwnedPlaylistItem(ctx context.Context, channel, playlist, video string) (already bool, err error) {
+// CheckOwnedPlaylistItem performs only reads. A positive result proves the
+// requested membership exists now; absence does not establish that an
+// earlier ambiguous insert never committed or can safely be repeated.
+func (c *Client) CheckOwnedPlaylistItem(ctx context.Context, channel, playlist, video string) (bool, error) {
 	if !playlistIDPattern.MatchString(playlist) || !videoIDPattern.MatchString(video) {
 		return false, ErrProtocol
 	}
@@ -191,23 +193,43 @@ func (c *Client) AddOwnedPlaylistItem(ctx context.Context, channel, playlist, vi
 	var found struct {
 		Items []struct {
 			ID      string `json:"id"`
+			Snippet struct {
+				PlaylistID string `json:"playlistId"`
+				ResourceID struct {
+					Kind    string `json:"kind"`
+					VideoID string `json:"videoId"`
+				} `json:"resourceId"`
+			} `json:"snippet"`
 			Content struct {
 				VideoID string `json:"videoId"`
 			} `json:"contentDetails"`
 		} `json:"items"`
 		Next string `json:"nextPageToken"`
 	}
-	if e = c.getJSON(ctx, "/playlistItems", url.Values{"part": {"contentDetails"}, "playlistId": {playlist}, "videoId": {video}, "maxResults": {"1"}}, &found); e != nil {
+	if e = c.getJSON(ctx, "/playlistItems", url.Values{"part": {"snippet,contentDetails"}, "playlistId": {playlist}, "videoId": {video}, "maxResults": {"1"}}, &found); e != nil {
 		return false, e
 	}
 	if len(found.Items) > 0 {
-		if len(found.Items) != 1 || found.Items[0].Content.VideoID != video {
+		if len(found.Items) != 1 || !playlistIDPattern.MatchString(found.Items[0].ID) ||
+			found.Items[0].Content.VideoID != video || found.Items[0].Snippet.PlaylistID != playlist ||
+			found.Items[0].Snippet.ResourceID.Kind != "youtube#video" || found.Items[0].Snippet.ResourceID.VideoID != video ||
+			!validPage(found.Next) {
 			return false, ErrProtocol
 		}
 		return true, nil
 	}
 	if found.Next != "" {
 		return false, ErrProtocol
+	}
+	return false, nil
+}
+
+// AddOwnedPlaylistItem verifies both resources, then checks membership before
+// one POST. Ambiguous write failures are returned, never retried.
+func (c *Client) AddOwnedPlaylistItem(ctx context.Context, channel, playlist, video string) (already bool, err error) {
+	already, e := c.CheckOwnedPlaylistItem(ctx, channel, playlist, video)
+	if e != nil || already {
+		return already, e
 	}
 	body, _ := json.Marshal(map[string]any{"snippet": map[string]any{"playlistId": playlist, "resourceId": map[string]string{"kind": "youtube#video", "videoId": video}}})
 	r, e := c.request(ctx, http.MethodPost, endpoint(c.base, "/playlistItems", url.Values{"part": {"snippet"}}), bytes.NewReader(body), int64(len(body)), map[string]string{"Content-Type": "application/json"})
@@ -227,7 +249,7 @@ func (c *Client) AddOwnedPlaylistItem(ctx context.Context, channel, playlist, vi
 		} `json:"snippet"`
 	}
 	if e = decode(r, &created); e != nil || created.ID == "" || created.Snippet.Playlist != playlist || created.Snippet.Resource.Video != video {
-		return false, ErrProtocol
+		return false, errors.Join(ErrMutationUnconfirmed, ErrProtocol)
 	}
 	return false, nil
 }

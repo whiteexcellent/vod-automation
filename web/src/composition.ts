@@ -1,3 +1,6 @@
+import type {Asset} from './api.ts'
+import {eligibleMediaAssets} from './multitrack.ts'
+
 export type Layer = {kind:'text'|'image';startMS:number;endMS:number;x:number;y:number;width?:number;height?:number;text?:string;color?:string;fontSize?:number;assetId?:string}
 export type CompositionClip = {assetId:string;startMS:number;endMS:number}
 export const MAX_COMPOSITION_CLIPS=8
@@ -11,6 +14,40 @@ export interface CompositionDocument {
 export const blankClip=(assetId=''):CompositionClip=>({assetId,startMS:0,endMS:1000})
 export const blankComposition=():CompositionDocument=>({version:1,clips:[blankClip()],layers:[],originalVolumePermille:1000,fadeInMS:0,fadeOutMS:0})
 export const cloneComposition=(d:CompositionDocument):CompositionDocument=>JSON.parse(JSON.stringify(d))
+export type CompositionMediaTarget={kind:'video'|'image';index:number}|{kind:'audio'}
+// Share the exact same catalog eligibility rules as the multitrack editor.
+// Rebinding changes only the reference, never a timeline/source range or gain.
+export function rebindCompositionMedia(d:CompositionDocument,target:CompositionMediaTarget,assetId:string,assets:readonly Asset[]):CompositionDocument|null {
+ if(!eligibleMediaAssets(assets,target.kind).some(a=>a.id===assetId))return null
+ const next=cloneComposition(d)
+ if(target.kind==='audio'){
+  if(!next.soundtrack||next.soundtrack.assetId===assetId)return null
+  next.soundtrack.assetId=assetId
+ }else{
+  if(!Number.isSafeInteger(target.index)||target.index<0)return null
+  const item=target.kind==='video'?next.clips[target.index]:next.layers[target.index]
+  if(!item||target.kind==='image'&&(!('kind' in item)||item.kind!=='image')||item.assetId===assetId)return null
+  item.assetId=assetId
+ }
+ return next
+}
+// Catalog proof is a client-side identity fence, not a file integrity check.
+export function compositionMediaProof(dataId:string,asset:Asset|undefined):string {
+ return dataId&&asset?JSON.stringify([dataId,asset.id,asset.sha256,asset.bytes,asset.role??null]):''
+}
+export function compositionSequenceProof(dataId:string,d:CompositionDocument,assets:readonly Asset[]):string {
+ if(!dataId||!d.clips.length)return ''
+ const videos=eligibleMediaAssets(assets,'video')
+ const pins=d.clips.map(c=>compositionMediaProof(dataId,videos.find(a=>a.id===c.assetId)))
+ return pins.every(Boolean)?JSON.stringify([d.clips,pins]):''
+}
+// Browser events are approximate observations; an early ended event cannot
+// silently count a missing tail as played or advance to the next clip.
+export function compositionPreviewBoundary(c:CompositionClip,sourceMS:number,ended=false):'continue'|'complete'|'incomplete' {
+ if(!Number.isFinite(sourceMS))return ended?'incomplete':'continue'
+ if(sourceMS>=c.endMS)return 'complete'
+ return ended?'incomplete':'continue'
+}
 export const compositionDuration=(d:CompositionDocument)=>d.clips.reduce((sum,c)=>sum+c.endMS-c.startMS,0)
 export const clipOffset=(d:CompositionDocument,i:number)=>d.clips.slice(0,i).reduce((sum,c)=>sum+c.endMS-c.startMS,0)
 export function compositionTimeAt(d:CompositionDocument,i:number,sourceMS:number):number|null {

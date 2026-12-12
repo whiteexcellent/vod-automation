@@ -5,22 +5,35 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
 )
 
 type Channel struct {
-	ID        string    `json:"id"`
-	Platform  string    `json:"platform"`
-	Slug      string    `json:"slug"`
-	CreatedAt time.Time `json:"created_at"`
+	ID            string     `json:"id"`
+	Platform      string     `json:"platform"`
+	Slug          string     `json:"slug"`
+	CreatedAt     time.Time  `json:"created_at"`
+	BroadcasterID string     `json:"broadcaster_id,omitempty"`
+	ProviderSlug  string     `json:"provider_slug,omitempty"`
+	LastChecked   *time.Time `json:"last_checked,omitempty"`
+	Enabled       bool       `json:"enabled"`
+	CollectChat   bool       `json:"collect_chat"`
 }
 
 var slugPattern = regexp.MustCompile(`^[a-z0-9_][a-z0-9_-]{0,24}$`)
 
 func (s *Store) CreateChannel(ctx context.Context, platform, slug string) (Channel, error) {
 	slug = strings.ToLower(strings.TrimSpace(slug))
+	if strings.HasPrefix(slug, "https://") || strings.HasPrefix(slug, "http://") {
+		u, err := url.Parse(slug)
+		if err != nil || (u.Host != "kick.com" && u.Host != "www.kick.com") || u.User != nil || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return Channel{}, ErrInvalid
+		}
+		slug = strings.TrimSuffix(strings.TrimPrefix(u.Path, "/"), "/")
+	}
 	if platform != "kick" || !slugPattern.MatchString(slug) {
 		return Channel{}, ErrInvalid
 	}
@@ -32,14 +45,32 @@ func (s *Store) CreateChannel(ctx context.Context, platform, slug string) (Chann
 	if err != nil {
 		return Channel{}, err
 	}
-	return scanChannel(s.db.QueryRowContext(ctx, "SELECT id,platform,slug,created_ms FROM channels WHERE platform=? AND slug=?", platform, slug))
+	return s.RegisteredChannel(ctx, platform, slug)
+}
+
+const channelSelect = `SELECT c.id,c.platform,c.slug,c.created_ms,COALESCE(t.broadcaster_id,''),COALESCE(t.provider_slug,''),COALESCE(t.checked_ms,0),COALESCE(t.enabled,1),COALESCE(t.collect_chat,1)
+ FROM channels c LEFT JOIN kick_channel_tracking t ON t.channel_id=c.id`
+
+func (s *Store) RegisteredChannel(ctx context.Context, platform, slug string) (Channel, error) {
+	return scanChannel(s.db.QueryRowContext(ctx, channelSelect+" WHERE c.platform=? AND c.slug=?", platform, slug))
+}
+
+func (s *Store) RegisteredKickChannelByID(ctx context.Context, id string) (Channel, error) {
+	if !validChannelID(id) {
+		return Channel{}, ErrInvalid
+	}
+	return scanChannel(s.db.QueryRowContext(ctx, channelSelect+" WHERE c.platform='kick' AND c.id=?", id))
 }
 
 func scanChannel(row scanner) (Channel, error) {
 	var c Channel
-	var ms int64
-	err := row.Scan(&c.ID, &c.Platform, &c.Slug, &ms)
+	var ms, checked int64
+	err := row.Scan(&c.ID, &c.Platform, &c.Slug, &ms, &c.BroadcasterID, &c.ProviderSlug, &checked, &c.Enabled, &c.CollectChat)
 	c.CreatedAt = time.UnixMilli(ms).UTC()
+	if checked != 0 {
+		at := time.UnixMilli(checked).UTC()
+		c.LastChecked = &at
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -47,7 +78,17 @@ func scanChannel(row scanner) (Channel, error) {
 }
 
 func (s *Store) Channels(ctx context.Context) ([]Channel, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id,platform,slug,created_ms FROM channels ORDER BY platform,slug LIMIT 200")
+	return s.channelRows(ctx, channelSelect+" ORDER BY c.platform,c.slug LIMIT 200")
+}
+
+// ActiveKickChannels pages by immutable registration ID, independently of the
+// UI's 200-channel listing and any name changes during a sweep.
+func (s *Store) ActiveKickChannels(ctx context.Context, after string) ([]Channel, error) {
+	return s.channelRows(ctx, channelSelect+" WHERE c.platform='kick' AND COALESCE(t.enabled,1)=1 AND c.id>? ORDER BY c.id LIMIT 50", after)
+}
+
+func (s *Store) channelRows(ctx context.Context, query string, args ...any) ([]Channel, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

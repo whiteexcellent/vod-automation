@@ -241,15 +241,62 @@ func TestSyntheticMediaWorkflow(t *testing.T) {
 		t.Fatalf("over-limit output visible: %v", err)
 	}
 	concat := filepath.Join(dir, "concat.mp4")
+	// Independent AAC files contain encoder priming. Verify that the
+	// overlapping compressed timestamps are rejected in explicit Copy.
 	r, err = s.Concat(ctx, []string{input, input}, concat, ModeCopy)
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, ErrCopyConcatUnsafe) || !errors.Is(err, errCopyConcatAACSeam) ||
+		!strings.Contains(err.Error(), "explicit encode") || r.Mode != ModeCopy ||
+		r.Reencoded || r.UsedEncoder != "" || r.Quality == nil || !r.Quality.Blocking {
+		t.Fatalf("unsafe AAC copy concat: %+v %v", r, err)
 	}
-	if r.Reencoded {
-		t.Fatal("copy concat reencoded")
+	t.Logf("measured AAC copy refusal: %v", err)
+	if _, err := os.Stat(concat); !os.IsNotExist(err) {
+		t.Fatalf("unsafe AAC concat published: %v", err)
 	}
-	// AAC priming and container timebase rounding can introduce a tiny gap.
-	checkMedia(t, r.Output, 4)
+	assertNoPartial(t, dir)
+	// Auto may select a fresh encode only after conclusive bounded seam
+	// evidence. Explicit Encode remains an independently tested route.
+	sourceTimes := qualityFrameTimes(t, ctx, s, input)
+	for _, tc := range []struct {
+		mode         Mode
+		path, reason string
+	}{
+		{ModeAuto, concat, "aac_concat_packet_seam"},
+		{ModeEncode, filepath.Join(dir, "concat-explicit.mp4"), "explicit_encode"},
+	} {
+		r, err = s.Concat(ctx, []string{input, input}, tc.path, tc.mode)
+		if err != nil || !r.Reencoded || r.Mode != ModeEncode || r.AudioMode != ModeEncode ||
+			r.Reason != tc.reason || r.RequestedEncoder != "libx264" || r.UsedEncoder != "libx264" ||
+			r.FallbackReason != "" || r.Quality == nil || r.Quality.Blocking {
+			t.Fatalf("AAC concat %s: %+v %v", tc.mode, r, err)
+		}
+		if tc.mode == ModeAuto {
+			validationCheck(t, *r.Quality, "evidence.concat.copyDecision", QualityTransformed, false)
+		}
+		checkMedia(t, r.Output, 4)
+		concatTimes := qualityFrameTimes(t, ctx, s, tc.path)
+		if len(sourceTimes) != 120 || len(concatTimes) != 240 {
+			t.Fatalf("AAC encode video frame counts: source=%d output=%d", len(sourceTimes), len(concatTimes))
+		}
+		qualityCadence(t, concatTimes[:120], sourceTimes, string(tc.mode)+" AAC first segment")
+		qualityCadence(t, concatTimes[120:], sourceTimes, string(tc.mode)+" AAC second segment")
+		if join := concatTimes[120] - concatTimes[0]; join < 1.999 || join > 2.001 {
+			t.Fatalf("AAC encode seam: %.9fs", join)
+		}
+		a, _ := r.Output.Audio()
+		if a.SampleRate != 48000 || a.Channels != 1 || a.Codec != "aac" || a.DurationSeconds < 3.98 || a.DurationSeconds > 4.03 {
+			t.Fatalf("AAC encode audio: %+v", a)
+		}
+		pcm := qualityCommand(t, ctx, s.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-threads", "1", "-i", tc.path, "-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le", "-")
+		samples := len(pcm) / 2
+		if len(pcm)%2 != 0 || samples < 192000-1024 || samples > 192000+1024 {
+			t.Fatalf("AAC encode decoded samples: %d", samples)
+		}
+		if bytes.Equal(pcm[190000:194000], make([]byte, 4000)) {
+			t.Fatal("AAC encode produced silence across the join")
+		}
+		t.Logf("%s AAC encode: %d decoded frames, %d decoded mono samples, reason=%s", tc.mode, len(concatTimes), samples, r.Reason)
+	}
 	edited := filepath.Join(dir, "edited.mp4")
 	r, err = s.Export(ctx, ExportRequest{Output: edited, Segments: []Segment{
 		{Input: input, Start: 250 * time.Millisecond, End: 750 * time.Millisecond},

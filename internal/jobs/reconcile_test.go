@@ -130,7 +130,7 @@ func TestReconcileDownloadedAssetRequiresExactVerifiedAssetAndNoCancel(t *testin
 	}
 
 	// A user cancellation wins over local-file reconciliation.
-	job2, _, err := s.Create(ctx, Request{Kind: "media_download", Key: "reconcile-download-cancel-test", Payload: payload})
+	job2, _, err := s.Create(ctx, Request{Kind: "media_download", Key: "reconcile-download-cancel-test", Payload: json.RawMessage(`{"url":"https://media.example.test/other.mp4","name":"vod.mp4"}`)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,11 +19,12 @@ import (
 )
 
 const (
-	pageSize     = 64
-	padding      = 4
-	maxTextRunes = 512
-	maxRangeMS   = int64(99 * time.Hour / time.Millisecond)
-	maxOffsetMS  = int64(24 * time.Hour / time.Millisecond)
+	pageSize          = 64
+	padding           = 4
+	maxTextRunes      = 512
+	maxRangeMS        = int64(99 * time.Hour / time.Millisecond)
+	maxOffsetMS       = int64(24 * time.Hour / time.Millisecond)
+	maxRenderMessages = 500_000
 )
 
 var ErrInvalid = errors.New("invalid chat overlay")
@@ -33,6 +34,10 @@ var channelPattern = regexp.MustCompile("^[a-z0-9_][a-z0-9_-]{0,24}$")
 // (UTC timestamp in milliseconds, message ID) and use an exclusive cursor.
 type RangeSource interface {
 	Range(context.Context, string, time.Time, time.Time, chat.Cursor, int) ([]chat.Positioned, *chat.Cursor, error)
+}
+
+type FilteredRangeSource interface {
+	RangeFiltered(context.Context, string, time.Time, time.Time, chat.Cursor, int, chat.Filter) ([]chat.Positioned, *chat.Cursor, error)
 }
 
 var _ RangeSource = (*chat.Store)(nil)
@@ -58,6 +63,8 @@ type Template struct {
 	FontFamily        string `json:"font_family,omitempty"`
 	RowSpacing        int    `json:"row_spacing,omitempty"`
 	FadeMS            int64  `json:"fade_ms,omitempty"`
+	HideBadges        bool   `json:"hide_badges,omitempty"`
+	HideEmotes        bool   `json:"hide_emotes,omitempty"`
 }
 
 // Stats counts archived messages, not inferred coverage. On a successful
@@ -70,6 +77,10 @@ type Stats struct {
 	Skipped       int64 `json:"skipped"`
 	Replaced      int64 `json:"replaced"`
 	TextTruncated int64 `json:"text_truncated"`
+	// Text annotations queued, not graphical assets or proof that every
+	// label is visible (a later burst can evict or clip its row).
+	BadgeLabels int64 `json:"badge_labels"`
+	EmoteLabels int64 `json:"emote_labels"`
 }
 
 func validCanvas(w, h int) bool {
@@ -239,6 +250,8 @@ type slot struct {
 	start, end int64
 	sequence   int64
 	text       string
+	messageID  string
+	graphics   []GraphicToken
 }
 
 func (l layout) rowTop(i int) int {
@@ -261,19 +274,37 @@ func cursorGreater(a, b chat.Cursor) bool {
 // archive page, MaxLines slots and the writer buffer. No paths are accepted.
 // A writer/source error or cancellation leaves partial output; discard it.
 func Render(ctx context.Context, w io.Writer, store RangeSource, channel string, start, end time.Time, template Template) (Stats, error) {
+	// Preserve the original API's millisecond normalization.
+	if start.IsZero() || end.IsZero() {
+		return Stats{}, ErrInvalid
+	}
+	start, end = time.UnixMilli(start.UnixMilli()).UTC(), time.UnixMilli(end.UnixMilli()).UTC()
+	return RenderMapped(ctx, w, store, channel, TimelineMapping{ArchiveStart: start, ArchiveEnd: end, TimelineDurationMS: end.UnixMilli() - start.UnixMilli()}, template, chat.Filter{})
+}
+
+// RenderMapped writes local ASS for an explicitly mapped, unit-speed
+// archive interval. Panel and text are clipped to the selected clip; no
+// implicit history, gap filling, source stretching or adjacent-clip bleed.
+func RenderMapped(ctx context.Context, w io.Writer, store RangeSource, channel string, mapping TimelineMapping, template Template, filter chat.Filter) (Stats, error) {
 	var stats Stats
 	l, err := template.validate()
 	channel = strings.ToLower(channel)
+	start, end := mapping.ArchiveStart, mapping.ArchiveEnd
 	if err != nil || w == nil || store == nil || !channelPattern.MatchString(channel) ||
-		start.IsZero() || end.IsZero() || start.UTC().Year() < 2000 || start.UTC().Year() > 2100 ||
-		end.UTC().Year() < 2000 || end.UTC().Year() > 2101 {
+		mapping.Validate() != nil || mapping.TimelineDurationMS > maxRangeMS || filter.Validate() != nil {
 		return stats, ErrInvalid
+	}
+	var filtered FilteredRangeSource
+	if filter != (chat.Filter{}) {
+		var ok bool
+		filtered, ok = store.(FilteredRangeSource)
+		if !ok {
+			return stats, ErrInvalid
+		}
 	}
 	startMS, endMS := start.UnixMilli(), end.UnixMilli()
 	duration := endMS - startMS
-	if duration < 10 || duration > maxRangeMS {
-		return stats, ErrInvalid
-	}
+	clipStart, clipEnd := mapping.TimelineStartMS, mapping.TimelineStartMS+duration
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
@@ -285,7 +316,7 @@ func Render(ctx context.Context, w io.Writer, store RangeSource, channel string,
 	}
 	if !l.transparent {
 		panel := fmt.Sprintf("{\\an7\\pos(%d,%d)\\p1}m 0 0 l %d 0 %d %d 0 %d 0 0{\\p0}", l.left, l.top, template.Width, template.Width, template.Height, template.Height)
-		if err = dialogue(bw, 0, 0, duration/10, "Panel", panel); err != nil {
+		if err = dialogue(bw, 0, (clipStart+9)/10, clipEnd/10, "Panel", panel); err != nil {
 			return stats, err
 		}
 	}
@@ -318,7 +349,14 @@ func Render(ctx context.Context, w io.Writer, store RangeSource, channel string,
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		items, next, err := store.Range(ctx, channel, start, end, cursor, pageSize)
+		var items []chat.Positioned
+		var next *chat.Cursor
+		var err error
+		if filtered != nil {
+			items, next, err = filtered.RangeFiltered(ctx, channel, start, end, cursor, pageSize, filter)
+		} else {
+			items, next, err = store.Range(ctx, channel, start, end, cursor, pageSize)
+		}
 		if err != nil {
 			return stats, err
 		}
@@ -332,17 +370,20 @@ func Render(ctx context.Context, w io.Writer, store RangeSource, channel string,
 			}
 			ms := m.Timestamp.UnixMilli()
 			key := chat.Cursor{TimestampMS: ms, ID: m.ID}
-			if m.Channel != channel || m.ID == "" || ms < startMS || ms >= endMS || !cursorGreater(key, last) {
+			if m.Channel != channel || m.ID == "" || ms < startMS || ms >= endMS || !cursorGreater(key, last) || !filter.Matches(m.Message) {
 				return stats, fmt.Errorf("%w: unordered or out-of-range archive page", ErrInvalid)
 			}
 			last = key
 			stats.Seen++
-			rawStart := ms - startMS + template.TimestampOffsetMS
+			if stats.Seen > maxRenderMessages {
+				return stats, fmt.Errorf("%w: chat message limit exceeded; select a shorter range", ErrInvalid)
+			}
+			rawStart := clipStart + ms - startMS + template.TimestampOffsetMS
 			rawEnd := rawStart + template.MessageDurationMS
 			// Ceil nonnegative start, floor end. Cropping prevents overflow
 			// into the preceding or following clip.
-			from := (max(0, rawStart) + 9) / 10
-			to := min(duration, rawEnd) / 10
+			from := (max(clipStart, rawStart) + 9) / 10
+			to := min(clipEnd, rawEnd) / 10
 			if to <= from {
 				stats.Skipped++
 				continue
@@ -372,10 +413,9 @@ func Render(ctx context.Context, w io.Writer, store RangeSource, channel string,
 					return stats, err
 				}
 			}
-			raw := m.Content
-			if m.Username != "" {
-				raw = m.Username + ": " + raw
-			}
+			raw, badges, emotes := messageText(m.Message, template)
+			stats.BadgeLabels += int64(badges)
+			stats.EmoteLabels += int64(emotes)
 			plain, truncated := literalText(raw)
 			if truncated {
 				stats.TextTruncated++

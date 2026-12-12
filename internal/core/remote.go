@@ -15,7 +15,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/whiteexcellent/vod-automation/internal/assets"
 	"github.com/whiteexcellent/vod-automation/internal/jobs"
+	"github.com/whiteexcellent/vod-automation/internal/media"
 	"github.com/whiteexcellent/vod-automation/internal/oauth"
 	"github.com/whiteexcellent/vod-automation/internal/remote"
 	"github.com/whiteexcellent/vod-automation/internal/securestore"
@@ -34,11 +36,12 @@ func remotePayload(kind string, raw json.RawMessage) (json.RawMessage, error) {
 		}
 		return json.Marshal(p)
 	case "media_download", "media_hls_download":
-		var p struct {
-			downloadPayload
-			Authorized bool `json:"authorized"`
-		}
+		var p remoteDownloadPayload
 		if strictJSON(raw, &p) != nil || !p.Authorized {
+			return nil, jobs.ErrInvalid
+		}
+		if (p.Resumable && (p.ResumableMaxBytes <= 0 || p.ResumableMaxBytes > remote.MaxResumableFileBytes)) ||
+			(!p.Resumable && p.ResumableMaxBytes != 0) {
 			return nil, jobs.ErrInvalid
 		}
 		validate := validateDownload
@@ -64,6 +67,14 @@ func remoteFailure(s *Server, w http.ResponseWriter, err error) {
 	s.failure(w, err)
 }
 func (s *Server) registerRemote(mux *http.ServeMux) {
+	if s.Store != nil {
+		if s.Remote != nil {
+			s.Remote.SetTransferAdmission(s.Store.CheckUnaccountedTransfer)
+		}
+		if s.Agent != nil {
+			s.Agent.SetTransferAdmission(s.Store.CheckUnaccountedTransfer)
+		}
+	}
 	if s.Remote != nil {
 		mux.HandleFunc("GET /api/v1/remote/devices", func(w http.ResponseWriter, r *http.Request) {
 			v, e := s.Remote.ListDevices(r.Context(), r.URL.Query().Get("scope"), 100)
@@ -105,10 +116,11 @@ func (s *Server) registerRemote(mux *http.ServeMux) {
 		})
 		mux.HandleFunc("POST /api/v1/remote/jobs", func(w http.ResponseWriter, r *http.Request) {
 			var p struct {
-				Scope   string          `json:"scope"`
-				Kind    string          `json:"kind"`
-				Key     string          `json:"key"`
-				Payload json.RawMessage `json:"payload"`
+				Scope     string          `json:"scope"`
+				Kind      string          `json:"kind"`
+				Key       string          `json:"key"`
+				Payload   json.RawMessage `json:"payload"`
+				Resumable bool            `json:"resumable,omitempty"`
 			}
 			if e := readJSON(w, r, &p); e != nil {
 				s.failure(w, e)
@@ -119,7 +131,7 @@ func (s *Server) registerRemote(mux *http.ServeMux) {
 				s.failure(w, e)
 				return
 			}
-			j, e := s.Remote.Enqueue(r.Context(), p.Scope, p.Kind, p.Key, payload)
+			j, e := s.enqueueRemote(r.Context(), p.Scope, p.Kind, p.Key, payload, p.Resumable)
 			if e != nil {
 				remoteFailure(s, w, e)
 				return
@@ -137,7 +149,69 @@ func (s *Server) registerRemote(mux *http.ServeMux) {
 	}
 	if s.Agent != nil {
 		mux.HandleFunc("GET /api/v1/remote/agent", func(w http.ResponseWriter, r *http.Request) { jsonResponse(w, 200, s.Agent.Status()) })
+		mux.HandleFunc("GET /api/v1/remote/agent/recovery", func(w http.ResponseWriter, r *http.Request) {
+			// Inspection may hash retained multi-hour local spools. Enforce
+			// the same bounded lifetime as other local publication checks.
+			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+			defer cancel()
+			statuses, err := s.Agent.RecoveryStatuses(ctx)
+			if err != nil {
+				s.failure(w, err)
+				return
+			}
+			jsonResponse(w, http.StatusOK, map[string]any{
+				"capability": AgentRecoveryCapability,
+				"agent":      s.Agent.Status(),
+				"jobs":       statuses,
+			})
+		})
+		mux.HandleFunc("GET /api/v1/remote/agent/recovery-page", func(w http.ResponseWriter, r *http.Request) {
+			query := r.URL.Query()
+			if len(query) > 1 || (len(query) == 1 && len(query["cursor"]) != 1) {
+				s.failure(w, jobs.ErrInvalid)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			defer cancel()
+			page, err := s.Agent.RecoveryStatusPage(ctx, query.Get("cursor"))
+			if err != nil {
+				s.failure(w, err)
+				return
+			}
+			jsonResponse(w, http.StatusOK, map[string]any{"capability": AgentRecoveryCapability, "agent": s.Agent.Status(), "jobs": page.Jobs, "next_cursor": page.NextCursor, "complete": page.Complete, "advisory": page.Advisory})
+		})
+		mux.HandleFunc("GET /api/v1/remote/agent/{id}/recovery", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.RawQuery != "" || r.URL.ForceQuery {
+				s.failure(w, jobs.ErrInvalid)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+			defer cancel()
+			status, err := s.Agent.RecoveryStatus(ctx, r.PathValue("id"))
+			if err != nil {
+				s.failure(w, err)
+				return
+			}
+			jsonResponse(w, http.StatusOK, map[string]any{"capability": AgentRecoveryCapability, "agent": s.Agent.Status(), "job": status})
+		})
+		mux.HandleFunc("POST /api/v1/remote/agent/{id}/recover", func(w http.ResponseWriter, r *http.Request) {
+			var p struct{}
+			if err := readJSON(w, r, &p); err != nil {
+				s.failure(w, err)
+				return
+			}
+			if err := s.Agent.StartRecovery(r.PathValue("id")); err != nil {
+				s.failure(w, err)
+				return
+			}
+			jsonResponse(w, http.StatusAccepted, map[string]any{
+				"capability":       AgentRecoveryCapability,
+				"recovery_started": true,
+				"job_id":           r.PathValue("id"),
+			})
+		})
 	}
+	s.registerRemoteResumable(mux)
 }
 
 // Agent credentials are bound to the explicit coordinator origin, not to an
@@ -231,8 +305,65 @@ type Agent struct {
 	Handlers    map[string]jobs.Handler
 	Validate    func(context.Context, jobs.Request) error
 	Paused      func(context.Context) (bool, error)
-	mu          sync.Mutex
-	status      AgentStatus
+	// Both are configured only for the explicit resumable agent opt-in.
+	ResumableLibrary  *assets.Library
+	ResumableProbe    func(context.Context, string) (media.MediaInfo, error)
+	admissionMu       sync.RWMutex
+	transferAdmission func(context.Context) error
+	mu                sync.Mutex
+	status            AgentStatus
+	transferResume    chan struct{}
+	// Optional shorter continuation window for deterministic local tests.
+	transferResumeWait time.Duration
+	// Optional deterministic fault injection at the sealed journal write boundary.
+	sealRecoveryWriteFault func(string) error
+	recoveryInventoryMu    sync.Mutex
+	recoveryInventory      *agentRecoveryInventoryCursor
+	runContext             context.Context
+	claiming               bool
+	recoveryJobID          string
+}
+
+func (a *Agent) SetTransferAdmission(check func(context.Context) error) {
+	if a == nil {
+		return
+	}
+	a.admissionMu.Lock()
+	a.transferAdmission = check
+	a.admissionMu.Unlock()
+}
+
+func (a *Agent) transferAdmissionDenied(ctx context.Context) bool {
+	return a.transferAdmissionCheck(ctx) != nil
+}
+
+func (a *Agent) transferAdmissionCheck(ctx context.Context) error {
+	if a == nil || ctx == nil {
+		return jobs.ErrInvalid
+	}
+	a.admissionMu.RLock()
+	check := a.transferAdmission
+	a.admissionMu.RUnlock()
+	if check == nil {
+		return nil
+	}
+	return check(ctx)
+}
+
+// Non-resumable remote downloads have no durable per-job transfer ledger, so
+// they require an explicitly installed local unaccounted-transfer policy.
+// Preserve the existing resumable agent contract separately.
+func (a *Agent) remoteDownloadAdmissionCheck(ctx context.Context) error {
+	if a == nil || ctx == nil {
+		return jobs.ErrInvalid
+	}
+	a.admissionMu.RLock()
+	check := a.transferAdmission
+	a.admissionMu.RUnlock()
+	if check == nil {
+		return jobs.ErrResourceBudgetInactive
+	}
+	return check(ctx)
 }
 
 func OpenAgent(ctx context.Context, client *remote.Client, root, key, origin string, handlers map[string]jobs.Handler, validate func(context.Context, jobs.Request) error) (*Agent, error) {
@@ -265,8 +396,44 @@ func (a *Agent) set(state, id string, progress int, contact bool) {
 		a.status.LastContactMS = time.Now().UnixMilli()
 	}
 }
+
+// An empty claim, or a busy response from the still-live abandoned lease,
+// is not evidence that an uncertain transfer or Finish has been resolved.
+// Clear claiming and publish status atomically so a concurrent explicit
+// recovery request cannot be overwritten by the claim loop.
+func (a *Agent) completeClaimWithoutLease(state string, contact, preserveUncertain bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.status.DeviceID = a.Credentials.Device.ID
+	a.status.Scope = a.Credentials.Device.Scope
+	if !preserveUncertain || (a.status.State != "recovery_uncertain" &&
+		a.status.State != "finish_uncertain" && a.status.State != "finished_receipt_pending") {
+		a.status.State = state
+		a.status.JobID = ""
+		a.status.Progress = 0
+	}
+	if contact {
+		a.status.LastContactMS = time.Now().UnixMilli()
+	}
+	a.claiming = false
+}
+
 func (a *Agent) Run(ctx context.Context) {
-	defer a.set("stopped", "", 0, false)
+	a.mu.Lock()
+	if a.runContext != nil {
+		a.mu.Unlock()
+		return
+	}
+	a.runContext = ctx
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.runContext = nil
+		a.recoveryJobID = ""
+		a.claiming = false
+		a.mu.Unlock()
+		a.set("stopped", "", 0, false)
+	}()
 	for ctx.Err() == nil {
 		if a.Paused != nil {
 			p, e := a.Paused(ctx)
@@ -282,17 +449,44 @@ func (a *Agent) Run(ctx context.Context) {
 		if e != nil {
 			return
 		}
-		start := time.Now()
-		c, cancel := context.WithTimeout(ctx, 10*time.Second)
-		l, e := a.Client.Claim(c, a.Credentials.Bearer, remote.ClaimRequest{AttemptID: attempt})
-		cancel()
-		if e != nil {
-			if errors.Is(e, remote.ErrUnauthorized) {
-				a.set("revoked", "", 0, false)
+		a.mu.Lock()
+		recoveryID := a.recoveryJobID
+		if recoveryID == "" {
+			a.claiming = true
+		}
+		a.mu.Unlock()
+		if recoveryID != "" {
+			_, err := a.RecoverResumableJob(ctx, recoveryID)
+			a.mu.Lock()
+			a.recoveryJobID = ""
+			if err != nil && a.status.JobID == recoveryID && a.status.State != "revoked" &&
+				a.status.State != "recovery_uncertain" && a.status.State != "finish_uncertain" &&
+				a.status.State != "finished_receipt_pending" {
+				a.status.State = "recovery_review"
+			}
+			a.mu.Unlock()
+			if errors.Is(err, remote.ErrUnauthorized) {
 				<-ctx.Done()
 				return
 			}
-			a.set("offline_or_uncertain", "", 0, false)
+			if !agentWait(ctx, 5*time.Second) {
+				return
+			}
+			continue
+		}
+		start := time.Now()
+		c, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_, canTransfer := a.Client.(remoteResumableTransport)
+		l, e := a.Client.Claim(c, a.Credentials.Bearer, remote.ClaimRequest{AttemptID: attempt, Resumable: canTransfer && a.ResumableLibrary != nil && a.ResumableProbe != nil})
+		cancel()
+		if e != nil {
+			if errors.Is(e, remote.ErrUnauthorized) {
+				a.completeClaimWithoutLease("revoked", false, false)
+				<-ctx.Done()
+				return
+			}
+			busy := errors.Is(e, remote.ErrConflict)
+			a.completeClaimWithoutLease("offline_or_uncertain", busy, busy)
 			// A lost claim may have leased a job. The coordinator quarantines it on expiry.
 			if !agentWait(ctx, 15*time.Second) {
 				return
@@ -300,13 +494,16 @@ func (a *Agent) Run(ctx context.Context) {
 			continue
 		}
 		if l == nil {
-			a.set("idle", "", 0, true)
+			a.completeClaimWithoutLease("idle", true, true)
 			if !agentWait(ctx, 5*time.Second) {
 				return
 			}
 			continue
 		}
 		a.execute(ctx, *l, start)
+		a.mu.Lock()
+		a.claiming = false
+		a.mu.Unlock()
 	}
 }
 func agentWait(ctx context.Context, d time.Duration) bool {
@@ -320,10 +517,27 @@ func agentWait(ctx context.Context, d time.Duration) bool {
 	}
 }
 func (a *Agent) execute(parent context.Context, l remote.Lease, start time.Time) {
+	a.executeWithRemoteDownload(parent, l, start, fetchRemoteDownload)
+}
+
+func (a *Agent) executeWithRemoteDownload(parent context.Context, l remote.Lease, start time.Time, fetch remoteDownloadFetcher) {
 	j := l.Job
 	if j.OwnerID != a.Credentials.Device.ID || j.Scope != a.Credentials.Device.Scope {
 		return
 	}
+	raw, payloadErr := remotePayload(j.Kind, j.Payload)
+	var p remoteDownloadPayload
+	if payloadErr == nil && j.Kind != "media_probe" && strictJSON(raw, &p) != nil {
+		payloadErr = jobs.ErrInvalid
+	}
+	handlerPayload := raw
+	if payloadErr == nil && j.Kind != "media_probe" && !p.Resumable {
+		handlerPayload, payloadErr = json.Marshal(p.downloadPayload)
+	}
+	sum := sha256.Sum256([]byte("remote:" + j.ID))
+	syntheticID := hex.EncodeToString(sum[:16])
+	payloadHash := sha256.Sum256(handlerPayload)
+	useRemoteGuard := payloadErr == nil && (j.Kind == "media_download" || j.Kind == "media_hls_download") && !p.Resumable
 	// A monotonic deadline is measured from request start, conservatively
 	// shorter than the server lease. Heartbeats renew only while work is owned.
 	deadline := start.Add(j.LeaseDuration() - time.Second)
@@ -334,43 +548,54 @@ func (a *Agent) execute(parent context.Context, l remote.Lease, start time.Time)
 	defer cancel()
 	timer := time.AfterFunc(time.Until(deadline), cancel)
 	defer timer.Stop()
+	var leaseGuard *remoteLeaseGuard
+	if useRemoteGuard {
+		leaseGuard = &remoteLeaseGuard{
+			client: a.Client, bearer: a.Credentials.Bearer, job: j, fence: l.Fence,
+			lastUpdatedMS: j.UpdatedMS, deadline: deadline, timer: timer, cancel: cancel,
+			admissionCheck: a.remoteDownloadAdmissionCheck, syntheticJobID: syntheticID,
+			syntheticKind: j.Kind, syntheticHash: payloadHash,
+		}
+		ctx = withRemoteExecutionGuard(ctx, leaseGuard)
+	}
 	a.set("working", j.ID, 0, true)
-	result := make(chan jobs.Outcome, 1)
+	result := make(chan agentRemoteOutcome, 1)
 	go func() {
 		o := jobs.Outcome{State: jobs.NeedsReview, Message: "Agent execution did not finish."}
+		var uncertainty *recoverableTransferUncertainty
 		defer func() {
 			if recover() != nil {
 				o = jobs.Outcome{State: jobs.NeedsReview, Message: "Agent panic; inspect local effects."}
+				uncertainty = nil
 			}
-			result <- o
+			result <- agentRemoteOutcome{Outcome: o, transferUncertainty: uncertainty}
 		}()
-		raw, e := remotePayload(j.Kind, j.Payload)
-		if e != nil {
+		if j.Kind == "media_download" || j.Kind == "media_hls_download" {
+			if a.transferAdmissionDenied(ctx) {
+				o = jobs.Outcome{State: jobs.NeedsReview, Message: "Local transfer accounting does not permit this remote download."}
+				return
+			}
+		}
+		if payloadErr != nil {
 			o = jobs.Outcome{State: jobs.Failed, Message: "Invalid remote job."}
 			return
 		}
 		if j.Kind != "media_probe" {
-			var p struct {
-				downloadPayload
-				Authorized bool `json:"authorized"`
-			}
-			if strictJSON(raw, &p) != nil {
-				o = jobs.Outcome{State: jobs.Failed}
+			if p.Resumable {
+				o, uncertainty = a.runResumableDownload(ctx, l, p, fetch)
 				return
 			}
-			raw, _ = json.Marshal(p.downloadPayload)
 		}
 		handler := a.Handlers[j.Kind]
-		if handler == nil || a.Validate == nil || a.Validate(ctx, jobs.Request{Kind: j.Kind, Payload: raw}) != nil {
+		if handler == nil || a.Validate == nil || a.Validate(ctx, jobs.Request{Kind: j.Kind, Payload: handlerPayload}) != nil {
 			o = jobs.Outcome{State: jobs.Failed, Message: "Job unavailable or local asset missing."}
 			return
 		}
-		sum := sha256.Sum256([]byte("remote:" + j.ID))
-		id := hex.EncodeToString(sum[:16])
-		o = handler(ctx, jobs.Job{ID: id, Kind: j.Kind, Payload: raw}, func(p int) error { a.set("working", j.ID, p, false); return ctx.Err() })
+		o = handler(ctx, jobs.Job{ID: syntheticID, Kind: j.Kind, Payload: handlerPayload}, func(p int) error { a.set("working", j.ID, p, false); return ctx.Err() })
 	}()
 	tick := time.NewTicker(3 * time.Second)
 	defer tick.Stop()
+	lastUpdatedMS := j.UpdatedMS
 	for {
 		select {
 		case <-ctx.Done():
@@ -379,8 +604,21 @@ func (a *Agent) execute(parent context.Context, l remote.Lease, start time.Time)
 			a.set("lease_lost", j.ID, 0, false)
 			return
 		case o := <-result:
-			if ctx.Err() != nil || time.Until(deadline) <= 0 {
+			finishDeadline := deadline
+			finishUpdatedMS := lastUpdatedMS
+			if leaseGuard != nil {
+				finishDeadline = leaseGuard.Deadline()
+				finishUpdatedMS = leaseGuard.LastUpdatedMS()
+			}
+			if ctx.Err() != nil || time.Until(finishDeadline) <= 0 {
 				a.set("lease_lost", j.ID, 0, false)
+				return
+			}
+			// A lost transfer response after durable local publication is not a
+			// terminal agent result. Stop renewing this fence; only explicit,
+			// same-device recovery after expiry may verify and resume it.
+			if o.transferUncertainty != nil && isResumableRemoteJob(j) {
+				a.set("recovery_uncertain", j.ID, 75, false)
 				return
 			}
 			state := remote.StateNeedsReview
@@ -397,33 +635,59 @@ func (a *Agent) execute(parent context.Context, l remote.Lease, start time.Time)
 			} else if state == remote.StateSucceeded {
 				state = remote.StateNeedsReview
 			}
-			b, e := json.Marshal(map[string]any{"device_id": a.Credentials.Device.ID, "local_result": data, "artifact_location": "agent_only", "local_state": o.State})
+			location := "agent_only"
+			if state == remote.StateSucceeded && isResumableRemoteJob(j) {
+				location = "coordinator_sealed"
+			}
+			b, e := json.Marshal(map[string]any{"device_id": a.Credentials.Device.ID, "local_result": data, "artifact_location": location, "local_state": o.State, "payload_sha256": j.PayloadSHA256})
 			if e != nil {
 				state = remote.StateNeedsReview
 				b = []byte("{}")
 			}
-			c, stop := context.WithDeadline(parent, deadline)
-			_, e = a.Client.Finish(c, a.Credentials.Bearer, remote.FinishRequest{JobID: j.ID, Fence: l.Fence, State: state, Result: b})
+			c, stop := context.WithDeadline(parent, finishDeadline)
+			finished, e := a.Client.Finish(c, a.Credentials.Bearer, remote.FinishRequest{JobID: j.ID, Fence: l.Fence, PayloadSHA256: j.PayloadSHA256, State: state, Result: b})
 			stop()
-			if e != nil {
+			if e != nil || !validRemoteLeaseFinish(j, finished, state, b, finishUpdatedMS) {
 				a.set("finish_uncertain", j.ID, 0, false)
 			} else {
-				a.set("idle", "", 100, true)
+				if state == remote.StateSucceeded && isResumableRemoteJob(j) && len(o.Result) > 0 {
+					receiptCtx, receiptStop := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+					markErr := a.markAgentRecoveryFinished(receiptCtx, l, o.Result)
+					receiptStop()
+					if markErr != nil {
+						a.set("finished_receipt_pending", j.ID, 100, true)
+					} else {
+						a.set("idle", "", 100, true)
+					}
+				} else {
+					a.set("idle", "", 100, true)
+				}
 			}
 			return
 		case <-tick.C:
+			if leaseGuard != nil {
+				if err := leaseGuard.CheckFresh(ctx); err != nil || ctx.Err() != nil {
+					cancel()
+					<-result
+					a.set("lease_lost", j.ID, 0, false)
+					return
+				}
+				a.markContact(j.ID)
+				continue
+			}
 			hbStart := time.Now()
 			c, stop := context.WithDeadline(ctx, deadline)
-			renewed, e := a.Client.Heartbeat(c, a.Credentials.Bearer, remote.HeartbeatRequest{JobID: j.ID, Fence: l.Fence})
+			renewed, e := a.Client.Heartbeat(c, a.Credentials.Bearer, remote.HeartbeatRequest{JobID: j.ID, Fence: l.Fence, PayloadSHA256: j.PayloadSHA256})
 			stop()
 			next := hbStart.Add(renewed.LeaseDuration() - time.Second)
-			if e != nil || renewed.OwnerID != j.OwnerID || renewed.Scope != j.Scope || ctx.Err() != nil || time.Until(next) <= 0 {
+			if e != nil || !validRemoteLeaseRenewal(j, renewed, lastUpdatedMS) || ctx.Err() != nil || time.Until(next) <= 0 {
 				cancel()
 				<-result
 				a.set("lease_lost", j.ID, 0, false)
 				return
 			}
 			deadline = next
+			lastUpdatedMS = renewed.UpdatedMS
 			if !timer.Stop() {
 				cancel()
 				<-result
@@ -431,7 +695,7 @@ func (a *Agent) execute(parent context.Context, l remote.Lease, start time.Time)
 				return
 			}
 			timer.Reset(time.Until(deadline))
-			a.set("working", j.ID, a.Status().Progress, true)
+			a.markContact(j.ID)
 		}
 	}
 }

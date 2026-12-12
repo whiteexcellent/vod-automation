@@ -35,7 +35,7 @@ func (c CompositionJobs) parse(ctx context.Context, raw json.RawMessage) (compos
 		return p, doc, jobs.ErrInvalid
 	}
 	check := func(id, prefix string) error {
-		a, e := c.Library.Store.Asset(ctx, id)
+		a, e := finalMediaAsset(ctx, c.Library.Store, id)
 		if e != nil {
 			return e
 		}
@@ -155,6 +155,9 @@ func (c CompositionJobs) Render(ctx context.Context, j jobs.Job, progress func(i
 	var report composition.Report
 	if err == nil {
 		report, err = engine.Render(renderCtx, d, func(ctx context.Context, id string) (string, error) {
+			if _, e := finalMediaAsset(ctx, c.Library.Store, id); e != nil {
+				return "", e
+			}
 			if e := c.Library.VerifyIntegrity(ctx, id); e != nil {
 				return "", e
 			}
@@ -177,7 +180,7 @@ func (c CompositionJobs) Render(ctx context.Context, j jobs.Job, progress func(i
 	} else if !strings.HasSuffix(strings.ToLower(name), ".mp4") {
 		name += ".mp4"
 	}
-	asset, err := c.Library.RegisterExport(ctx, j.ID, name)
+	asset, err := c.Library.RegisterRenderedForJob(ctx, j, name, "")
 	if err != nil {
 		return jobs.Outcome{State: jobs.NeedsReview, Message: "Composition published but registration failed; inspect the output."}
 	}

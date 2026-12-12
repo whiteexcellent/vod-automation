@@ -89,6 +89,9 @@ func TestWorkflowAtomicRestartAndPrivateOnly(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	if len(upload.DependsOn) != 1 || upload.DependsOn[0] != w.DownloadJobID || upload.DependencyStatus != DependenciesReady {
+		t.Fatalf("workflow upload lost prerequisite: %+v", upload)
+	}
 	var payload map[string]any
 	if e = json.Unmarshal(upload.Payload, &payload); e != nil || payload["privacy"] != "private" || payload["asset_id"] != w.DownloadJobID || payload["made_for_kids"] != false {
 		t.Fatalf("upload %s %v", upload.Payload, e)
@@ -124,6 +127,7 @@ func TestWorkflowMissingAssetAndCanceledResume(t *testing.T) {
 		t.Fatalf("missing review %+v %v", w, e)
 	}
 	spec.SourceID = "vod-456"
+	spec.URL = "https://media.example.test/other.mp4"
 	spec.AccountID = ""
 	spec.UploadTitle = ""
 	spec.MadeForKids = nil
@@ -143,5 +147,36 @@ func TestWorkflowMissingAssetAndCanceledResume(t *testing.T) {
 	}
 	if _, e = s.Requeue(ctx, j.ID, WaitingSpace); !errors.Is(e, ErrConflict) {
 		t.Fatalf("canceled requeue %v", e)
+	}
+}
+
+func TestWorkflowQualitySelectionIsDurableAndImmutable(t *testing.T) {
+	ctx := context.Background()
+	s := testStore(t)
+	spec := workflowFixture()
+	spec.QualityHeight = 720
+	if _, _, err := s.CreateWorkflow(ctx, spec); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("direct download accepted quality selector: %v", err)
+	}
+	spec.HLS = true
+	spec.QualityHeight = 16385
+	if _, _, err := s.CreateWorkflow(ctx, spec); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid HLS quality accepted: %v", err)
+	}
+	spec.QualityHeight = 720
+	w, fresh, err := s.CreateWorkflow(ctx, spec)
+	if err != nil || !fresh || w.Spec.QualityHeight != 720 {
+		t.Fatalf("create HLS %+v %v %v", w, fresh, err)
+	}
+	j, err := s.Get(ctx, w.DownloadJobID)
+	var payload struct {
+		QualityHeight int `json:"quality_height"`
+	}
+	if err != nil || j.Kind != "media_hls_download" || json.Unmarshal(j.Payload, &payload) != nil || payload.QualityHeight != 720 {
+		t.Fatalf("quality not propagated: %+v %v", j, err)
+	}
+	spec.QualityHeight = 1080
+	if _, _, err := s.CreateWorkflow(ctx, spec); !errors.Is(err, ErrConflict) {
+		t.Fatalf("changed quality on duplicate source: %v", err)
 	}
 }

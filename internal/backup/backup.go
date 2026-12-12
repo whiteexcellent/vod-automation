@@ -128,17 +128,52 @@ func backup(ctx context.Context, dataDir, archivePath string, includeMedia bool)
 	if inside(data, dest) {
 		return zero, ErrPath
 	}
-	lockPath := filepath.Join(data, "core.lock")
-	if f, e := openRegular(lockPath); e == nil {
-		f.Close()
-	} else if !errors.Is(e, os.ErrNotExist) {
-		return zero, e
-	}
-	lock, err := instance.Acquire(data)
+	lock, err := acquireBackupLock(data)
 	if err != nil {
 		return zero, err
 	}
 	defer lock.Close()
+	m, err := backupLocked(ctx, data, dest, includeMedia, nil)
+	if err != nil {
+		return zero, encryptedContextError(ctx, err)
+	}
+	return m, nil
+}
+
+func acquireBackupLock(data string) (*instance.Lock, error) {
+	lockPath := filepath.Join(data, "core.lock")
+	if f, e := openRegular(lockPath); e == nil {
+		f.Close()
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return nil, e
+	}
+	return instance.Acquire(data)
+}
+
+// Only clean up the exact operation-owned path. A successful publication
+// removes the temporary name; a replacement subsequently created there is
+// never ours to delete. Parent directories remain trusted as before.
+func cleanupOwnedPath(path string, original os.FileInfo, directory bool) {
+	if original == nil {
+		return
+	}
+	st, err := os.Lstat(path)
+	if err != nil || st.Mode()&os.ModeSymlink != 0 || !os.SameFile(original, st) {
+		return
+	}
+	if directory {
+		if st.IsDir() {
+			_ = os.RemoveAll(path)
+		}
+	} else if st.Mode().IsRegular() {
+		_ = os.Remove(path)
+	}
+}
+
+// Caller holds the existing Core lock and has validated source/destination.
+// Scheduled encryption retains that same lock beyond this private ZIP step.
+func backupLocked(ctx context.Context, data, dest string, includeMedia bool, identity *snapshotIdentity) (Manifest, error) {
+	var zero Manifest
 	scratch, err := privateTemp()
 	if err != nil {
 		return zero, err
@@ -148,7 +183,7 @@ func backup(ctx context.Context, dataDir, archivePath string, includeMedia bool)
 		return zero, ErrPath
 	}
 	studio := filepath.Join(scratch, "studio.sqlite")
-	_, red, err := snapshotDB(ctx, data, scratch, studio, "studio.sqlite", true)
+	_, red, err := snapshotDB(ctx, data, scratch, studio, "studio.sqlite", true, identity)
 	if err != nil {
 		return zero, err
 	}
@@ -157,7 +192,7 @@ func backup(ctx context.Context, dataDir, archivePath string, includeMedia bool)
 		return zero, err
 	}
 	chat := filepath.Join(scratch, "chat.sqlite")
-	chatPresent, _, err := snapshotDB(ctx, data, scratch, chat, "chat.sqlite", false)
+	chatPresent, _, err := snapshotDB(ctx, data, scratch, chat, "chat.sqlite", false, nil)
 	if err != nil {
 		return zero, err
 	}
@@ -182,7 +217,12 @@ func backup(ctx context.Context, dataDir, archivePath string, includeMedia bool)
 	if err != nil {
 		return zero, err
 	}
-	defer os.Remove(tmp.Name())
+	tmpInfo, err := tmp.Stat()
+	if err != nil {
+		tmp.Close()
+		return zero, err
+	}
+	defer cleanupOwnedPath(tmp.Name(), tmpInfo, false)
 	defer tmp.Close()
 	zw := zip.NewWriter(tmp)
 	defer zw.Close()
@@ -277,7 +317,11 @@ func backup(ctx context.Context, dataDir, archivePath string, includeMedia bool)
 	if err != nil {
 		return zero, err
 	}
-	got, err := verifyArchive(ctx, tmp.Name(), check, false)
+	var zipProof *[sha256.Size]byte
+	if identity != nil {
+		zipProof = &identity.verifiedZIP
+	}
+	got, err := verifyArchiveWithDigest(ctx, tmp.Name(), check, false, zipProof)
 	if err != nil {
 		return zero, err
 	}
@@ -357,7 +401,11 @@ func Verify(ctx context.Context, archivePath string) (Manifest, error) {
 		return zero, err
 	}
 	defer os.RemoveAll(stage)
-	return verifyArchive(ctx, archive, stage, false)
+	m, err := verifyArchive(ctx, archive, stage, false)
+	if err != nil {
+		return zero, encryptedContextError(ctx, err)
+	}
+	return m, nil
 }
 
 // Restore verifies all bytes into a private sibling staging directory. The
@@ -389,10 +437,22 @@ func RestoreWithMedia(ctx context.Context, archivePath, dataDir, mediaDir string
 	if err != nil {
 		return zero, err
 	}
-	defer os.RemoveAll(stage)
-	m, err := verifyArchive(ctx, archive, stage, true)
+	stageDir, err := os.Open(stage)
 	if err != nil {
 		return zero, err
+	}
+	stageInfo, err := stageDir.Stat()
+	closeErr := stageDir.Close()
+	if err != nil {
+		return zero, err
+	}
+	if closeErr != nil {
+		return zero, closeErr
+	}
+	defer cleanupOwnedPath(stage, stageInfo, true)
+	m, err := verifyArchive(ctx, archive, stage, true)
+	if err != nil {
+		return zero, encryptedContextError(ctx, err)
 	}
 	if mediaDir != "" {
 		if m.Policy != catalogPolicy {
@@ -463,7 +523,7 @@ func parseManifest(raw []byte) (Manifest, error) {
 		return m, ErrArchive
 	}
 	r := m.Redactions
-	if r.Jobs < 0 || r.NeedsReview < 0 || r.NeedsReview > r.Jobs || r.Accounts < 0 || r.Workflows < 0 || r.Settings < 0 {
+	if r.Jobs < 0 || r.NeedsReview < 0 || r.NeedsReview > r.Jobs || r.Accounts < 0 || r.Workflows < 0 || r.Settings < 0 || !validBudgetRedactions(r) {
 		return m, ErrArchive
 	}
 	var total int64
@@ -500,6 +560,13 @@ func parseManifest(raw []byte) (Manifest, error) {
 }
 
 func verifyArchive(ctx context.Context, path, stage string, restore bool) (Manifest, error) {
+	return verifyArchiveWithDigest(ctx, path, stage, restore, nil)
+}
+
+// Scheduled publication additionally binds the verified canonical manifest to
+// a whole-ZIP digest from the same private file handle. Legacy verification
+// does not incur this extra read.
+func verifyArchiveWithDigest(ctx context.Context, path, stage string, restore bool, digest *[sha256.Size]byte) (Manifest, error) {
 	var zero Manifest
 	if err := ctx.Err(); err != nil {
 		return zero, err
@@ -515,6 +582,28 @@ func verifyArchive(ctx context.Context, path, stage string, restore bool) (Manif
 	}
 	if st.Size() < 22 || st.Size() > maxTotalBytes+maxManifestBytes+64*1024*1024 {
 		return zero, ErrLimit
+	}
+	finish := func(m Manifest) (Manifest, error) {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		if digest == nil {
+			return m, nil
+		}
+		if _, e := f.Seek(0, io.SeekStart); e != nil {
+			return zero, e
+		}
+		h := sha256.New()
+		n, e := io.CopyBuffer(h, contextReader{ctx, io.LimitReader(f, st.Size()+1)}, make([]byte, bufferSize))
+		if e != nil {
+			return zero, e
+		}
+		after, e := f.Stat()
+		if e != nil || n != st.Size() || !os.SameFile(st, after) || after.Size() != st.Size() || !after.ModTime().Equal(st.ModTime()) {
+			return zero, ErrIntegrity
+		}
+		copy(digest[:], h.Sum(nil))
+		return m, nil
 	}
 	count, central, err := preflightZIP(f, st.Size())
 	if err != nil {
@@ -598,7 +687,7 @@ func verifyArchive(ctx context.Context, path, stage string, restore bool) (Manif
 				return zero, ErrIntegrity
 			}
 		}
-		return m, nil
+		return finish(m)
 	}
 	nMedia := 0
 	byPath := make(map[string]Entry, len(m.Files))
@@ -622,7 +711,7 @@ func verifyArchive(ctx context.Context, path, stage string, restore bool) (Manif
 			return zero, ErrArchive
 		}
 	}
-	return m, nil
+	return finish(m)
 }
 
 func verifyEntry(ctx context.Context, z *zip.File, e Entry, dest string) error {

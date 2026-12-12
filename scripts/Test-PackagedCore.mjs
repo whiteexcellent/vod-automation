@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { createServer } from 'node:net'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -14,9 +15,35 @@ const bundle = resolve(bundleArg)
 const core = join(bundle, process.platform === 'win32' ? 'vod-core.exe' : 'vod-core')
 const scratch = await mkdtemp(join(tmpdir(), 'vod-package-'))
 const id = randomUUID()
+const portProbe = createServer()
+await new Promise((resolveListen, rejectListen) => {
+  portProbe.once('error', rejectListen)
+  portProbe.listen(0, '127.0.0.1', resolveListen)
+})
+const port = portProbe.address().port
+await new Promise((resolveClose, rejectClose) => portProbe.close(error => error ? rejectClose(error) : resolveClose()))
+const listen = `127.0.0.1:${port}`
+const address = `http://${listen}`
+
+async function checkMissingPolicyRefusal() {
+  const child = spawn(core, ['--mode', 'server', '--listen', listen, '--data-dir', join(scratch, 'refused-data'),
+    '--web-dir', join(bundle, 'web', 'dist')], { windowsHide: true })
+  const closed = once(child, 'close')
+  let logs = ''
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { logs = (logs + data).slice(-8192) })
+  const [code] = await closed
+  assert.equal(code, 1, `server mode without auth policy must refuse startup: ${logs}`)
+  assert.match(logs, /select exactly one explicit management policy/)
+  const probe = createServer()
+  await new Promise((resolveListen, rejectListen) => {
+    probe.once('error', rejectListen)
+    probe.listen(port, '127.0.0.1', resolveListen)
+  })
+  await new Promise((resolveClose, rejectClose) => probe.close(error => error ? rejectClose(error) : resolveClose()))
+}
 
 async function checkRestart(expectPaused) {
-  const child = spawn(core, ['--mode', 'server', '--listen', '127.0.0.1:0', '--data-dir', join(scratch, 'data'),
+  const child = spawn(core, ['--mode', 'pc', '--admin-auth-legacy-local', '--listen', listen, '--data-dir', join(scratch, 'data'),
     '--web-dir', join(bundle, 'web', 'dist'), '--instance-id', id, '--shutdown-stdin'], { windowsHide: true })
   const closed = once(child, 'close')
   // Collect a startup error synchronously with other listeners.
@@ -27,8 +54,7 @@ async function checkRestart(expectPaused) {
   for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { logs = (logs + data).slice(-16384) })
   const deadline = Date.now() + 20000
   try {
-    let address
-    while (!(address = logs.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0])) {
+    while (!logs.includes(address)) {
       if (startupError) throw startupError
       if (child.exitCode !== null || Date.now() >= deadline) throw Error('Core did not start: ' + logs)
       await delay(50)
@@ -40,7 +66,7 @@ async function checkRestart(expectPaused) {
     }
     const health = await getHealth()
     assert.equal(health.version, expectedVersion)
-    assert.equal(health.mode, 'server')
+    assert.equal(health.mode, 'pc')
     assert.equal(health.instance_id, id)
     assert.equal(health.paused, expectPaused)
     const index = await fetch(address, { signal: AbortSignal.timeout(5000) })
@@ -60,6 +86,7 @@ async function checkRestart(expectPaused) {
 }
 
 try {
+  await checkMissingPolicyRefusal()
   await checkRestart(false)
   await checkRestart(true)
   console.log('PASS packaged Core, web assets, graceful exit and durable pause across restart')

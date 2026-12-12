@@ -7,10 +7,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"mime"
 	"net"
 	"net/http"
@@ -18,8 +20,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/whiteexcellent/vod-automation/internal/transferbudget"
 )
 
 const bufferSize = 64 * 1024
@@ -31,13 +36,43 @@ var (
 	ErrInvalidURL       = errors.New("invalid or disallowed HTTPS media URL")
 	ErrAddress          = errors.New("media host must resolve exclusively to public IP addresses")
 	ErrNetwork          = errors.New("HTTPS media connection failed")
+	ErrUnavailable      = errors.New("media host temporarily unavailable; retry later")
 	ErrResponse         = errors.New("unexpected HTTPS media response")
 	ErrUnsupportedMedia = errors.New("unsupported direct video format")
 	ErrTooLarge         = errors.New("media exceeds download byte limit")
 	ErrInterrupted      = errors.New("media transfer interrupted or incomplete")
 	ErrDestination      = errors.New("cannot create download destination without replacing an existing file")
 	ErrIO               = errors.New("local download file operation failed")
+	ErrEffectDenied     = errors.New("download request authorization changed")
 )
+
+// retryableError is emitted only before atomic publication, for a classified
+// transient transport failure. It exposes a minimum delay to the durable queue
+// without leaking a provider URL or response body. Never infer this permission
+// from a bare sentinel such as ErrInterrupted: it can also mean a changed source.
+type retryableError struct {
+	cause error
+	delay time.Duration
+}
+
+func (e *retryableError) Error() string { return e.cause.Error() }
+func (e *retryableError) Unwrap() error { return e.cause }
+
+// RetryDelay reports a safe-to-restart download's minimum wait. A false result
+// means no automatic retry is authorized. Callers must not shorten the delay;
+// if the queue cannot represent it, stop for review. The original errors.Is
+// classifications remain available.
+func RetryDelay(err error) (time.Duration, bool) {
+	var retry *retryableError
+	if !errors.As(err, &retry) || retry == nil {
+		return 0, false
+	}
+	return retry.delay, true
+}
+
+func interruptedTransfer() error {
+	return &retryableError{cause: ErrInterrupted, delay: time.Second}
+}
 
 // Request specifies an explicit source and a caller-controlled, trusted local
 // destination. The parent directory must exist. MaxBytes is the total hard
@@ -50,6 +85,28 @@ type Request struct {
 	MaxBytes       int64
 	BytesPerSecond int64
 	AllowQuery     bool
+	// QualityHeight requests an exact advertised HLS height. Zero chooses the best variant.
+	QualityHeight int
+	// CheckpointID enables durable same-job recovery. Use a stable application
+	// job ID; the destination, source, quality and hard byte cap must not change.
+	CheckpointID string
+	// RequireCheckpoint forbids a fresh start when a caller is recovering a
+	// job with prior effects. A nonempty, valid committed prefix or receipt
+	// must exist. This flag is recovery policy, not part of immutable identity.
+	RequireCheckpoint bool
+	// CheckSpace is called before writes with their additional byte count.
+	// Return ErrSpace when the application's disk reserve would be breached.
+	CheckSpace func(context.Context, int64) error
+	// BeforeRequest is a trusted local guard run before every HTTP request,
+	// including redirects, range continuation, retries and HLS segments.
+	// A denial is permanent for this transfer attempt, never a network retry.
+	BeforeRequest func(context.Context) error
+	// BeforePublish runs after integrity/sync checks, just before the
+	// no-replace hard link. It never changes checkpoint identity.
+	BeforePublish func(context.Context) error
+	// Accounting is an optional, job-scoped authority for consumed HTTP body
+	// bytes. It does not change the immutable download checkpoint identity.
+	Accounting *transferbudget.Hooks
 }
 
 // Result describes the published file. SHA256 covers its exact original bytes.
@@ -60,8 +117,9 @@ type Result struct {
 }
 
 // Download streams an authorized direct file. On interruption it may make one
-// in-process range request guarded by a strong ETag. It never resumes across
-// calls and never publishes a partial file. A same-directory hard link provides
+// in-process range request guarded by a strong ETag or Last-Modified date.
+// With CheckpointID, recovery across calls verifies a durable prefix and source
+// identity. It never publishes a partial file. A same-directory hard link provides
 // atomic no-replace publication; filesystems without that capability fail closed.
 func Download(ctx context.Context, req Request) (Result, error) {
 	if ctx == nil {
@@ -94,20 +152,30 @@ func newTransport(reuseConnections bool) *http.Transport {
 // Public callers cannot disable the pinned dialer or TLS verification.
 func download(ctx context.Context, req Request, transport http.RoundTripper) (Result, error) {
 	var zero Result
-	if ctx == nil || req.MaxBytes <= 0 || req.BytesPerSecond < 0 || req.Destination == "" {
+	if ctx == nil || req.MaxBytes <= 0 || req.BytesPerSecond < 0 || req.Destination == "" || req.QualityHeight != 0 || req.RequireCheckpoint && req.CheckpointID == "" {
 		return zero, ErrInvalidRequest
 	}
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
+	if err := req.Accounting.Validate(); err != nil {
+		return zero, err
+	}
+	transport = accountTransport(req, transport)
 	source, err := validateURL(req.URL, req.AllowQuery)
 	if err != nil {
 		return zero, err
+	}
+	if req.CheckpointID != "" {
+		return downloadDurable(ctx, req, source, transport)
 	}
 
 	destination := filepath.Clean(req.Destination)
 	if _, err := os.Lstat(destination); !errors.Is(err, os.ErrNotExist) {
 		return zero, ErrDestination
+	}
+	if err := checkWriteSpace(ctx, req.CheckSpace, 0); err != nil {
+		return zero, err
 	}
 	file, err := os.CreateTemp(filepath.Dir(destination), ".vod-download-*.part")
 	if err != nil {
@@ -140,6 +208,9 @@ func download(ctx context.Context, req Request, transport http.RoundTripper) (Re
 	if resp.ContentLength > req.MaxBytes {
 		return zero, ErrTooLarge
 	}
+	if resp.ContentLength == 0 {
+		return zero, ErrUnsupportedMedia
+	}
 	contentType, err := videoContentType(resp)
 	if err != nil {
 		return zero, err
@@ -153,12 +224,13 @@ func download(ctx context.Context, req Request, transport http.RoundTripper) (Re
 	}
 
 	expected := resp.ContentLength
-	etag := strongETag(resp.Header)
+	validator := rangeValidator(resp.Header)
 	hash := sha256.New()
 	stream := &transfer{
 		ctx: ctx, writer: io.MultiWriter(file, hash),
-		max: req.MaxBytes, rate: req.BytesPerSecond,
-		buf: make([]byte, bufferSize),
+		max: req.MaxBytes, rate: downloadRate(req),
+		buf:        make([]byte, bufferSize),
+		checkSpace: req.CheckSpace,
 	}
 	// Read enough of the initial body to reject playlists, HTML and unknown
 	// payloads before committing any bytes. Preserve the bytes verbatim.
@@ -170,9 +242,15 @@ func download(ctx context.Context, req Request, transport http.RoundTripper) (Re
 		probeSize = req.MaxBytes
 	}
 	n, probeErr := readProbe(resp.Body, stream.buf[:int(probeSize)])
+	if transferbudget.IsBlocked(probeErr) {
+		return zero, probeErr
+	}
 	if !videoSignature(stream.buf[:n]) {
 		if err := ctx.Err(); err != nil {
 			return zero, err
+		}
+		if n == 0 && probeErr != nil && probeErr != io.EOF {
+			return zero, interruptedTransfer()
 		}
 		return zero, ErrUnsupportedMedia
 	}
@@ -199,11 +277,11 @@ func download(ctx context.Context, req Request, transport http.RoundTripper) (Re
 		_ = resp.Body.Close()
 		// A range response is useful only with a known total and a strong
 		// validator. Never append bytes from a 200 or changed representation.
-		if expected <= stream.total || stream.total <= 0 || etag == "" {
-			return zero, ErrInterrupted
+		if expected <= stream.total || stream.total <= 0 || validator == "" {
+			return zero, interruptedTransfer()
 		}
 		start := stream.total
-		ranged, err := get(ctx, client, finalURL, fmt.Sprintf("bytes=%d-", start), etag)
+		ranged, err := get(ctx, client, finalURL, fmt.Sprintf("bytes=%d-", start), validator)
 		if err != nil {
 			return zero, err
 		}
@@ -213,9 +291,9 @@ func download(ctx context.Context, req Request, transport http.RoundTripper) (Re
 		if ranged.StatusCode != http.StatusPartialContent ||
 			len(ranged.Header.Values("Content-Range")) != 1 ||
 			ranged.Header.Get("Content-Range") != wantRange ||
-			strongETag(ranged.Header) != etag ||
+			rangeValidator(ranged.Header) != validator ||
 			ranged.ContentLength != expected-start ||
-			!identityEncoding(ranged) || typeErr != nil || rangeType != contentType {
+			!identityEncoding(ranged) || !completeResponse(ranged) || typeErr != nil || rangeType != contentType || ranged.Request != nil && ranged.Request.URL != nil && ranged.Request.URL.String() != finalURL.String() {
 			return zero, ErrInterrupted
 		}
 		interrupted, err = stream.copy(ranged.Body, expected)
@@ -223,14 +301,14 @@ func download(ctx context.Context, req Request, transport http.RoundTripper) (Re
 			return zero, err
 		}
 		if interrupted {
-			return zero, ErrInterrupted
+			return zero, interruptedTransfer()
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
 	if expected >= 0 && stream.total != expected {
-		return zero, ErrInterrupted
+		return zero, interruptedTransfer()
 	}
 	if err := file.Sync(); err != nil {
 		return zero, ErrIO
@@ -241,13 +319,105 @@ func download(ctx context.Context, req Request, transport http.RoundTripper) (Re
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
+	if err := checkWriteSpace(ctx, req.CheckSpace, 0); err != nil {
+		return zero, err
+	}
+	if err := checkPublishEffect(ctx, req); err != nil {
+		return zero, err
+	}
 	if err := os.Link(file.Name(), destination); err != nil {
 		return zero, ErrDestination
 	}
 	return Result{Bytes: stream.total, ContentType: contentType, SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
 }
 
-func get(ctx context.Context, client *http.Client, source *url.URL, rangeHeader, etag string) (*http.Response, error) {
+func checkPublishEffect(ctx context.Context, req Request) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if req.BeforePublish != nil && req.BeforePublish(ctx) != nil {
+		return ErrEffectDenied
+	}
+	return nil
+}
+
+func get(ctx context.Context, client *http.Client, source *url.URL, rangeHeader, validator string) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		response, err := getOnce(ctx, client, source, rangeHeader, validator)
+		if err != nil && !errors.Is(err, ErrNetwork) {
+			return nil, err
+		}
+		baseDelay := (250 * time.Millisecond) << attempt
+		delay := baseDelay + time.Duration(rand.Int64N(int64(baseDelay/2)))
+		if err == nil {
+			switch response.StatusCode {
+			case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				response.Body.Close()
+				now := time.Now()
+				// With clock skew, a provider-relative date may require a
+				// longer delay than the local clock indicates. Never shorten it.
+				if serverDate, e := http.ParseTime(response.Header.Get("Date")); e == nil && serverDate.Before(now) {
+					now = serverDate
+				}
+				for _, value := range response.Header.Values("Retry-After") {
+					wait, ok := retryAfter(value, now)
+					if !ok {
+						// Ambiguous or unrepresentable provider instruction:
+						// no safe automatic retry time is known.
+						return nil, ErrUnavailable
+					}
+					delay = max(delay, wait)
+				}
+				err = ErrUnavailable
+			default:
+				return response, nil
+			}
+		}
+		// Cap per-resource attempts and waits. If the provider asks for a
+		// longer delay, stop instead of sending another request early.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if attempt >= 2 || delay > 30*time.Second {
+			return nil, &retryableError{cause: err, delay: delay}
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func retryAfter(raw string, now time.Time) (time.Duration, bool) {
+	const maxDelay = time.Duration(1<<63 - 1)
+	raw = strings.TrimSpace(raw)
+	// A valid delay-seconds can exceed uint64 or time.Duration. In that
+	// case there is no representable safe retry time; do not retry early.
+	if raw != "" && strings.Trim(raw, "0123456789") == "" {
+		digits := strings.TrimLeft(raw, "0")
+		if digits == "" {
+			return 0, true
+		}
+		seconds, err := strconv.ParseUint(digits, 10, 64)
+		if err != nil || seconds > uint64(maxDelay/time.Second) {
+			return 0, false
+		}
+		return time.Duration(seconds) * time.Second, true
+	}
+	if at, err := http.ParseTime(raw); err == nil {
+		delay := at.Sub(now)
+		if delay == maxDelay {
+			return 0, false
+		}
+		return max(0, delay), true
+	}
+	return 0, false
+}
+
+func getOnce(ctx context.Context, client *http.Client, source *url.URL, rangeHeader, validator string) (*http.Response, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, source.String(), nil)
 	if err != nil {
 		return nil, ErrInvalidURL
@@ -255,16 +425,22 @@ func get(ctx context.Context, client *http.Client, source *url.URL, rangeHeader,
 	request.Header.Set("Accept-Encoding", "identity")
 	if rangeHeader != "" {
 		request.Header.Set("Range", rangeHeader)
-		request.Header.Set("If-Range", etag)
+		request.Header.Set("If-Range", validator)
 	}
 	response, err := client.Do(request)
+	if blocked := budgetFailure(client); blocked != nil {
+		if err == nil && response != nil {
+			_ = response.Body.Close()
+		}
+		return nil, blocked
+	}
 	if err != nil {
 		// *url.Error and transport errors may embed the full URL or credentials.
 		// Return only classified errors, never the transport's raw message.
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		for _, known := range []error{ErrInvalidURL, ErrAddress, ErrResponse, ErrUnsupportedMedia} {
+		for _, known := range []error{ErrEffectDenied, ErrInvalidURL, ErrAddress, ErrResponse, ErrUnsupportedMedia} {
 			if errors.Is(err, known) {
 				return nil, known
 			}
@@ -300,7 +476,11 @@ func videoSignature(b []byte) bool {
 		case "ftyp", "moov", "mdat", "wide", "free":
 			// ISO BMFF / QuickTime. A container header is a format check,
 			// not proof of decodability or duration.
-			return b[0] != 0 || b[1] != 0 || b[2] != 0 || b[3] >= 8 || b[3] == 1
+			size := binary.BigEndian.Uint32(b[:4])
+			if size == 1 {
+				return len(b) >= 16 && binary.BigEndian.Uint64(b[8:16]) >= 16
+			}
+			return size >= 8
 		}
 	}
 	if len(b) >= 4 {
@@ -314,6 +494,8 @@ func videoSignature(b []byte) bool {
 	if len(b) >= 12 && string(b[:4]) == "RIFF" && string(b[8:12]) == "AVI " {
 		return true
 	}
+	// Direct TS detection is only a signature check (including for already
+	// persisted direct prefixes); full TS packet validation is the HLS contract.
 	if len(b) >= 377 && b[0] == 0x47 && b[188] == 0x47 && b[376] == 0x47 {
 		return true
 	}
@@ -338,6 +520,23 @@ func strongETag(h http.Header) string {
 		}
 	}
 	return tag
+}
+
+// Prefer entity tags. Only use Last-Modified in their absence, when the
+// origin's Date is at least a minute later than the modification date.
+func rangeValidator(h http.Header) string {
+	if len(h.Values("ETag")) != 0 {
+		return strongETag(h)
+	}
+	if len(h.Values("Last-Modified")) != 1 || len(h.Values("Date")) != 1 {
+		return ""
+	}
+	modified, err := http.ParseTime(h.Get("Last-Modified"))
+	date, dateErr := http.ParseTime(h.Get("Date"))
+	if err != nil || dateErr != nil || date.Sub(modified) < time.Minute {
+		return ""
+	}
+	return modified.UTC().Format(http.TimeFormat)
 }
 
 // Unlike io.ReadFull, preserve a body read error even when it accompanies
@@ -367,6 +566,8 @@ type transfer struct {
 	writer           io.Writer
 	max, rate, total int64
 	buf              []byte
+	checkSpace       func(context.Context, int64) error
+	afterWrite       func() error
 }
 
 func (t *transfer) write(data []byte) error {
@@ -388,11 +589,17 @@ func (t *transfer) write(data []byte) error {
 		case <-timer.C:
 		}
 	}
+	if err := checkWriteSpace(t.ctx, t.checkSpace, int64(len(data))); err != nil {
+		return err
+	}
 	n, err := t.writer.Write(data)
 	if err != nil || n != len(data) {
-		return ErrIO
+		return localWriteError(err)
 	}
 	t.total += int64(n)
+	if t.afterWrite != nil {
+		return t.afterWrite()
+	}
 	return nil
 }
 
@@ -410,6 +617,9 @@ func (t *transfer) copy(body io.Reader, expected int64) (bool, error) {
 			limit = int(remaining) + 1
 		}
 		n, err := body.Read(t.buf[:limit])
+		if transferbudget.IsBlocked(err) {
+			return false, err
+		}
 		if n > 0 {
 			emptyReads = 0
 			if expected >= 0 && int64(n) > expected-t.total {

@@ -90,7 +90,7 @@ func TestMutationGuardAfterOwnershipAndToken(t *testing.T) {
 						t.Fatal(err)
 					}
 					_ = r.Body.Close()
-					body := fmt.Sprintf(`{"id":%q,"snippet":{"channelId":%q}}`, ownedVideoID, ownedChannel)
+					body := fmt.Sprintf(`{"id":%q,"snippet":{"channelId":%q,"title":"Changed"}}`, ownedVideoID, ownedChannel)
 					if tc.name == "playlist" {
 						body = fmt.Sprintf(`{"id":"item","snippet":{"playlistId":"PLmock","resourceId":{"videoId":%q}}}`, ownedVideoID)
 					}
@@ -111,6 +111,11 @@ func TestMutationGuardAfterOwnershipAndToken(t *testing.T) {
 				var want []string
 				for i := 0; i < tc.reads; i++ {
 					want = append(want, "token", "read")
+					if i == 0 && tc.name != "playlist" {
+						// The first authenticated resource read now verifies
+						// the exact bearer against the channel beforehand.
+						want = append(want, "read")
+					}
 				}
 				want = append(want, "token", "config-guard", "job-guard")
 				if deny {
@@ -136,17 +141,20 @@ func TestMutationGuardDeniesStartAndUnmarkedZeroBodyPut(t *testing.T) {
 	store := &memoryStore{data: map[string]Checkpoint{}}
 	tokens, guards := 0, 0
 	cause := errors.New("synthetic denied")
-	c := guardedTestClient(t, func(*http.Request) (*http.Response, error) {
-		t.Fatal("denied request reached transport")
+	c := guardedTestClient(t, func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && r.URL.Path == "/youtube/v3/channels" {
+			return guardResponse(r, 200, fmt.Sprintf(`{"items":[{"id":%q}]}`, ownedChannel)), nil
+		}
+		t.Fatal("denied mutation reached transport")
 		return nil, nil
 	}, func(context.Context) (string, error) { tokens++; return "mock-token", nil }, func(context.Context) error { guards++; return cause })
 	_, err := c.Upload(context.Background(), UploadRequest{Key: "job", Path: path, Metadata: Metadata{Title: "Fixture"}}, store)
-	if !errors.Is(err, ErrMutationGuard) || !errors.Is(err, cause) || tokens != 1 || guards != 1 || len(store.data) != 0 {
+	if !errors.Is(err, ErrMutationGuard) || !errors.Is(err, cause) || tokens != 2 || guards != 1 || len(store.data) != 0 {
 		t.Fatalf("start denial not preserved: %v", err)
 	}
 	// A zero-byte PUT with a probe-looking range is not enough for exemption.
 	_, err = c.request(context.Background(), http.MethodPut, "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=synthetic", nil, 0, map[string]string{"Content-Range": "bytes */21"})
-	if !errors.Is(err, ErrMutationGuard) || tokens != 2 || guards != 2 {
+	if !errors.Is(err, ErrMutationGuard) || tokens != 3 || guards != 2 {
 		t.Fatalf("unmarked PUT bypassed guard: %v", err)
 	}
 }
@@ -157,6 +165,9 @@ func TestMutationGuardEveryChunkAndResume(t *testing.T) {
 	const session = "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=synthetic"
 	posts, chunks, probes, guards := 0, 0, 0, 0
 	c := guardedTestClient(t, func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && r.URL.Path == "/youtube/v3/channels" {
+			return guardResponse(r, 200, fmt.Sprintf(`{"items":[{"id":%q}]}`, ownedChannel)), nil
+		}
 		if r.Method == http.MethodPost {
 			posts++
 			if guards != 1 || r.GetBody != nil {
@@ -223,6 +234,9 @@ func TestMutationGuardDenialDoesNotEnterRetry(t *testing.T) {
 			// not be interpreted as a retryable transport failure.
 			cause := fmt.Errorf("synthetic guard error: %w", errTransport)
 			c := guardedTestClient(t, func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && r.URL.Path == "/youtube/v3/channels" {
+					return guardResponse(r, 200, fmt.Sprintf(`{"items":[{"id":%q}]}`, ownedChannel)), nil
+				}
 				if r.Method == http.MethodPost {
 					posts++
 					_ = r.Body.Close()
@@ -287,6 +301,9 @@ func TestMutationGuardLateCancelPreservesNewSession(t *testing.T) {
 	const session = "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=synthetic"
 	posts, probes, chunks, guards := 0, 0, 0, 0
 	c := guardedTestClient(t, func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && r.URL.Path == "/youtube/v3/channels" {
+			return guardResponse(r, 200, fmt.Sprintf(`{"items":[{"id":%q}]}`, ownedChannel)), nil
+		}
 		if r.Method == http.MethodPost {
 			posts++
 			if r.Body != nil {
@@ -333,6 +350,9 @@ func TestMutationGuardLateCancelPreservesCompletedCheckpoint(t *testing.T) {
 	defer cancel()
 	guards := 0
 	c := guardedTestClient(t, func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && r.URL.Path == "/youtube/v3/channels" {
+			return guardResponse(r, 200, fmt.Sprintf(`{"items":[{"id":%q}]}`, ownedChannel)), nil
+		}
 		_ = r.Body.Close()
 		if r.Method == http.MethodPost {
 			resp := guardResponse(r, 200, "")

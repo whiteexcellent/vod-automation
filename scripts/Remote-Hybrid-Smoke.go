@@ -82,6 +82,13 @@ func main() {
 }
 
 func run() error {
+	return errors.New("BLOCKED: this historical server/hybrid smoke has no pre-enrolled admin verifier fixtures or authenticated management client; no Core process or TLS listener was started")
+}
+
+// runLegacyRemoteHybridSmoke is retained as historical source evidence only.
+// It must not be invoked until each Core process has a separately provisioned
+// verifier store and the harness authenticates every management API request.
+func runLegacyRemoteHybridSmoke() error {
 	root, err := repoRoot()
 	if err != nil {
 		return err

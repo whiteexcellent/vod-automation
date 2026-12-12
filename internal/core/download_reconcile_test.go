@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -61,11 +63,18 @@ func TestDownloadReconcilerRegistersOnlyVerifiedCompletedFile(t *testing.T) {
 	if reconciler == nil {
 		t.Fatal("expected configured reconciler")
 	}
+	if _, err = reconciler(ctx, claimed); err != jobs.ErrConflict {
+		t.Fatalf("unregistered proofless output accepted: %v", err)
+	}
+	sum := sha256.Sum256(data)
+	if _, err = library.RegisterGenerated(ctx, claimed.ID, "vod.mp4", ".mp4", hex.EncodeToString(sum[:])); err != nil {
+		t.Fatal(err)
+	}
 	result, err := reconciler(ctx, claimed)
 	if err != nil {
 		t.Fatalf("reconcile local file: %v", err)
 	}
-	updated, err := store.ReconcileDownloadedAsset(ctx, claimed.ID, result)
+	updated, err := store.ReconcileDownloadedAssetChecked(ctx, claimed, result)
 	if err != nil || updated.State != jobs.Succeeded || updated.Progress != 100 {
 		t.Fatalf("updated=%+v err=%v", updated, err)
 	}
@@ -144,7 +153,7 @@ func TestResumeDownloadNeverRedownloadsWhenNoFinalArtifactExists(t *testing.T) {
 		t.Fatal("probe must not run when no final file exists")
 		return media.MediaInfo{}, nil
 	}
-	s := &Server{Store: store, Bus: jobs.NewBus(), Capabilities: map[string]Capability{"media_download": {Available: true}}, ReconcileDownload: NewDownloadReconciler(library, probe)}
+	s := &Server{Store: store, Library: library, Bus: jobs.NewBus(), Capabilities: map[string]Capability{"media_download": {Available: true}}, ReconcileDownload: NewDownloadReconciler(library, probe)}
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/jobs/"+claimed.ID+"/resume", nil)
 	req.SetPathValue("id", claimed.ID)
 	rec := httptest.NewRecorder()

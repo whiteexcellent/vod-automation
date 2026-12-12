@@ -48,22 +48,22 @@ func (s *Coordinator) handleArtifact(ctx context.Context, w http.ResponseWriter,
 	switch path {
 	case ProtocolPrefix + artifactBeginRoute:
 		var req ArtifactBeginRequest
-		if err = decodeArtifact(raw, &req, "job_id", "fence", "size", "sha256"); err == nil {
+		if err = decodeArtifact(raw, &req, "job_id", "fence", "payload_sha256", "size", "sha256"); err == nil {
 			out, err = s.BeginArtifact(ctx, bearer, req)
 		}
 	case ProtocolPrefix + artifactAppendRoute:
 		var req ArtifactAppendRequest
-		if err = decodeArtifact(raw, &req, "job_id", "fence", "offset", "data"); err == nil {
+		if err = decodeArtifact(raw, &req, "job_id", "fence", "payload_sha256", "offset", "data"); err == nil {
 			out, err = s.AppendArtifact(ctx, bearer, req)
 		}
 	case ProtocolPrefix + artifactSealRoute:
 		var req ArtifactLease
-		if err = decodeArtifact(raw, &req, "job_id", "fence"); err == nil {
+		if err = decodeArtifact(raw, &req, "job_id", "fence", "payload_sha256"); err == nil {
 			out, err = s.SealArtifact(ctx, bearer, req)
 		}
 	case ProtocolPrefix + artifactReadRoute:
 		var req ArtifactReadRequest
-		if err = decodeArtifact(raw, &req, "job_id", "fence", "offset"); err == nil {
+		if err = decodeArtifact(raw, &req, "job_id", "fence", "payload_sha256", "offset"); err == nil {
 			out, err = s.ReadArtifactChunk(ctx, bearer, req)
 		}
 	default:

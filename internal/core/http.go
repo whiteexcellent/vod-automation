@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strconv"
@@ -20,7 +21,9 @@ import (
 
 	"github.com/whiteexcellent/vod-automation/internal/assets"
 	"github.com/whiteexcellent/vod-automation/internal/chat"
+	"github.com/whiteexcellent/vod-automation/internal/diagnostics"
 	"github.com/whiteexcellent/vod-automation/internal/jobs"
+	"github.com/whiteexcellent/vod-automation/internal/media"
 	"github.com/whiteexcellent/vod-automation/internal/remote"
 )
 
@@ -31,22 +34,32 @@ type Capability struct {
 	Reason    string `json:"reason,omitempty"`
 }
 type Server struct {
-	Store             *jobs.Store
-	Library           *assets.Library
-	Chat              *chat.Store
-	YouTube           *YouTubeManager
-	Remote            *remote.Coordinator
-	Agent             *Agent
-	Bus               *jobs.Bus
-	Mode              string
-	InstanceID        string
-	AllowedHosts      map[string]bool
-	Capabilities      map[string]Capability
-	ValidateJob       func(context.Context, jobs.Request) error
-	ReconcileDownload DownloadReconciler
-	Web               fs.FS
-	Logger            *slog.Logger
-	eventSlots        chan struct{}
+	Store                *jobs.Store
+	Library              *assets.Library
+	Chat                 *chat.Store
+	YouTube              *YouTubeManager
+	KickSubscriptions    *KickSubscriptionManager
+	Remote               *remote.Coordinator
+	RemoteResumable      *remote.ResumableArtifacts
+	RemoteResumableProbe func(context.Context, string) (media.MediaInfo, error)
+	Agent                *Agent
+	Bus                  *jobs.Bus
+	Mode                 string
+	InstanceID           string
+	AllowedHosts         map[string]bool
+	Capabilities         map[string]Capability
+	ValidateJob          func(context.Context, jobs.Request) error
+	PlanProxyRanges      func(context.Context, ProxyRangeRequest) (ProxyRangePlan, error)
+	ProxyJobs            *ProxyJobs
+	ChannelArchive       *ChannelArchiveJobs
+	FullRender           *MultitrackJobs
+	ReconcileDownload    DownloadReconciler
+	DiagnosticsHealth    *diagnostics.HealthStore
+	DiagnosticsEnabled   bool
+	SupportReport        http.Handler
+	Web                  fs.FS
+	Logger               *slog.Logger
+	eventSlots           chan struct{}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -56,9 +69,16 @@ func (s *Server) Handler() http.Handler {
 	s.eventSlots = make(chan struct{}, 16)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.health)
+	if s.DiagnosticsEnabled && s.DiagnosticsHealth != nil {
+		mux.HandleFunc("GET /api/v1/diagnostics/health", s.diagnosticsHealth)
+	}
+	if s.DiagnosticsEnabled && s.DiagnosticsHealth != nil && s.SupportReport != nil {
+		mux.Handle("POST "+SupportReportPath, s.SupportReport)
+	}
 	mux.HandleFunc("GET /api/v1/jobs", s.listJobs)
 	mux.HandleFunc("POST /api/v1/jobs", s.createJob)
 	mux.HandleFunc("GET /api/v1/jobs/{id}", s.getJob)
+	mux.HandleFunc("GET /api/v1/jobs/{id}/render-checkpoint", s.fullRenderCheckpoint)
 	mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.cancelJob)
 	mux.HandleFunc("PUT /api/v1/jobs/{id}/schedule", s.setJobSchedule)
 	mux.HandleFunc("POST /api/v1/jobs/{id}/resume", s.resumeJob)
@@ -67,26 +87,42 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/events", s.events)
 	mux.HandleFunc("GET /api/v1/channels", s.listChannels)
 	mux.HandleFunc("POST /api/v1/channels", s.createChannel)
+	mux.HandleFunc("PUT /api/v1/channels/{id}/tracking", s.setChannelTracking)
+	mux.HandleFunc("GET /api/v1/channels/{id}/queue", s.channelQueue)
+	mux.HandleFunc("PUT /api/v1/channels/{id}/queue", s.setChannelQueue)
+	mux.HandleFunc("GET /api/v1/channels/{id}/jobs", s.listChannelJobs)
+	mux.HandleFunc("POST /api/v1/channels/{id}/archive", s.queueChannelArchive)
+	mux.HandleFunc("GET /api/v1/channels/{id}/profile", s.getWorkflowProfile)
+	mux.HandleFunc("PUT /api/v1/channels/{id}/profile", s.setWorkflowProfile)
+	mux.HandleFunc("GET /api/v1/channels/{id}/subscriptions", s.kickSubscriptionPlan)
+	mux.HandleFunc("POST /api/v1/channels/{id}/subscriptions", s.kickSubscriptionApply)
 	mux.HandleFunc("GET /api/v1/projects", s.listProjects)
 	mux.HandleFunc("POST /api/v1/projects", s.createProject)
 	mux.HandleFunc("GET /api/v1/projects/{id}", s.getProject)
 	mux.HandleFunc("PUT /api/v1/projects/{id}", s.updateProject)
 	mux.HandleFunc("GET /api/v1/assets", s.listAssets)
+	mux.HandleFunc("GET /api/v1/assets/{id}", s.getAsset)
 	mux.HandleFunc("POST /api/v1/assets", s.importAsset)
 	mux.HandleFunc("GET /api/v1/assets/{id}/content", s.serveAsset)
 	mux.HandleFunc("GET /api/v1/storage", s.storage)
+	mux.HandleFunc("GET /api/v1/storage/inventory", s.storageInventory)
+	mux.HandleFunc("GET /api/v1/storage/proxies", s.proxyStorage)
+	mux.HandleFunc("GET /api/v1/storage/render-workspaces", s.renderStorage)
+	mux.HandleFunc("POST /api/v1/proxies/plan", s.proxyRangePlan)
+	mux.HandleFunc("POST /api/v1/downloads/hls/qualities", s.hlsQualities)
 	mux.HandleFunc("GET /api/v1/settings/resources", s.getResources)
 	mux.HandleFunc("PUT /api/v1/settings/resources", s.putResources)
 	mux.HandleFunc("POST /api/v1/settings/resources/profile/{profile}", s.changeResourceProfile)
 	mux.HandleFunc("GET /api/v1/workflows", s.listWorkflows)
 	mux.HandleFunc("POST /api/v1/workflows", s.createWorkflow)
 	mux.HandleFunc("POST /api/v1/workflows/{id}/cancel", s.cancelWorkflow)
+	mux.HandleFunc("POST /api/v1/workflows/{id}/edit-review/link", s.linkWorkflowEditReview)
 	if s.YouTube != nil {
 		mux.HandleFunc("GET /api/v1/youtube/accounts", s.youtubeAccounts)
 		mux.HandleFunc("POST /api/v1/youtube/accounts", s.createYouTubeAccount)
 		mux.HandleFunc("DELETE /api/v1/youtube/accounts/{id}", s.deleteYouTubeAccount)
 		mux.HandleFunc("POST /api/v1/youtube/accounts/{id}/authorize", s.authorizeYouTube)
-		mux.HandleFunc("POST /api/v1/youtube/accounts/{id}/verify", s.verifyYouTube)
+		mux.HandleFunc("POST /api/v1/youtube/accounts/{id}/verify", s.verifyYouTubeWithDiagnostics)
 		mux.HandleFunc("GET /api/v1/youtube/accounts/{id}/status", s.youtubeStatus)
 	}
 	if s.Chat != nil {
@@ -98,6 +134,7 @@ func (s *Server) Handler() http.Handler {
 	}
 	s.registerRemote(mux)
 	s.registerYouTubeManagement(mux)
+	s.registerCover(mux)
 	mux.HandleFunc("/", s.static)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The core binds only to loopback until a dedicated remote auth
@@ -122,6 +159,18 @@ func (s *Server) Handler() http.Handler {
 			http.Error(w, "Core instance changed", http.StatusConflict)
 			return
 		}
+		if expected := r.Header.Get("X-VOD-Data-ID"); expected != "" {
+			// Stale-write fence for local project operations, not authentication.
+			actual, err := s.Store.DataID(r.Context())
+			if err != nil {
+				s.failure(w, err)
+				return
+			}
+			if actual != expected {
+				jsonResponse(w, http.StatusConflict, map[string]string{"error": "Core data directory changed; inspect the project before retrying."})
+				return
+			}
+		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -144,9 +193,12 @@ func (s *Server) failure(w http.ResponseWriter, err error) {
 	case errors.Is(err, jobs.ErrInvalid):
 		status = http.StatusBadRequest
 		message = "Invalid request"
-	case errors.Is(err, jobs.ErrNotFound):
+	case errors.Is(err, jobs.ErrNotFound), errors.Is(err, os.ErrNotExist):
 		status = http.StatusNotFound
 		message = "Not found"
+	case errors.Is(err, jobs.ErrDuplicateTransfer):
+		status = http.StatusConflict
+		message = "Matching transfer already exists. Inspect the original job; a new key cannot repeat it."
 	case errors.Is(err, jobs.ErrConflict):
 		status = http.StatusConflict
 		message = "Conflicting change; refresh and try again"
@@ -157,9 +209,36 @@ func (s *Server) failure(w http.ResponseWriter, err error) {
 		status = http.StatusConflict
 		message = "Another media operation is in progress"
 	default:
-		s.Logger.Error("request failed", "error", err)
+		if s.Logger != nil {
+			s.Logger.Error("request failed", "class", safeFailureClass(err))
+		}
 	}
 	jsonResponse(w, status, map[string]string{"error": message})
+}
+
+// Errors may wrap provider bodies, paths, identifiers or credential-adjacent
+// data. Diagnostics retain only a closed class; raw errors never reach logs.
+func safeFailureClass(err error) string {
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, jobs.ErrInvalid):
+		return "invalid"
+	case errors.Is(err, jobs.ErrNotFound), errors.Is(err, os.ErrNotExist):
+		return "not_found"
+	case errors.Is(err, jobs.ErrConflict), errors.Is(err, jobs.ErrDuplicateTransfer):
+		return "conflict"
+	case errors.Is(err, assets.ErrSpace):
+		return "space"
+	case errors.Is(err, assets.ErrBusy):
+		return "busy"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	default:
+		return "internal"
+	}
 }
 func strictJSON(data []byte, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -189,12 +268,61 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		s.failure(w, err)
 		return
 	}
-	resources, err := s.Store.Resources(r.Context())
+	resources, err := s.Store.ResourceSnapshot(r.Context())
 	if err != nil {
 		s.failure(w, err)
 		return
 	}
-	jsonResponse(w, 200, map[string]any{"status": "ok", "version": Version, "mode": s.Mode, "instance_id": s.InstanceID, "paused": paused, "capabilities": s.Capabilities, "resources": resources.Plan()})
+	jsonResponse(w, 200, map[string]any{"status": "ok", "version": Version, "mode": s.Mode, "instance_id": s.InstanceID, "data_id": resources.DataID, "paused": paused, "capabilities": s.Capabilities, "resources": resources.Plan()})
+}
+
+// diagnosticsHealth exposes only the trusted in-process sampler snapshot.
+// The route is registered by authenticated startup only and is still wrapped
+// by the outer AdminGate. No client-supplied health, paths or provider state
+// are accepted or inferred.
+func (s *Server) diagnosticsHealth(w http.ResponseWriter, r *http.Request) {
+	if s == nil || !s.DiagnosticsEnabled || s.DiagnosticsHealth == nil || r == nil || r.URL == nil ||
+		r.URL.Path != "/api/v1/diagnostics/health" || r.URL.RawPath != "" ||
+		r.URL.RawQuery != "" || r.URL.ForceQuery {
+		http.NotFound(w, r)
+		return
+	}
+	now := time.Now().UTC()
+	w.Header().Set("Cache-Control", "no-store")
+	jsonResponse(w, http.StatusOK, map[string]any{
+		"observed_at": now.Format(time.RFC3339Nano),
+		"samples":     s.DiagnosticsHealth.Snapshot(now, 2*time.Minute),
+	})
+}
+
+type observedStatusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *observedStatusWriter) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *observedStatusWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+// verifyYouTubeWithDiagnostics records OAuth readiness only after the existing
+// explicit verification handler has returned HTTP 200. Saved tokens and
+// configured accounts alone never create a healthy observation.
+func (s *Server) verifyYouTubeWithDiagnostics(w http.ResponseWriter, r *http.Request) {
+	observed := &observedStatusWriter{ResponseWriter: w}
+	s.verifyYouTube(observed, r)
+	if observed.status == http.StatusOK && s.DiagnosticsEnabled && s.DiagnosticsHealth != nil {
+		_ = s.DiagnosticsHealth.Observe(diagnostics.OAuthConnected, 1, time.Now(), true)
+	}
 }
 func pagination(r *http.Request, def, max int) (string, int, error) {
 	cursor := r.URL.Query().Get("cursor")
@@ -225,12 +353,29 @@ func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, 200, map[string]any{"items": items, "next_cursor": next})
 }
 func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
+	var raw json.RawMessage
 	var request jobs.Request
-	if err := readJSON(w, r, &request); err != nil {
-		s.failure(w, err)
+	if err := readJSON(w, r, &raw); err != nil || strictJSON(raw, &request) != nil {
+		s.failure(w, jobs.ErrInvalid)
 		return
 	}
-	if strings.HasPrefix(request.Key, "workflow:") {
+	// Reserve a fresh nonce per explicit waveform analysis, rather than
+	// caching by source/range across decoder versions. A retry of the
+	// *same* uncertain HTTP submission retains its exact nonce and payload.
+	if request.Kind == AudioWaveformKind {
+		if !waveformRequestScope(r) {
+			s.failure(w, jobs.ErrConflict)
+			return
+		}
+		if err := normalizeWaveformCreate(raw, &request); err != nil {
+			s.failure(w, err)
+			return
+		}
+	} else if strings.HasPrefix(request.Key, waveformRunPrefix) {
+		s.failure(w, jobs.ErrInvalid)
+		return
+	}
+	if strings.HasPrefix(request.Key, "workflow:") || request.Kind == "channel_archive" || strings.HasPrefix(request.Key, "channel-archive:") {
 		s.failure(w, jobs.ErrInvalid)
 		return
 	}
@@ -264,6 +409,14 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		s.failure(w, err)
 		return
 	}
+	if request.Kind == FullRenderKind {
+		key, err := fullRenderJobKey(request.Payload)
+		if err != nil {
+			s.failure(w, err)
+			return
+		}
+		request.Key = key
+	}
 	j, created, err := s.Store.Create(r.Context(), request)
 	if err != nil {
 		s.failure(w, err)
@@ -275,6 +428,40 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		s.Bus.Publish(jobs.Event{Type: "job", ID: j.ID, State: j.State})
 	}
 	jsonResponse(w, status, j)
+}
+
+const waveformRunPrefix = "waveform-run:"
+
+// Other job envelopes retain their legacy decoding rules. This new
+// read-only job admits only an explicit, canonical, unscheduled request.
+func normalizeWaveformCreate(raw json.RawMessage, request *jobs.Request) error {
+	if len(raw) > 4096 || !uniqueCleanupJSON(raw) || request.Kind != AudioWaveformKind ||
+		!strings.HasPrefix(request.Key, waveformRunPrefix) || !localID.MatchString(strings.TrimPrefix(request.Key, waveformRunPrefix)) {
+		return jobs.ErrInvalid
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || len(fields) != 3 {
+		return jobs.ErrInvalid
+	}
+	for _, key := range []string{"kind", "idempotency_key", "payload"} {
+		if v, ok := fields[key]; !ok || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			return jobs.ErrInvalid
+		}
+	}
+	p, err := decodeAudioWaveformPayload(request.Payload)
+	if err != nil {
+		return err
+	}
+	request.Payload, err = json.Marshal(p)
+	return err
+}
+
+// Existing middleware already compares the supplied identities to the
+// current Core. For new waveform mutations, neither header may be absent.
+func waveformRequestScope(r *http.Request) bool {
+	data, instance := r.Header.Values("X-VOD-Data-ID"), r.Header.Values("X-VOD-Instance-ID")
+	return len(data) == 1 && localID.MatchString(data[0]) && len(instance) == 1 &&
+		len(instance[0]) > 0 && len(instance[0]) <= 128 && !strings.ContainsAny(instance[0], "\r\n\x00")
 }
 func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 	j, err := s.Store.Get(r.Context(), r.PathValue("id"))
@@ -305,7 +492,22 @@ func (s *Server) setJobSchedule(w http.ResponseWriter, r *http.Request) {
 		}
 		expected = &jobs.Schedule{Priority: *input.Expected.Priority, NotBefore: input.Expected.NotBefore}
 	}
-	j, err := s.Store.SetSchedule(r.Context(), r.PathValue("id"), jobs.Schedule{Priority: *input.Priority, NotBefore: input.NotBefore}, expected)
+	current, err := s.Store.Get(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.failure(w, err)
+		return
+	}
+	schedule := jobs.Schedule{Priority: *input.Priority, NotBefore: input.NotBefore}
+	var j jobs.Job
+	if current.Kind == AudioWaveformKind {
+		if !waveformRequestScope(r) || r.Header.Get("X-VOD-Instance-ID") != s.InstanceID || expected == nil {
+			s.failure(w, jobs.ErrConflict)
+			return
+		}
+		j, err = s.Store.SetWaveformSchedule(r.Context(), current.ID, schedule, expected, r.Header.Get("X-VOD-Data-ID"))
+	} else {
+		j, err = s.Store.SetSchedule(r.Context(), current.ID, schedule, expected)
+	}
 	if err != nil {
 		s.failure(w, err)
 		return
@@ -315,6 +517,19 @@ func (s *Server) setJobSchedule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
+	// Waveform cancellation is an identity-fenced mutation even when
+	// initiated from the general queue rather than the source panel.
+	if !waveformRequestScope(r) {
+		current, err := s.Store.Get(r.Context(), r.PathValue("id"))
+		if err != nil {
+			s.failure(w, err)
+			return
+		}
+		if current.Kind == AudioWaveformKind {
+			s.failure(w, jobs.ErrConflict)
+			return
+		}
+	}
 	j, err := s.Store.Cancel(r.Context(), r.PathValue("id"))
 	if err != nil {
 		s.failure(w, err)
@@ -333,44 +548,93 @@ func (s *Server) resumeJob(w http.ResponseWriter, r *http.Request) {
 		s.failure(w, jobs.ErrConflict)
 		return
 	}
+	guarded, err := workflowEffectContext(r.Context(), s.Store, s.Chat, j)
+	if err != nil {
+		s.failure(w, err)
+		return
+	}
+	r = r.WithContext(guarded)
 	if j.Kind == "youtube_upload" && s.YouTube != nil {
 		if err = s.YouTube.CanResume(r.Context(), j); err != nil {
 			s.failure(w, err)
 			return
 		}
-	} else if j.Kind == "media_download" || j.Kind == "media_hls_download" {
-		if j.State == jobs.NeedsReview {
-			if s.ReconcileDownload == nil {
-				s.failure(w, jobs.ErrConflict)
-				return
-			}
-			result, reconcileErr := s.ReconcileDownload(r.Context(), j)
-			if reconcileErr != nil {
-				if errors.Is(reconcileErr, ErrNoCompletedDownload) {
-					jsonResponse(w, http.StatusConflict, map[string]string{"error": "No completed local file to reconcile; no new download was started."})
-				} else {
-					s.failure(w, reconcileErr)
-				}
-				return
-			}
-			j, err = s.Store.ReconcileDownloadedAsset(r.Context(), j.ID, result)
-			if err != nil {
-				s.failure(w, err)
-				return
-			}
-			s.Bus.Publish(jobs.Event{Type: "job", ID: j.ID, State: j.State})
-			jsonResponse(w, http.StatusOK, j)
+	} else if s.YouTube != nil && (j.Kind == "youtube_metadata" || j.Kind == "youtube_playlist_add") {
+		j, err = s.YouTube.ReconcileEffect(r.Context(), j)
+		if err != nil {
+			s.failure(w, err)
 			return
 		}
-		if j.State != jobs.WaitingSpace {
+		s.Bus.Publish(jobs.Event{Type: "job", ID: j.ID, State: j.State})
+		jsonResponse(w, http.StatusOK, j)
+		return
+	} else if j.Kind == "media_download" || j.Kind == "media_hls_download" {
+		j, err = s.resumeDownload(r.Context(), j)
+		if err != nil {
+			s.failure(w, err)
+			return
+		}
+		s.Bus.Publish(jobs.Event{Type: "job", ID: j.ID, State: j.State})
+		jsonResponse(w, http.StatusOK, j)
+		return
+	} else if j.Kind == FullRenderKind && s.FullRender != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+		defer cancel()
+		j, err = s.FullRender.ResumeFullRender(ctx, j)
+		if err != nil {
+			s.failure(w, err)
+			return
+		}
+		if j.State == jobs.Succeeded {
+			cleanupCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+			e := s.FullRender.CleanupFullRender(cleanupCtx, j.ID)
+			stop()
+			if e != nil {
+				s.Logger.Warn("Full render reconciliation cleanup deferred")
+			}
+		}
+		s.Bus.Publish(jobs.Event{Type: "job", ID: j.ID, State: j.State})
+		jsonResponse(w, http.StatusOK, j)
+		return
+	} else if j.Kind == "channel_archive" {
+		if s.ChannelArchive == nil {
 			s.failure(w, jobs.ErrConflict)
 			return
 		}
-	} else if (j.Kind != "media_export" && j.Kind != "chat_overlay" && j.Kind != "composition_export") || j.State != jobs.WaitingSpace {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+		defer cancel()
+		j, err = s.ChannelArchive.Resume(ctx, j)
+		if err != nil {
+			s.failure(w, err)
+			return
+		}
+		s.Bus.Publish(jobs.Event{Type: "job", ID: j.ID, State: j.State})
+		jsonResponse(w, http.StatusOK, j)
+		return
+	} else if j.Kind == "media_proxy" {
+		if s.ProxyJobs == nil {
+			s.failure(w, jobs.ErrConflict)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+		defer cancel()
+		j, err = s.ProxyJobs.Resume(ctx, j)
+		if err != nil {
+			s.failure(w, err)
+			return
+		}
+		s.Bus.Publish(jobs.Event{Type: "job", ID: j.ID, State: j.State})
+		jsonResponse(w, http.StatusOK, j)
+		return
+	} else if (j.Kind != "media_export" && j.Kind != "chat_overlay" && j.Kind != "composition_export" && j.Kind != "multitrack_export" && j.Kind != "multitrack_preview") || j.State != jobs.WaitingSpace {
 		s.failure(w, jobs.ErrConflict)
 		return
 	}
-	j, err = s.Store.Requeue(r.Context(), j.ID, j.State)
+	if err = CheckWorkflowEffect(r.Context()); err != nil {
+		s.failure(w, err)
+		return
+	}
+	j, err = s.Store.RequeueChecked(r.Context(), j)
 	if err != nil {
 		s.failure(w, err)
 		return
@@ -455,6 +719,66 @@ func (s *Server) createChannel(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, 201, c)
 }
 
+func (s *Server) setChannelTracking(w http.ResponseWriter, r *http.Request) {
+	var p struct {
+		Enabled     *bool `json:"enabled"`
+		CollectChat *bool `json:"collect_chat"`
+	}
+	if readJSON(w, r, &p) != nil || p.Enabled == nil || p.CollectChat == nil {
+		s.failure(w, jobs.ErrInvalid)
+		return
+	}
+	c, err := s.Store.SetKickTracking(r.Context(), r.PathValue("id"), *p.Enabled, *p.CollectChat)
+	if err != nil {
+		s.failure(w, err)
+		return
+	}
+	if s.Bus != nil {
+		s.Bus.Publish(jobs.Event{Type: "refresh"})
+	}
+	jsonResponse(w, 200, c)
+}
+
+func (s *Server) channelQueue(w http.ResponseWriter, r *http.Request) {
+	q, err := s.Store.ChannelQueue(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.failure(w, err)
+		return
+	}
+	jsonResponse(w, 200, q)
+}
+func (s *Server) setChannelQueue(w http.ResponseWriter, r *http.Request) {
+	var p struct {
+		Paused *bool `json:"paused"`
+	}
+	if readJSON(w, r, &p) != nil || p.Paused == nil {
+		s.failure(w, jobs.ErrInvalid)
+		return
+	}
+	q, err := s.Store.SetChannelQueuePaused(r.Context(), r.PathValue("id"), *p.Paused)
+	if err != nil {
+		s.failure(w, err)
+		return
+	}
+	if s.Bus != nil {
+		s.Bus.Publish(jobs.Event{Type: "refresh"})
+	}
+	jsonResponse(w, 200, q)
+}
+func (s *Server) listChannelJobs(w http.ResponseWriter, r *http.Request) {
+	cursor, limit, err := pagination(r, 50, 200)
+	if err != nil {
+		s.failure(w, err)
+		return
+	}
+	items, next, err := s.Store.ListChannelJobs(r.Context(), r.PathValue("id"), cursor, limit)
+	if err != nil {
+		s.failure(w, err)
+		return
+	}
+	jsonResponse(w, 200, map[string]any{"items": items, "next_cursor": next})
+}
+
 type projectInput struct {
 	Name     string          `json:"name"`
 	Document json.RawMessage `json:"document"`
@@ -480,6 +804,10 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		s.failure(w, err)
 		return
 	}
+	if err := validateVersionedProject(p.Document); err != nil {
+		s.failure(w, err)
+		return
+	}
 	out, err := s.Store.CreateProject(r.Context(), p.Name, p.Document)
 	if err != nil {
 		s.failure(w, err)
@@ -501,6 +829,10 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 		s.failure(w, err)
 		return
 	}
+	if err := validateVersionedProject(p.Document); err != nil {
+		s.failure(w, err)
+		return
+	}
 	out, err := s.Store.UpdateProject(r.Context(), r.PathValue("id"), p.Name, p.Document, p.Revision)
 	if err != nil {
 		s.failure(w, err)
@@ -514,14 +846,42 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 		s.failure(w, err)
 		return
 	}
-	items, next, err := s.Store.Assets(r.Context(), cursor, limit)
+	items, next, err := s.Store.CatalogAssets(r.Context(), cursor, limit)
 	if err != nil {
 		s.failure(w, err)
 		return
 	}
 	jsonResponse(w, 200, map[string]any{"items": items, "next_cursor": next})
 }
+func (s *Server) getAsset(w http.ResponseWriter, r *http.Request) {
+	if s.Library == nil {
+		jsonResponse(w, 503, map[string]string{"error": "Local library unavailable"})
+		return
+	}
+	a, err := s.Store.CatalogAsset(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.failure(w, err)
+		return
+	}
+	// Current file identity must still exist. Hash proof belongs to jobs,
+	// not an unbounded synchronous browser metadata request.
+	opened, f, err := s.Library.OpenAsset(r.Context(), a.ID)
+	if err != nil {
+		s.failure(w, err)
+		return
+	}
+	_ = f.Close()
+	if opened.ID != a.ID || opened.Bytes != a.Bytes || opened.SHA256 != a.SHA256 || opened.Filename != a.Filename {
+		s.failure(w, jobs.ErrConflict)
+		return
+	}
+	jsonResponse(w, 200, a)
+}
 func (s *Server) importAsset(w http.ResponseWriter, r *http.Request) {
+	if s.Library == nil {
+		jsonResponse(w, 503, map[string]string{"error": "Local library unavailable"})
+		return
+	}
 	kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || kind != "application/octet-stream" {
 		s.failure(w, jobs.ErrInvalid)
@@ -558,18 +918,51 @@ func (d *deadlineReader) Read(p []byte) (int, error) {
 	return d.reader.Read(p)
 }
 func (s *Server) serveAsset(w http.ResponseWriter, r *http.Request) {
+	if s.Library == nil {
+		jsonResponse(w, 503, map[string]string{"error": "Local library unavailable"})
+		return
+	}
 	a, file, err := s.Library.OpenAsset(r.Context(), r.PathValue("id"))
 	if err != nil {
 		s.failure(w, err)
 		return
 	}
 	defer file.Close()
+	// Native media range requests cannot carry custom headers. Require the
+	// entire tuple whenever a proxy playback URL opts into identity fencing.
+	if r.URL.RawQuery != "" {
+		q, e := url.ParseQuery(r.URL.RawQuery)
+		keys := []string{"data_id", "instance_id", "sha256", "bytes"}
+		ok := e == nil && len(q) == len(keys)
+		for _, key := range keys {
+			ok = ok && len(q[key]) == 1 && q.Get(key) != ""
+		}
+		if !ok {
+			s.failure(w, jobs.ErrConflict)
+			return
+		}
+		data, e := s.Store.DataID(r.Context())
+		size, se := strconv.ParseInt(q.Get("bytes"), 10, 64)
+		if e != nil || se != nil || size <= 0 || strconv.FormatInt(size, 10) != q.Get("bytes") || data != q.Get("data_id") || s.InstanceID == "" || s.InstanceID != q.Get("instance_id") || a.SHA256 != q.Get("sha256") || a.Bytes != size {
+			s.failure(w, jobs.ErrConflict)
+			return
+		}
+		current, e := s.Store.CatalogAsset(r.Context(), a.ID)
+		if e != nil || current.Role != "proxy" || current.SHA256 != a.SHA256 || current.Bytes != a.Bytes || current.Filename != a.Filename {
+			s.failure(w, jobs.ErrConflict)
+			return
+		}
+	}
 	w.Header().Set("Content-Type", assets.MediaType(a.Name))
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	// Range requests allow seeking without loading the original into RAM.
 	http.ServeContent(w, r, a.Name, a.CreatedAt, file)
 }
 func (s *Server) storage(w http.ResponseWriter, r *http.Request) {
+	if s.Library == nil {
+		jsonResponse(w, 503, map[string]string{"error": "Local library unavailable"})
+		return
+	}
 	free, err := s.Library.FreeBytes()
 	if err != nil {
 		s.failure(w, err)

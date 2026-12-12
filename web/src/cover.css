@@ -7,6 +7,17 @@
 .cover-grid{display:grid;grid-template-columns:minmax(230px,1fr) minmax(0,1.5fr);gap:14px}
 .cover-output{display:flex;flex-direction:column;gap:12px;padding:15px 16px;justify-content:center}
 .cover-output canvas{width:100%;height:auto;aspect-ratio:16/9;border-radius:8px;border:1px solid var(--border);background:#121720}
+.cover-preview{position:relative;line-height:0}
+.cover-preview canvas{display:block;box-sizing:border-box}
+.cover-safe-area{position:absolute;inset:5%;pointer-events:none;border:1px dashed #fff;box-shadow:0 0 0 1px #0009,inset 0 0 0 1px #0009;border-radius:1px}
 .cover-grid .row .field{flex:1}
 .cover-grid input[type=color]{height:38px;padding:3px}
+.cover-grid .cover-layer{margin-top:12px;padding:10px}
+.cover-layer .button-group{gap:5px}
+.cover-layer .button-group button{margin:0 0 4px;font-size:.75rem}
+.cover-layer .cover-layer-controls{border:0;padding:0;margin:10px 0 0}
+.cover-layer .cover-layer-controls:disabled{opacity:.65}
+.cover-layer .cover-nudge button{min-width:36px;min-height:36px;font-size:1rem}
+.cover-layer .row{flex-wrap:wrap}
+.cover-layer .row .field{min-width:85px}
 @media(max-width:760px){.cover-grid{grid-template-columns:1fr}}

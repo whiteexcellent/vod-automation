@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -57,11 +59,14 @@ type Config struct {
 }
 
 type Coordinator struct {
-	db        *sql.DB
-	ttl       time.Duration
-	kinds     map[string]bool
-	now       func() time.Time
-	artifacts *ArtifactConfig
+	db                  *sql.DB
+	ttl                 time.Duration
+	kinds               map[string]bool
+	now                 func() time.Time
+	artifacts           *ArtifactConfig
+	resumableReady      atomic.Bool
+	transferAdmissionMu sync.RWMutex
+	transferAdmission   func(context.Context) error
 }
 
 type Device struct {
@@ -80,18 +85,21 @@ type Credentials struct {
 }
 
 type Job struct {
-	ID           string          `json:"id"`
-	Scope        string          `json:"scope"`
-	Kind         string          `json:"kind"`
-	Key          string          `json:"key"`
-	Payload      json.RawMessage `json:"payload"`
-	State        string          `json:"state"`
-	OwnerID      string          `json:"owner_id,omitempty"`
-	LeaseUntilMS int64           `json:"lease_until_ms,omitempty"`
-	Result       json.RawMessage `json:"result,omitempty"`
-	Reason       string          `json:"reason,omitempty"`
-	CreatedMS    int64           `json:"created_ms"`
-	UpdatedMS    int64           `json:"updated_ms"`
+	ID      string          `json:"id"`
+	Scope   string          `json:"scope"`
+	Kind    string          `json:"kind"`
+	Key     string          `json:"key"`
+	Payload json.RawMessage `json:"payload"`
+	// PayloadSHA256 is the immutable payload revision pinned when the job was
+	// enqueued or explicitly authorized for transfer.
+	PayloadSHA256 string          `json:"payload_sha256"`
+	State         string          `json:"state"`
+	OwnerID       string          `json:"owner_id,omitempty"`
+	LeaseUntilMS  int64           `json:"lease_until_ms,omitempty"`
+	Result        json.RawMessage `json:"result,omitempty"`
+	Reason        string          `json:"reason,omitempty"`
+	CreatedMS     int64           `json:"created_ms"`
+	UpdatedMS     int64           `json:"updated_ms"`
 }
 
 type Lease struct {
@@ -101,16 +109,21 @@ type Lease struct {
 
 type ClaimRequest struct {
 	AttemptID string `json:"attempt_id"`
+	// Opt-in agents may claim jobs marked for the v2 data plane. Older
+	// clients omit this field and will never consume those jobs.
+	Resumable bool `json:"resumable,omitempty"`
 }
 type HeartbeatRequest struct {
-	JobID string `json:"job_id"`
-	Fence string `json:"fence"`
+	JobID         string `json:"job_id"`
+	Fence         string `json:"fence"`
+	PayloadSHA256 string `json:"payload_sha256"`
 }
 type FinishRequest struct {
-	JobID  string          `json:"job_id"`
-	Fence  string          `json:"fence"`
-	State  string          `json:"state"`
-	Result json.RawMessage `json:"result"`
+	JobID         string          `json:"job_id"`
+	Fence         string          `json:"fence"`
+	PayloadSHA256 string          `json:"payload_sha256"`
+	State         string          `json:"state"`
+	Result        json.RawMessage `json:"result"`
 }
 type EnrollmentRequest struct {
 	Code  string `json:"code"`
@@ -225,6 +238,31 @@ func Open(ctx context.Context, path string, cfg Config) (*Coordinator, error) {
 }
 func (s *Coordinator) Close() error { return s.db.Close() }
 
+// SetTransferAdmission attaches the local quota boundary to the remote data
+// plane. A non-nil error denies new remote download payload work.
+func (s *Coordinator) SetTransferAdmission(check func(context.Context) error) {
+	if s == nil {
+		return
+	}
+	s.transferAdmissionMu.Lock()
+	s.transferAdmission = check
+	s.transferAdmissionMu.Unlock()
+}
+
+func (s *Coordinator) transferAdmissionDenied(ctx context.Context) bool {
+	if s == nil {
+		return true
+	}
+	s.transferAdmissionMu.RLock()
+	check := s.transferAdmission
+	s.transferAdmissionMu.RUnlock()
+	return check != nil && check(ctx) != nil
+}
+
+func remoteDownloadKind(kind string) bool {
+	return kind == "media_download" || kind == "media_hls_download"
+}
+
 func (s *Coordinator) initialize(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, "PRAGMA busy_timeout=5000"); err != nil {
 		return err
@@ -254,6 +292,22 @@ func (s *Coordinator) initialize(ctx context.Context) error {
 		}
 	} else if app != applicationID || version != 1 {
 		return errors.New("unsupported or foreign coordinator database")
+	}
+	// Additive identity ledger. Existing jobs are intentionally not
+	// backfilled: their enqueue-time payload cannot be proven retrospectively.
+	// A queued legacy job may acquire a pin only through explicit transfer
+	// authorization before it can be claimed.
+	if _, err = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS remote_payload_identity (
+	 job_id TEXT PRIMARY KEY, scope TEXT NOT NULL,
+	 payload_sha256 TEXT NOT NULL CHECK(length(payload_sha256)=64 AND payload_sha256 NOT GLOB '*[^0-9a-f]*')
+	)`); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS remote_payload_identity_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO remote_payload_identity_meta(key,value) VALUES('payload_identity_migration_ms',CAST(unixepoch('subsec')*1000 AS TEXT)) ON CONFLICT(key) DO NOTHING"); err != nil {
+		return err
 	}
 	if err = tx.Commit(); err != nil {
 		return err
@@ -462,9 +516,16 @@ func scanJob(row scanner) (Job, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return j, ErrNotFound
 	}
+	if err != nil {
+		return j, err
+	}
 	j.Payload = json.RawMessage(payload)
 	j.Result = json.RawMessage(result)
-	return j, err
+	j.PayloadSHA256, err = ResumablePayloadSHA256(j.Payload)
+	if err != nil {
+		return Job{}, ErrConflict
+	}
+	return j, nil
 }
 func canonicalObject(raw json.RawMessage) (json.RawMessage, error) {
 	if len(raw) == 0 || len(raw) > maxJSON || validateJSON(raw, nil) != nil {
@@ -483,9 +544,19 @@ func (s *Coordinator) Enqueue(ctx context.Context, scope, kind, key string, payl
 	if !identifier.MatchString(scope) || !s.kinds[kind] || !idempotencyKey.MatchString(key) {
 		return Job{}, ErrInvalid
 	}
+	if remoteDownloadKind(kind) && s.transferAdmissionDenied(ctx) {
+		return Job{}, ErrConflict
+	}
 	payload, err := canonicalObject(payload)
 	if err != nil {
 		return Job{}, err
+	}
+	// The explicit v2 marker is reserved for the atomic permit operation.
+	var marker struct {
+		Resumable json.RawMessage `json:"resumable"`
+	}
+	if json.Unmarshal(payload, &marker) != nil || (len(marker.Resumable) != 0 && !bytes.Equal(marker.Resumable, []byte("false"))) {
+		return Job{}, ErrInvalid
 	}
 	id, err := randomToken()
 	if err != nil {
@@ -505,7 +576,14 @@ func (s *Coordinator) Enqueue(ctx context.Context, scope, kind, key string, payl
 		if !errors.Is(e, ErrNotFound) {
 			return Job{}, e
 		}
-		return scanJob(tx.QueryRowContext(ctx, "INSERT INTO remote_jobs(id,scope,kind,idem_key,payload,state,created_ms,updated_ms) VALUES(?,?,?,?,?,'queued',?,?) RETURNING "+jobCols, id, scope, kind, key, []byte(payload), now, now))
+		j, e = scanJob(tx.QueryRowContext(ctx, "INSERT INTO remote_jobs(id,scope,kind,idem_key,payload,state,created_ms,updated_ms) VALUES(?,?,?,?,?,'queued',?,?) RETURNING "+jobCols, id, scope, kind, key, []byte(payload), now, now))
+		if e != nil {
+			return Job{}, e
+		}
+		if e = pinRemotePayload(ctx, tx, j); e != nil {
+			return Job{}, e
+		}
+		return j, nil
 	})
 }
 
@@ -580,6 +658,10 @@ func (s *Coordinator) Claim(ctx context.Context, bearer string, req ClaimRequest
 	if !validToken(req.AttemptID) {
 		return nil, ErrInvalid
 	}
+	denyTransfers := s.transferAdmissionDenied(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	fence, err := randomToken()
 	if err != nil {
 		return nil, err
@@ -619,15 +701,65 @@ func (s *Coordinator) Claim(ctx context.Context, bearer string, req ClaimRequest
 			args = append(args, k)
 		}
 		var id string
-		e = tx.QueryRowContext(ctx, "SELECT id FROM remote_jobs WHERE scope=? AND state='queued' AND kind IN ("+strings.Join(placeholders, ",")+") ORDER BY created_ms,id LIMIT 1", args...).Scan(&id)
+		const optedIn = "CASE WHEN json_valid(CAST(payload AS TEXT)) THEN COALESCE(json_extract(CAST(payload AS TEXT),'$.resumable'),0)=1 ELSE 0 END"
+		filter := " AND NOT (" + optedIn + ")"
+		if req.Resumable && s.resumableReady.Load() {
+			filter = " AND (NOT (" + optedIn + ") OR (EXISTS(SELECT 1 FROM resumable_artifacts a WHERE a.job_id=remote_jobs.id AND a.scope=remote_jobs.scope) AND EXISTS(SELECT 1 FROM remote_payload_identity p WHERE p.job_id=remote_jobs.id AND p.scope=remote_jobs.scope)))"
+		}
+		if s.artifacts != nil {
+			filter += " AND NOT EXISTS(SELECT 1 FROM remote_artifacts a WHERE a.job_id=remote_jobs.id AND a.scope=remote_jobs.scope AND NOT EXISTS(SELECT 1 FROM remote_payload_identity p WHERE p.job_id=remote_jobs.id AND p.scope=remote_jobs.scope))"
+		}
+		if s.resumableReady.Load() {
+			filter += " AND NOT EXISTS(SELECT 1 FROM resumable_artifacts a WHERE a.job_id=remote_jobs.id AND a.scope=remote_jobs.scope AND NOT EXISTS(SELECT 1 FROM remote_payload_identity p WHERE p.job_id=remote_jobs.id AND p.scope=remote_jobs.scope))"
+		}
+		if denyTransfers {
+			filter += " AND kind NOT IN ('media_download','media_hls_download')"
+		}
+		e = tx.QueryRowContext(ctx, "SELECT id FROM remote_jobs WHERE scope=? AND state='queued' AND kind IN ("+strings.Join(placeholders, ",")+")"+filter+" ORDER BY created_ms,id LIMIT 1", args...).Scan(&id)
 		if errors.Is(e, sql.ErrNoRows) {
 			return nil, nil
 		}
 		if e != nil {
 			return nil, e
 		}
-		j, e := scanJob(tx.QueryRowContext(ctx, "UPDATE remote_jobs SET state='leased',owner_id=?,fence_hash=?,lease_until_ms=?,updated_ms=? WHERE id=? AND state='queued' RETURNING "+jobCols, d.ID, hashToken(fence), now+s.ttl.Milliseconds(), now, id))
+		// Claim validates the enqueue-time payload identity before a lease reaches an agent.
+		// Heartbeat/Finish checks are too late: the agent could already have started a provider-side effect.
+		j, e := scanJob(tx.QueryRowContext(ctx, "SELECT "+jobCols+" FROM remote_jobs WHERE id=? AND state='queued'", id))
+		if errors.Is(e, ErrConflict) {
+			// Invalid or non-canonical payload bytes cannot be dispatched or hashed safely.
+			// Preserve them for operator review.
+			if _, updateErr := tx.ExecContext(ctx, "UPDATE remote_jobs SET state='needs_review',owner_id='',fence_hash=NULL,lease_until_ms=0,reason='payload_changed',updated_ms=? WHERE id=? AND state='queued'", now, id); updateErr != nil {
+				return nil, updateErr
+			}
+			return nil, nil
+		}
 		if e != nil {
+			return nil, e
+		}
+		if e = pinQueuedRemotePayload(ctx, tx, j); e != nil {
+			if !errors.Is(e, ErrConflict) {
+				return nil, e
+			}
+			// Missing post-migration pins and changed payloads are durable review work, not claimable jobs.
+			res, updateErr := tx.ExecContext(ctx, "UPDATE remote_jobs SET state='needs_review',owner_id='',fence_hash=NULL,lease_until_ms=0,reason='payload_changed',updated_ms=? WHERE id=? AND state='queued' AND payload=? AND updated_ms=?", now, j.ID, []byte(j.Payload), j.UpdatedMS)
+			if updateErr != nil {
+				return nil, updateErr
+			}
+			changed, updateErr := res.RowsAffected()
+			if updateErr != nil {
+				return nil, updateErr
+			}
+			if changed != 1 {
+				return nil, nil
+			}
+			return nil, nil
+		}
+		// The same transaction holds SQLite's writer lock; repeat the exact payload/revision fence in the lease update.
+		j, e = scanJob(tx.QueryRowContext(ctx, "UPDATE remote_jobs SET state='leased',owner_id=?,fence_hash=?,lease_until_ms=?,updated_ms=? WHERE id=? AND state='queued' AND payload=? AND updated_ms=? RETURNING "+jobCols, d.ID, hashToken(fence), now+s.ttl.Milliseconds(), now, id, []byte(j.Payload), j.UpdatedMS))
+		if e != nil {
+			if errors.Is(e, ErrNotFound) {
+				return nil, nil
+			}
 			return nil, e
 		}
 		return &Lease{Job: j, Fence: fence}, nil
@@ -635,7 +767,7 @@ func (s *Coordinator) Claim(ctx context.Context, bearer string, req ClaimRequest
 }
 
 func (s *Coordinator) Heartbeat(ctx context.Context, bearer string, req HeartbeatRequest) (Job, error) {
-	if !validToken(req.JobID) || !validToken(req.Fence) {
+	if !validToken(req.JobID) || !validToken(req.Fence) || !artifactSHA.MatchString(req.PayloadSHA256) {
 		return Job{}, ErrInvalid
 	}
 	return transact(ctx, s, func(tx *sql.Tx, now int64) (Job, error) {
@@ -646,18 +778,28 @@ func (s *Coordinator) Heartbeat(ctx context.Context, bearer string, req Heartbea
 		if _, e = expire(ctx, tx, now); e != nil {
 			return Job{}, e
 		}
-		j, e := scanJob(tx.QueryRowContext(ctx, "UPDATE remote_jobs SET lease_until_ms=?,updated_ms=? WHERE id=? AND scope=? AND owner_id=? AND fence_hash=? AND state='leased' AND lease_until_ms>? RETURNING "+jobCols, now+s.ttl.Milliseconds(), now, req.JobID, d.Scope, d.ID, hashToken(req.Fence), now))
+		j, e := scanJob(tx.QueryRowContext(ctx, "SELECT "+jobCols+" FROM remote_jobs WHERE id=? AND scope=? AND owner_id=? AND fence_hash=? AND state='leased' AND lease_until_ms>?", req.JobID, d.Scope, d.ID, hashToken(req.Fence), now))
 		if errors.Is(e, ErrNotFound) {
 			return Job{}, ErrConflict
 		}
-		return j, e
+		if e != nil {
+			return Job{}, e
+		}
+		if e = s.checkPayloadFence(ctx, tx, j, req.PayloadSHA256, false); e != nil {
+			return Job{}, e
+		}
+		return scanJob(tx.QueryRowContext(ctx, `UPDATE remote_jobs SET lease_until_ms=?,updated_ms=?
+			WHERE id=? AND scope=? AND owner_id=? AND fence_hash=? AND state='leased' AND lease_until_ms>?
+			AND payload=? AND updated_ms=? RETURNING `+jobCols,
+			now+s.ttl.Milliseconds(), now, j.ID, d.Scope, d.ID, hashToken(req.Fence), now, []byte(j.Payload), j.UpdatedMS))
 	})
 }
 
 // Finish allows an exact repeat of an already committed agent result, but never
 // accepts a result from an expired/revoked lease or rewrites a terminal state.
 func (s *Coordinator) Finish(ctx context.Context, bearer string, req FinishRequest) (Job, error) {
-	if !validToken(req.JobID) || !validToken(req.Fence) || (req.State != StateSucceeded && req.State != StateFailed && req.State != StateNeedsReview) {
+	if !validToken(req.JobID) || !validToken(req.Fence) || !artifactSHA.MatchString(req.PayloadSHA256) ||
+		(req.State != StateSucceeded && req.State != StateFailed && req.State != StateNeedsReview) {
 		return Job{}, ErrInvalid
 	}
 	result, err := canonicalObject(req.Result)
@@ -672,22 +814,38 @@ func (s *Coordinator) Finish(ctx context.Context, bearer string, req FinishReque
 		if _, e = expire(ctx, tx, now); e != nil {
 			return Job{}, e
 		}
-		var state string
-		var finished int
-		var stored []byte
-		e = tx.QueryRowContext(ctx, "SELECT state,agent_finished,result FROM remote_jobs WHERE id=? AND scope=? AND owner_id=? AND fence_hash=?", req.JobID, d.Scope, d.ID, hashToken(req.Fence)).Scan(&state, &finished, &stored)
-		if errors.Is(e, sql.ErrNoRows) {
+		j, e := scanJob(tx.QueryRowContext(ctx, "SELECT "+jobCols+" FROM remote_jobs WHERE id=? AND scope=? AND owner_id=? AND fence_hash=?", req.JobID, d.Scope, d.ID, hashToken(req.Fence)))
+		if errors.Is(e, ErrNotFound) {
 			return Job{}, ErrConflict
 		}
 		if e != nil {
 			return Job{}, e
 		}
-		if state != StateLeased {
-			if finished != 1 || state != req.State || !bytes.Equal(stored, result) {
+		if e = s.checkPayloadFence(ctx, tx, j, req.PayloadSHA256, false); e != nil {
+			return Job{}, e
+		}
+		var finished int
+		if e = tx.QueryRowContext(ctx, "SELECT agent_finished FROM remote_jobs WHERE id=?", req.JobID).Scan(&finished); e != nil {
+			return Job{}, e
+		}
+		if j.State != StateLeased {
+			if finished != 1 || j.State != req.State || !bytes.Equal(j.Result, result) {
 				return Job{}, ErrConflict
 			}
-			return scanJob(tx.QueryRowContext(ctx, "SELECT "+jobCols+" FROM remote_jobs WHERE id=?", req.JobID))
+			return j, nil
 		}
-		return scanJob(tx.QueryRowContext(ctx, "UPDATE remote_jobs SET state=?,result=?,agent_finished=1,updated_ms=? WHERE id=? AND state='leased' AND lease_until_ms>? RETURNING "+jobCols, req.State, []byte(result), now, req.JobID, now))
+		_, resumable := optedInDownload(j)
+		if resumable && req.State == StateSucceeded {
+			if !s.resumableReady.Load() {
+				return Job{}, ErrConflict
+			}
+			if e = verifyResumableJobResult(ctx, tx, d, req, result); e != nil {
+				return Job{}, e
+			}
+		}
+		return scanJob(tx.QueryRowContext(ctx, `UPDATE remote_jobs SET state=?,result=?,agent_finished=1,updated_ms=?
+				WHERE id=? AND scope=? AND owner_id=? AND fence_hash=? AND state='leased' AND lease_until_ms>?
+				AND payload=? AND updated_ms=? RETURNING `+jobCols,
+			req.State, []byte(result), now, j.ID, d.Scope, d.ID, hashToken(req.Fence), now, []byte(j.Payload), j.UpdatedMS))
 	})
 }

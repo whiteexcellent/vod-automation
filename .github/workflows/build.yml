@@ -47,42 +47,51 @@ jobs:
           Pop-Location
       - name: Verify distribution boundary and deterministic archive
         shell: pwsh
-        run: node --test packaging/bundle.test.mjs
+        run: node --test --test-concurrency=1 --test-timeout=120000 packaging/linux-delivery.test.mjs packaging/bundle.test.mjs packaging/release-evidence.test.mjs packaging/ci-distribution-contract.test.mjs packaging/sbom.test.mjs packaging/windows/installer-localization.test.mjs packaging/windows/installer-lifecycle.test.mjs
+      - name: Freeze independent Windows source before packaging
+        id: windows_source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sourceStatus = @(git status --porcelain=v1 --untracked-files=all)
+          if ($sourceStatus.Count -ne 0) { throw 'Windows source must be clean' }
+          $sourceHead = git rev-parse --verify HEAD
+          if ($sourceHead -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid source HEAD' }
+          $sourceDir = Join-Path $env:RUNNER_TEMP ('vod-windows-source-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $sourceDir | Out-Null
+          $sourceFreeze = Join-Path $sourceDir 'source-before.sha256'
+          $sourceSha = node packaging/ci-windows-delivery.mjs freeze $sourceFreeze
+          if ($sourceSha -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid source snapshot hash' }
+          if ((git rev-parse --verify HEAD) -cne $sourceHead) { throw 'Source HEAD changed' }
+          if (@(git status --porcelain=v1 --untracked-files=all).Count -ne 0) { throw 'Source changed during freeze' }
+          @("freeze=$sourceFreeze", "sha256=$sourceSha", "head=$sourceHead") >> $env:GITHUB_OUTPUT
       - name: Build installer and portable bundle
         shell: pwsh
         run: ./scripts/Build-Windows.ps1
       - name: Verify staged bundle, portable ZIP and release checksums
         shell: pwsh
+        env:
+          VOD_CI_SOURCE_FREEZE: ${{ steps.windows_source.outputs.freeze }}
+          VOD_CI_SOURCE_SHA: ${{ steps.windows_source.outputs.sha256 }}
+          VOD_CI_SOURCE_HEAD: ${{ steps.windows_source.outputs.head }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:VOD_CI_SOURCE_SHA -cnotmatch '^[a-f0-9]{64}$' -or $env:VOD_CI_SOURCE_HEAD -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid independent source pin' }
+          if ((git rev-parse --verify HEAD) -cne $env:VOD_CI_SOURCE_HEAD) { throw 'Source HEAD changed' }
+          if (@(git status --porcelain=v1 --untracked-files=all).Count -ne 0) { throw 'Source changed after freeze' }
           $name = 'vod-automation-studio-0.3.2-windows-amd64'
-          node packaging/bundle.mjs verify "dist/$name" windows-amd64 0.3.2
-          $out = Join-Path $env:RUNNER_TEMP ('vod-zip-' + [Guid]::NewGuid().ToString('N'))
-          Expand-Archive -LiteralPath "dist/$name.zip" -DestinationPath $out
-          node packaging/bundle.mjs verify $out windows-amd64 0.3.2
-          $manifest = Get-Content -LiteralPath (Join-Path $out 'MANIFEST.json') -Raw | ConvertFrom-Json
-          if ($manifest.webBuild -ne 'fresh' -or !$manifest.installer) { throw 'Incomplete release build' }
-          $expected = @("$name.zip","$name-setup.exe")
-          $sums = @(Get-Content -LiteralPath "dist/$name-SHA256SUMS.txt")
-          if ($sums.Count -ne $expected.Count) { throw 'Unexpected release checksum count' }
-          foreach ($line in $sums) {
-            if ($line -notmatch '^([a-f0-9]{64})  ([a-z0-9.-]+)$') { throw 'Invalid release checksum line' }
-            $file = $Matches[2]
-            $hash = $Matches[1]
-            if ($file -cnotin $expected) { throw "Unexpected release checksum file: $file" }
-            if ((Get-FileHash -LiteralPath "dist/$file" -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash) {
-              throw "Release checksum mismatch: $file"
-            }
-            $expected = @($expected | Where-Object { $_ -cne $file })
-          }
-          if ($expected.Count -ne 0) { throw 'Missing release checksum' }
+          node packaging/ci-windows-delivery.mjs verify "dist/$name" 0.3.2 $env:VOD_CI_SOURCE_FREEZE $env:VOD_CI_SOURCE_SHA $env:VOD_CI_SOURCE_HEAD
+          if ((git rev-parse --verify HEAD) -cne $env:VOD_CI_SOURCE_HEAD) { throw 'Source HEAD changed during verification' }
+          if (@(git status --porcelain=v1 --untracked-files=all).Count -ne 0) { throw 'Source changed during verification' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-amd64
           path: |
-            dist/*-windows-amd64.zip
-            dist/*-windows-amd64-setup.exe
-            dist/*-windows-amd64-SHA256SUMS.txt
+            dist/vod-automation-studio-0.3.2-windows-amd64.zip
+            dist/vod-automation-studio-0.3.2-windows-amd64-setup.exe
+            dist/vod-automation-studio-0.3.2-windows-amd64-SHA256SUMS.txt
           if-no-files-found: error
 
   linux:
@@ -109,24 +118,82 @@ jobs:
           go mod verify
           go test -mod=readonly -count=1 ./...
           go vet -mod=readonly ./...
+      - name: Race detector (Linux concurrency and durable state)
+        env:
+          CGO_ENABLED: '1'
+          CC: gcc
+        run: go test -mod=readonly -race -count=1 -p 1 -timeout 5m ./internal/jobs ./internal/download ./internal/chat ./internal/kick ./internal/oauth ./internal/youtube ./internal/core ./internal/remote
+      - name: Real FFmpeg multitrack and chat regression
+        env:
+          VOD_COMPOSITION_FFMPEG_TEST: '1'
+          VOD_CHATRENDER_FFMPEG_TEST: '1'
+        run: |
+          ffmpeg -version
+          ffprobe -version
+          go test -mod=readonly -count=1 -timeout 5m ./internal/composition ./internal/chatrender ./internal/core ./internal/media
       - name: Verify distribution boundary and deterministic archive
-        run: node --test packaging/bundle.test.mjs
-      - name: Package server
-        run: bash scripts/build-linux.sh
-      - name: Verify staged bundle, archive contents and release checksums
+        run: node --test --test-concurrency=1 --test-timeout=120000 packaging/linux-delivery.test.mjs packaging/bundle.test.mjs packaging/release-evidence.test.mjs packaging/ci-distribution-contract.test.mjs packaging/sbom.test.mjs
+      - name: Freeze independent Linux source before packaging
+        id: linux_source
+        shell: bash
         run: |
           set -euo pipefail
+          umask 077
+          source_status="$(git status --porcelain=v1 --untracked-files=all)"
+          [[ -z "$source_status" ]]
+          source_head="$(git rev-parse --verify HEAD)"
+          [[ "$source_head" =~ ^[a-f0-9]{40}$ ]]
+          source_dir="$(mktemp -d "$RUNNER_TEMP/vod-linux-source-XXXXXXXX")"
+          source_freeze="$source_dir/source-before.sha256"
+          source_sha="$(node packaging/bundle.mjs capture-linux-source "$source_freeze")"
+          [[ "$source_sha" =~ ^[a-f0-9]{64}$ ]]
+          node packaging/bundle.mjs check-linux-source "$source_freeze" "$source_sha"
+          [[ "$(git rev-parse --verify HEAD)" == "$source_head" ]]
+          printf 'freeze=%s\nsha256=%s\nhead=%s\n' "$source_freeze" "$source_sha" "$source_head" >> "$GITHUB_OUTPUT"
+      - name: Package server
+        run: bash scripts/build-linux.sh
+      - name: Verify packaged service syntax (no service activation)
+        run: |
+          set -euo pipefail
+          unit_dir="$(mktemp -d "$RUNNER_TEMP/vod-unit-XXXXXXXX")"
+          bundle="$PWD/dist/vod-automation-studio-0.3.2-linux-amd64"
+          sed "s|/opt/vod-automation/|$bundle/|g" "$bundle/vod-automation.service" > "$unit_dir/vod-automation.service"
+          sed "s|/opt/vod-automation/|$bundle/|g" "$bundle/vod-automation-backup-template.service" > "$unit_dir/vod-automation-backup@.service"
+          cp -- "$bundle/vod-automation-backup-template.timer" "$unit_dir/vod-automation-backup@.timer"
+          systemd-analyze verify "$unit_dir/vod-automation.service" "$unit_dir/vod-automation-backup@.service" "$unit_dir/vod-automation-backup@.timer"
+      - name: Verify staged bundle, archive contents and release checksums
+        shell: bash
+        env:
+          VOD_CI_SOURCE_FREEZE: ${{ steps.linux_source.outputs.freeze }}
+          VOD_CI_SOURCE_SHA: ${{ steps.linux_source.outputs.sha256 }}
+          VOD_CI_SOURCE_HEAD: ${{ steps.linux_source.outputs.head }}
+        run: |
+          set -euo pipefail
+          [[ "$VOD_CI_SOURCE_SHA" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$VOD_CI_SOURCE_HEAD" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$VOD_CI_SOURCE_FREEZE" == "$RUNNER_TEMP"/vod-linux-source-*/source-before.sha256 ]]
+          node packaging/bundle.mjs check-linux-source "$VOD_CI_SOURCE_FREEZE" "$VOD_CI_SOURCE_SHA"
+          [[ "$(git rev-parse --verify HEAD)" == "$VOD_CI_SOURCE_HEAD" ]]
+          source_status="$(git status --porcelain=v1 --untracked-files=all)"
+          [[ -z "$source_status" ]]
           name=vod-automation-studio-0.3.2-linux-amd64
-          node packaging/bundle.mjs verify "dist/$name" linux-amd64 0.3.2
+          node packaging/bundle.mjs verify-linux-delivery "dist/$name" 0.3.2 "$VOD_CI_SOURCE_SHA"
+          node --input-type=module -e 'import {readFileSync} from "node:fs"; const m=JSON.parse(readFileSync(process.argv[1],"utf8")); if(m.webBuild!=="fresh"||m.sourceRevision?.commit!==process.argv[2]||m.sourceRevision?.dirty!==false)process.exit(1)' "dist/$name/MANIFEST.json" "$VOD_CI_SOURCE_HEAD"
           (cd dist && sha256sum -c "$name-SHA256SUMS.txt")
+          node scripts/pack-linux.mjs --verify "dist/$name" "dist/$name.tar.gz" "$VOD_CI_SOURCE_SHA"
           extracted="$(mktemp -d "$RUNNER_TEMP/vod-archive-XXXXXXXX")"
           tar -xzf "dist/$name.tar.gz" -C "$extracted"
-          node packaging/bundle.mjs verify "$extracted/$name" linux-amd64 0.3.2
-          node scripts/Test-PackagedCore.mjs "$extracted/$name" 0.3.2-dev
+          node packaging/bundle.mjs verify-linux-delivery "$extracted/$name" 0.3.2 "$VOD_CI_SOURCE_SHA"
+          cmp -- "dist/$name/MANIFEST.json" "$extracted/$name/MANIFEST.json"
           test -x "$extracted/$name/vod-core"
           test -x "$extracted/$name/vod-maintenance"
+          test -x "$extracted/$name/install.sh"
+          test -x "$extracted/$name/preflight.sh"
+          test -x "$extracted/$name/uninstall.sh"
+          test -f "$extracted/$name/vod-automation-backup-template.service"
+          test -f "$extracted/$name/vod-automation-backup-template.timer"
           (cd "$extracted/$name" && sha256sum -c SHA256SUMS.txt)
-          node --input-type=module -e 'import {readFileSync} from "node:fs"; if(JSON.parse(readFileSync(process.argv[1])).webBuild!=="fresh")process.exit(1)' "$extracted/$name/MANIFEST.json"
+          node scripts/Test-PackagedCore.mjs "$extracted/$name" 0.3.2-dev
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: linux-amd64

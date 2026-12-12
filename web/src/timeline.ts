@@ -1,3 +1,6 @@
+import { isHardwareEncoder } from './api.ts'
+import type { HardwareEncoder, MediaExportPayload } from './api.ts'
+
 export type ExportMode = 'auto' | 'copy' | 'encode'
 export interface Clip { id: string; asset_id: string; start_ms: number; end_ms: number }
 export interface EditDocument { schema_version: 1; segments: Clip[]; export_mode: ExportMode }
@@ -60,12 +63,14 @@ export function acceptJobUpdate(current: string, incoming: string, currentOrder:
   if (!Number.isFinite(a)) return true
   return b > a || b === a && incomingOrder >= currentOrder
 }
-export function cancelEligible(job: { state: string; cancel_requested: boolean }): boolean {
-  return ['queued', 'running', 'waiting_space'].includes(job.state) && !job.cancel_requested
+export function cancelEligible(job: { kind?: string; state: string; cancel_requested: boolean }): boolean {
+  return (['queued', 'running', 'waiting_space'].includes(job.state) || (job.state === 'needs_review' && ['media_download','media_hls_download'].includes(job.kind || ''))) && !job.cancel_requested
 }
-export function resumeEligible(job: { kind: string; state: string }): boolean {
-  return (job.state === 'waiting_space' && ['media_export', 'media_download', 'media_hls_download', 'chat_overlay', 'composition_export', 'youtube_upload'].includes(job.kind)) ||
-    (job.state === 'needs_review' && ['youtube_upload', 'media_download', 'media_hls_download'].includes(job.kind))
+export function resumeEligible(job: { kind: string; state: string; cancel_requested?: boolean }): boolean {
+  if (job.kind === 'multitrack_full_export') return job.state === 'canceled' ? job.cancel_requested === true : !job.cancel_requested && ['waiting_space','needs_review'].includes(job.state)
+  if (job.cancel_requested) return false
+  return (job.state === 'waiting_space' && ['media_export', 'media_download', 'media_hls_download', 'chat_overlay', 'composition_export', 'multitrack_export','multitrack_preview', 'media_proxy', 'youtube_upload','channel_archive'].includes(job.kind)) ||
+    (job.state === 'needs_review' && ['youtube_upload', 'media_download', 'media_hls_download', 'youtube_metadata', 'youtube_playlist_add', 'media_proxy','channel_archive'].includes(job.kind))
 }
 export const historyFor = (doc: EditDocument): History => ({ past: [], present: doc, future: [] })
 export function edit(history: History, doc: EditDocument): History {
@@ -107,11 +112,12 @@ export function moveClip(doc: EditDocument, id: string, delta: number): EditDocu
   result.splice(target, 0, clip)
   return { ...doc, segments: result }
 }
-export function exportPayload(doc: EditDocument, name: string) {
+export function exportPayload(doc: EditDocument, name: string, hardwareEncoder?: HardwareEncoder): MediaExportPayload {
   return {
     segments: doc.segments.map(({ asset_id, start_ms, end_ms }) => ({ asset_id, start_ms, end_ms })),
     mode: doc.export_mode,
-    name: name.trim()
+    name: name.trim(),
+    ...(doc.export_mode === 'encode' && isHardwareEncoder(hardwareEncoder) ? { hardware_encoder: hardwareEncoder } : {})
   }
 }
 export function exportAllowed(doc: EditDocument): boolean {

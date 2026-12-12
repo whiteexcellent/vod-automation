@@ -144,12 +144,12 @@ func TestTLSLifecycleAndScope(t *testing.T) {
 	queued(t, s, "studio", "job-2")
 	_, err = c.Claim(ctx, a.Bearer, ClaimRequest{AttemptID: token(t)})
 	expectErr(t, err, ErrConflict)
-	hb := HeartbeatRequest{JobID: j.ID, Fence: l.Fence}
+	hb := HeartbeatRequest{JobID: j.ID, Fence: l.Fence, PayloadSHA256: l.Job.PayloadSHA256}
 	_, err = c.Heartbeat(ctx, other.Bearer, hb)
 	expectErr(t, err, ErrConflict)
 	_, err = c.Heartbeat(ctx, outside.Bearer, hb)
 	expectErr(t, err, ErrConflict)
-	_, err = c.Heartbeat(ctx, a.Bearer, HeartbeatRequest{JobID: j.ID, Fence: token(t)})
+	_, err = c.Heartbeat(ctx, a.Bearer, HeartbeatRequest{JobID: j.ID, Fence: token(t), PayloadSHA256: l.Job.PayloadSHA256})
 	expectErr(t, err, ErrConflict)
 	advance(2 * time.Second)
 	h, err := c.Heartbeat(ctx, a.Bearer, hb)
@@ -159,7 +159,7 @@ func TestTLSLifecycleAndScope(t *testing.T) {
 	if h.LeaseUntilMS != l.Job.LeaseUntilMS+2000 {
 		t.Fatal("heartbeat did not extend lease")
 	}
-	result := FinishRequest{JobID: j.ID, Fence: l.Fence, State: StateSucceeded, Result: json.RawMessage(`{"done":true,"text":"<ok>"}`)}
+	result := FinishRequest{JobID: j.ID, Fence: l.Fence, PayloadSHA256: l.Job.PayloadSHA256, State: StateSucceeded, Result: json.RawMessage(`{"done":true,"text":"<ok>"}`)}
 	_, err = c.Finish(ctx, other.Bearer, result)
 	expectErr(t, err, ErrConflict)
 	_, err = c.Finish(ctx, outside.Bearer, result)
@@ -196,9 +196,9 @@ func TestTLSLifecycleAndScope(t *testing.T) {
 	if err = s.Revoke(ctx, a.Device.ID); err != nil {
 		t.Fatal(err)
 	}
-	_, err = c.Heartbeat(ctx, a.Bearer, HeartbeatRequest{JobID: l.Job.ID, Fence: l.Fence})
+	_, err = c.Heartbeat(ctx, a.Bearer, HeartbeatRequest{JobID: l.Job.ID, Fence: l.Fence, PayloadSHA256: l.Job.PayloadSHA256})
 	expectErr(t, err, ErrUnauthorized)
-	_, err = c.Finish(ctx, a.Bearer, FinishRequest{JobID: l.Job.ID, Fence: l.Fence, State: StateSucceeded, Result: json.RawMessage(`{}`)})
+	_, err = c.Finish(ctx, a.Bearer, FinishRequest{JobID: l.Job.ID, Fence: l.Fence, PayloadSHA256: l.Job.PayloadSHA256, State: StateSucceeded, Result: json.RawMessage(`{}`)})
 	expectErr(t, err, ErrUnauthorized)
 	got, err := s.Get(ctx, l.Job.ID)
 	if err != nil || got.State != StateNeedsReview || got.Reason != "device_revoked" {
@@ -224,9 +224,9 @@ func TestExpiryAndClockRollback(t *testing.T) {
 		t.Fatal("claim", err)
 	}
 	advance(5 * time.Second)
-	_, err = s.Heartbeat(ctx, a.Bearer, HeartbeatRequest{JobID: j.ID, Fence: l.Fence})
+	_, err = s.Heartbeat(ctx, a.Bearer, HeartbeatRequest{JobID: j.ID, Fence: l.Fence, PayloadSHA256: l.Job.PayloadSHA256})
 	expectErr(t, err, ErrConflict)
-	_, err = s.Finish(ctx, a.Bearer, FinishRequest{JobID: j.ID, Fence: l.Fence, State: StateSucceeded, Result: json.RawMessage(`{}`)})
+	_, err = s.Finish(ctx, a.Bearer, FinishRequest{JobID: j.ID, Fence: l.Fence, PayloadSHA256: l.Job.PayloadSHA256, State: StateSucceeded, Result: json.RawMessage(`{}`)})
 	expectErr(t, err, ErrConflict)
 	got, err := s.Get(ctx, j.ID)
 	if err != nil || got.State != StateNeedsReview || got.Reason != "lease_expired" {
@@ -404,7 +404,7 @@ func TestRestartOfflineExpiryAndHashedSecrets(t *testing.T) {
 	if err != nil || got.State != StateNeedsReview || got.Reason != "lease_expired" {
 		t.Fatal("offline lease not quarantined", err)
 	}
-	_, err = s3.Finish(ctx, a.Bearer, FinishRequest{JobID: j.ID, Fence: l.Fence, State: StateSucceeded, Result: json.RawMessage(`{}`)})
+	_, err = s3.Finish(ctx, a.Bearer, FinishRequest{JobID: j.ID, Fence: l.Fence, PayloadSHA256: l.Job.PayloadSHA256, State: StateSucceeded, Result: json.RawMessage(`{}`)})
 	expectErr(t, err, ErrConflict)
 	_, err = s3.Claim(ctx, a.Bearer, req)
 	expectErr(t, err, ErrConflict)

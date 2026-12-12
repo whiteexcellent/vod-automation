@@ -40,6 +40,9 @@ type Token struct {
 	TokenType    string    `json:"token_type"`
 	Expiry       time.Time `json:"expiry"`
 	Scope        string    `json:"scope,omitempty"`
+	// Keep the protected previous credential for review, but prohibit reuse
+	// after a definitive revoked or reduced refresh grant.
+	ReauthorizationRequired bool `json:"reauthorization_required,omitempty"`
 }
 
 func (Token) String() string   { return "oauth.Token{redacted}" }
@@ -71,6 +74,7 @@ type Client struct {
 	http              *http.Client
 	store             Store
 	mu                sync.Mutex
+	reauthErr         error
 }
 
 func NewClient(cfg Config) (*Client, error) {
@@ -265,6 +269,7 @@ func (c *Client) Authorize(ctx context.Context, openBrowser func(string) error) 
 		if err := c.store.Save(ctx, t); err != nil {
 			return errors.New("oauth: saving token failed")
 		}
+		c.reauthErr = nil
 		return nil
 	}
 }
@@ -312,6 +317,7 @@ func (c *Client) Forget(ctx context.Context) error {
 	if err := c.store.Delete(ctx); err != nil {
 		return errors.New("oauth: deleting saved token failed")
 	}
+	c.reauthErr = nil
 	return nil
 }
 
@@ -319,12 +325,18 @@ func (c *Client) load(ctx context.Context) (Token, error) {
 	if err := ctx.Err(); err != nil {
 		return Token{}, err
 	}
+	if c.reauthErr != nil {
+		return Token{}, c.reauthErr
+	}
 	t, err := c.store.Load(ctx)
 	if errors.Is(err, ErrNoToken) {
 		return Token{}, ErrReauthorize
 	}
 	if err != nil {
 		return Token{}, errors.New("oauth: loading saved token failed")
+	}
+	if t.ReauthorizationRequired {
+		return Token{}, ErrReauthorize
 	}
 	return t, nil
 }
@@ -338,6 +350,16 @@ func (c *Client) refresh(ctx context.Context, old Token) (Token, error) {
 	}
 	t, err := c.exchange(ctx, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {old.RefreshToken}})
 	if err != nil {
+		if errors.Is(err, ErrReauthorize) {
+			// A forced refresh may have failed while the old access token is
+			// still unexpired. Preserve the old credential bytes, but persist
+			// the denial so neither this nor a new Client may reuse them.
+			c.reauthErr = err
+			old.ReauthorizationRequired = true
+			if saveErr := c.saveKnownRefresh(ctx, old); saveErr != nil {
+				return Token{}, errors.Join(err, saveErr)
+			}
+		}
 		return Token{}, err
 	}
 	if t.RefreshToken == "" {
@@ -349,13 +371,28 @@ func (c *Client) refresh(ctx context.Context, old Token) (Token, error) {
 	if t.Scope == "" {
 		t.Scope = strings.Join(c.scopes, " ")
 	}
+	// The provider may have rotated the refresh token. Once its response is
+	// known, preserve the replacement even if the calling job was canceled.
+	// Never issue a subsequent provider request from this detached context.
+	if err := c.saveKnownRefresh(ctx, t); err != nil {
+		if t.RefreshToken != old.RefreshToken {
+			c.reauthErr = ErrReauthorize
+		}
+		return Token{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return Token{}, err
 	}
-	if err := c.store.Save(ctx, t); err != nil {
-		return Token{}, errors.New("oauth: saving refreshed token failed")
-	}
 	return t, nil
+}
+
+func (c *Client) saveKnownRefresh(ctx context.Context, t Token) error {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := c.store.Save(saveCtx, t); err != nil {
+		return errors.New("oauth: saving refreshed token failed")
+	}
+	return nil
 }
 
 func (c *Client) exchange(ctx context.Context, form url.Values) (Token, error) {

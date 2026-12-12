@@ -57,7 +57,7 @@ func (m *YouTubeManager) addPlaylist(ctx context.Context, j jobs.Job, progress f
 		if errors.Is(e, jobs.ErrCancelRequested) {
 			return canceledBeforeEffect(e)
 		}
-		return jobs.Outcome{State: jobs.NeedsReview, Message: "Playlist operation not confirmed; inspect playlist before retrying."}
+		return jobs.Outcome{State: jobs.NeedsReview, Message: "Playlist operation not confirmed; reconcile current membership before considering any further change."}
 	}
 	b, _ := json.Marshal(map[string]any{"playlist_id": p.PlaylistID, "video_id": p.VideoID, "already_present": already})
 	return jobs.Outcome{State: jobs.Succeeded, Result: b}

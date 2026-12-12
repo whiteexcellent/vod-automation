@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import type { Asset, Health } from './api'
+  import { adminFetch,adminSession } from './admin-session'
   type Kind = 'youtube_upload' | 'youtube_metadata' | 'youtube_thumbnail' | 'youtube_playlist_add'
   type Account = { id: string; label: string; channel_id: string; created_at: string }
   type Status = { account: Account; status: string; busy: boolean; verified_at?: string }
@@ -38,13 +39,15 @@
   let alive = true
 
   async function request<T>(path: string, body?: unknown, post: boolean | 'DELETE' = false, rawBody = false): Promise<T> {
-    const response = await fetch('/api/v1' + path, {
+    const generation=adminSession.view().generation
+    const response = await adminFetch('/api/v1' + path, {
       method: post === 'DELETE' ? 'DELETE' : post || body !== undefined ? 'POST' : 'GET',
       headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : rawBody ? body as string : JSON.stringify(body),
       cache: 'no-store', signal: AbortSignal.timeout(15000)
     })
     const data = await response.json().catch(() => null)
+    if(generation!==adminSession.view().generation)throw new Error(t('Session changed. Refresh the current state.','Oturum değişti. Güncel durumu yenileyin.'))
     if (!response.ok) throw new Error(typeof data?.error === 'string' ? data.error : `HTTP ${response.status}`)
     if (post === 'DELETE' && response.status !== 204) throw new Error(t('Account removal was not confirmed. Refresh accounts.', 'Hesap silme doğrulanamadı. Hesapları yenileyin.'))
     return data as T
@@ -115,11 +118,13 @@
     }
     busy = true; error = ''; notice = ''
     const file = desktopFile
+    const generation=adminSession.view().generation
     const payload: Record<string, unknown> = { label: label.trim(), channel_id: channelID.trim() }
     try {
       let account: Account
       if (file) {
         const raw = await file.text()
+        if(!alive||!supported||generation!==adminSession.view().generation)return
         let imported: unknown
         try { imported = JSON.parse(raw) }
         catch { throw new Error(t('The selected file is not valid JSON.', 'Seçilen dosya geçerli JSON değil.')) }
@@ -194,6 +199,7 @@
     not_connected: t('Not connected', 'Bağlı değil'), saved_token: t('Saved credentials; account verification required', 'Kimlik bilgisi kayıtlı; hesap doğrulaması gerekiyor'),
     connected: t('Channel verified by core; operations recheck ownership', 'Kanal çekirdek tarafından doğrulandı; işlemlerde sahiplik tekrar kontrol edilir'), authorizing: t('Authorization in progress', 'Yetkilendirme sürüyor'),
     authorization_failed: t('Authorization failed', 'Yetkilendirme başarısız'), credential_error: t('Credential storage error', 'Kimlik bilgisi depolama hatası'),
+    reauthorization_required: t('Permission revoked or reduced; reconnect the exact channel', 'İzin kaldırılmış veya azaltılmış; aynı kanalı yeniden bağlayın'),
     channel_verification_failed: t('Configured channel could not be verified', 'Yapılandırılan kanal doğrulanamadı'),
     verification_failed: t('Saved account verification failed; retry or reconnect', 'Kayıtlı hesap doğrulanamadı; tekrar deneyin veya yeniden bağlanın')
   } as Record<string,string>)[status] || status
@@ -282,6 +288,14 @@
   }
   onMount(() => {
     let previouslySupported = false
+    let sessionGeneration=adminSession.view().generation
+    const unsubscribe=adminSession.subscribe(view=>{
+      if(view.generation===sessionGeneration)return
+      sessionGeneration=view.generation;previouslySupported=false
+      statuses={};authorizations={};accounts=[];switchAccount('');selectionVersion++
+      clientID='';clientSecret='';clearDesktopFile();confirmed=false
+      libraryAccount='';libraryVideos=[];libraryPlaylists=[];videoCursor='';playlistCursor='';chosenPlaylist=''
+    })
     let lastStatusPoll = 0
     const tick = () => {
       clock = Date.now()
@@ -301,7 +315,7 @@
     }
     tick()
     const timer = setInterval(tick, 3000)
-    return () => { alive = false; clearInterval(timer); clientSecret = ''; authorizations = {}; clearDesktopFile() }
+    return () => { alive = false; unsubscribe(); clearInterval(timer); clientSecret = ''; authorizations = {}; clearDesktopFile() }
   })
 </script>
 

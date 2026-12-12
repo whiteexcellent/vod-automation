@@ -55,7 +55,7 @@ func claimArtifact(t *testing.T, c *Client, cred Credentials, j Job) ArtifactLea
 	if err != nil || l == nil || l.Job.ID != j.ID || l.Job.OwnerID != cred.Device.ID || l.Job.Scope != cred.Device.Scope {
 		t.Fatalf("claim: %+v %v", l, err)
 	}
-	return ArtifactLease{JobID: j.ID, Fence: l.Fence}
+	return ArtifactLease{JobID: j.ID, Fence: l.Fence, PayloadSHA256: l.Job.PayloadSHA256}
 }
 
 func digest(data []byte) string {
@@ -69,7 +69,7 @@ func beginRequest(l ArtifactLease, data []byte) ArtifactBeginRequest {
 
 func finishArtifactJob(t *testing.T, c *Client, cred Credentials, l ArtifactLease, state string) {
 	t.Helper()
-	_, err := c.Finish(context.Background(), cred.Bearer, FinishRequest{JobID: l.JobID, Fence: l.Fence, State: state, Result: json.RawMessage(`{"fixture":true}`)})
+	_, err := c.Finish(context.Background(), cred.Bearer, FinishRequest{JobID: l.JobID, Fence: l.Fence, PayloadSHA256: l.PayloadSHA256, State: state, Result: json.RawMessage(`{"fixture":true}`)})
 	if err != nil {
 		t.Fatal(err)
 	}

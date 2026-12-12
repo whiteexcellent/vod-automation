@@ -10,17 +10,16 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"runtime"
 	"syscall"
 
 	"github.com/whiteexcellent/vod-automation/internal/backup"
-	"github.com/whiteexcellent/vod-automation/internal/update"
+	"github.com/whiteexcellent/vod-automation/internal/core"
 )
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+	if err := runWithInput(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "Maintenance failed:", err)
 		os.Exit(1)
 	}
@@ -31,11 +30,21 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  vod-maintenance backup  --data-dir PATH --archive NEW.zip [--metadata-only]")
 	fmt.Fprintln(w, "  vod-maintenance verify  --archive BACKUP.zip")
 	fmt.Fprintln(w, "  vod-maintenance restore --archive BACKUP.zip --data-dir NEW_DIRECTORY [--media-from DIRECTORY]")
-	fmt.Fprintln(w, "  vod-maintenance verify-update --manifest FILE --signature FILE --public-key FILE --package FILE")
+	encryptedUsage(w)
+	scheduledUsage(w)
+	installedBackupUsage(w)
+	adminEnrollmentUsage(w)
+	updateUsage(w)
+	fmt.Fprintln(w, "  vod-maintenance proxy-gc --data-dir PATH --data-id ID --asset-id ID --expected-sha256 SHA256 [--confirm]")
+	fmt.Fprintln(w, "Proxy GC previews one exact unreferenced preview; --confirm rechecks all proofs while Core is stopped. Interrupted eviction requires manual review.")
 	fmt.Fprintln(w, "Backups exclude account credentials, operational job payloads/results and unregistered media. Restored jobs require review; the queue is paused.")
 }
 
 func run(ctx context.Context, args []string, out, stderr io.Writer) error {
+	return runWithInput(ctx, args, nil, out, stderr)
+}
+
+func runWithInput(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) error {
 	if len(args) == 0 {
 		usage(stderr)
 		return errors.New("explicit maintenance command required")
@@ -45,24 +54,42 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		return nil
 	}
 	cmd := args[0]
-	if cmd == "verify-update" {
+	switch cmd {
+	case "backup-encrypted", "verify-encrypted", "restore-encrypted":
+		return runEncrypted(ctx, cmd, args[1:], in, out)
+	case "backup-schedule-key-reference":
+		return runScheduledKeyReference(ctx, args[1:], in, out)
+	case "backup-installed-arm", "backup-installed-status", "backup-installed-tick":
+		return runInstalledBackupCLI(ctx, cmd, args[1:], out)
+	case "backup-schedule-init", "backup-schedule-status", "backup-schedule-configure", "backup-schedule-run", "backup-schedule-watch", "backup-schedule-reconcile", "backup-schedule-abandon", "backup-schedule-retention", "backup-schedule-key-provision", "backup-schedule-key-status":
+		return runScheduledCLI(ctx, cmd, args[1:], in, out)
+	case "admin-enroll", "admin-rotate":
+		return runAdminEnrollment(ctx, cmd, args[1:], in, out)
+	case "verify-update", "plan-update", "stage-update", "inspect-update", "inspect-update-activation", "recover-update-stage", "abandon-update-stage":
+		return runUpdate(ctx, cmd, args[1:], out, stderr)
+	}
+	if cmd == "proxy-gc" {
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 		fs.SetOutput(stderr)
-		manifest := fs.String("manifest", "", "signed manifest JSON (absolute path)")
-		signature := fs.String("signature", "", "64-byte raw Ed25519 signature")
-		key := fs.String("public-key", "", "trusted 32-byte raw Ed25519 public key")
-		pkg := fs.String("package", "", "offline package")
-		if e := fs.Parse(args[1:]); e != nil {
-			return e
+		data := fs.String("data-dir", "", "existing absolute application data directory")
+		dataID := fs.String("data-id", "", "exact database identity")
+		assetID := fs.String("asset-id", "", "exact proxy asset ID")
+		digest := fs.String("expected-sha256", "", "exact expected proxy SHA256")
+		confirm := fs.Bool("confirm", false, "explicitly evict the verified proxy")
+		if err := fs.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				usage(out)
+				return nil
+			}
+			return err
 		}
-		if fs.NArg() != 0 {
-			return errors.New("unexpected arguments")
+		if fs.NArg() != 0 || *data == "" || *dataID == "" || *assetID == "" || *digest == "" {
+			return errors.New("exact data directory, data ID, asset ID and digest are required")
 		}
-		m, e := update.Verify(ctx, *manifest, *signature, *key, *pkg, update.CurrentVersion, runtime.GOOS, runtime.GOARCH)
-		if e != nil {
-			return e
-		}
-		return json.NewEncoder(out).Encode(m)
+		report, err := core.OfflineProxyGC(ctx, core.ProxyGCRequest{DataDir: *data, DataID: *dataID, AssetID: *assetID, ExpectedSHA256: *digest, Confirm: *confirm})
+		encoder := json.NewEncoder(out)
+		encoder.SetIndent("", "  ")
+		return errors.Join(err, encoder.Encode(report))
 	}
 	switch cmd {
 	case "backup", "verify", "restore":

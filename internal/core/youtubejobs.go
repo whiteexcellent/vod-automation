@@ -21,7 +21,9 @@ import (
 	"github.com/whiteexcellent/vod-automation/internal/assets"
 	"github.com/whiteexcellent/vod-automation/internal/jobs"
 	"github.com/whiteexcellent/vod-automation/internal/oauth"
+	"github.com/whiteexcellent/vod-automation/internal/resource"
 	"github.com/whiteexcellent/vod-automation/internal/securestore"
+	"github.com/whiteexcellent/vod-automation/internal/transferbudget"
 	"github.com/whiteexcellent/vod-automation/internal/youtube"
 )
 
@@ -240,13 +242,15 @@ func (m *YouTubeManager) Status(ctx context.Context, id string) (map[string]any,
 	if err != nil {
 		return nil, err
 	}
-	_, err = s.Load(ctx)
+	token, err := s.Load(ctx)
 	status := "not_connected"
 	if err == nil {
 		status = "saved_token"
 		// A token without its client configuration is not usable.
 		if _, e := m.credential(ctx, id); e != nil {
 			status = "credential_error"
+		} else if token.ReauthorizationRequired {
+			status = "reauthorization_required"
 		}
 	} else if !errors.Is(err, oauth.ErrNoToken) && !protectedDeleteMissing(err) {
 		status = "credential_error"
@@ -264,7 +268,7 @@ func (m *YouTubeManager) Status(ctx context.Context, id string) (map[string]any,
 			verifiedAt = time.Time{}
 		}
 	} else if x == "authorizing" || x == "authorization_failed" || x == "channel_verification_failed" || x == "verification_failed" {
-		if status != "credential_error" {
+		if status != "credential_error" && (status != "reauthorization_required" || x == "authorizing") {
 			status = x
 		}
 	} else if x == "credential_error" {
@@ -613,7 +617,7 @@ func (m *YouTubeManager) Validate(ctx context.Context, r jobs.Request) error {
 		if _, err := m.store.YouTubeAccount(ctx, p.AccountID); err != nil {
 			return err
 		}
-		a, err := m.store.Asset(ctx, p.AssetID)
+		a, err := finalMediaAsset(ctx, m.store, p.AssetID)
 		if err != nil {
 			return err
 		}
@@ -624,7 +628,7 @@ func (m *YouTubeManager) Validate(ctx context.Context, r jobs.Request) error {
 		return err
 	case "youtube_metadata", "youtube_thumbnail":
 		var p videoEditPayload
-		if strictJSON(r.Payload, &p) != nil || !ytVideoID.MatchString(p.VideoID) {
+		if strictJSON(r.Payload, &p) != nil || !localID.MatchString(p.AccountID) || !ytVideoID.MatchString(p.VideoID) {
 			return jobs.ErrInvalid
 		}
 		if _, err := m.store.YouTubeAccount(ctx, p.AccountID); err != nil {
@@ -656,7 +660,36 @@ func (m *YouTubeManager) beginEffect(ctx context.Context, j jobs.Job) error {
 	if j.LeaseToken == "" {
 		return jobs.ErrLeaseLost
 	}
-	return m.store.BeginEffect(ctx, j.ID, j.LeaseToken)
+	if err := CheckWorkflowEffect(ctx); err != nil {
+		return err
+	}
+	return m.store.BeginEffectChecked(ctx, j)
+}
+
+// youtubeAccountingHooks uses only the exact runner admission for active
+// accounting. Existing trusted callers may use the legacy path only while
+// the ledger and advanced transfer policy are inactive. No active ledger or
+// configured policy may silently fall back to unmetered payload.
+func (m *YouTubeManager) youtubeAccountingHooks(ctx context.Context, j jobs.Job) (*transferbudget.Hooks, int64, error) {
+	if j.Kind != "youtube_upload" && j.Kind != "youtube_thumbnail" {
+		return nil, 0, jobs.ErrInvalid
+	}
+	settings, err := m.store.Resources(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	if jobs.LocalTransferBudgetOptedIn(ctx, j) {
+		h, e := m.store.NewLocalTransferBudgetHooks(ctx, j, resource.Upload, 0)
+		return h, settings.UploadBytesPerSecond, e
+	}
+	h, err := m.store.NewResourceBudgetHooks(ctx, j, resource.Upload, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	if h != nil {
+		return nil, 0, jobs.ErrResourceBudgetInactive
+	}
+	return nil, settings.UploadBytesPerSecond, nil
 }
 
 func canceledBeforeEffect(err error) jobs.Outcome {
@@ -728,10 +761,10 @@ func (m *YouTubeManager) checkpoint(account, id string, progress func(int) error
 }
 func (m *YouTubeManager) CanResume(ctx context.Context, j jobs.Job) error {
 	var p uploadPayload
-	if j.Kind != "youtube_upload" || (j.State != jobs.NeedsReview && j.State != jobs.WaitingSpace) || strictJSON(j.Payload, &p) != nil {
+	if j.Kind != "youtube_upload" || j.CancelRequested || (j.State != jobs.NeedsReview && j.State != jobs.WaitingSpace) || strictJSON(j.Payload, &p) != nil {
 		return jobs.ErrConflict
 	}
-	if j.State == jobs.WaitingSpace && !j.FreshUploadRetry {
+	if j.State == jobs.WaitingSpace && (!j.FreshUploadRetry || len(j.Result) != 0) {
 		return jobs.ErrConflict
 	}
 	cp, err := m.checkpoint(p.AccountID, j.ID, nil)
@@ -742,39 +775,118 @@ func (m *YouTubeManager) CanResume(ctx context.Context, j jobs.Job) error {
 	if errors.Is(err, youtube.ErrCheckpointNotFound) && j.State == jobs.WaitingSpace && j.FreshUploadRetry {
 		return nil
 	}
-	if err != nil || saved.SourceVerificationFailed || (saved.Video.ID != "" && !validCompletedCheckpoint(saved)) || (saved.Video.ID == "" && !youtube.ValidResumableCheckpoint(saved)) {
+	if err != nil {
 		return jobs.ErrConflict
+	}
+	// A proven fresh disk wait cannot also have a provider checkpoint.
+	if j.State == jobs.WaitingSpace || j.FreshUploadRetry {
+		return jobs.ErrConflict
+	}
+	account, accountErr := m.store.YouTubeAccount(ctx, p.AccountID)
+	if accountErr != nil {
+		return accountErr
+	}
+	if saved.Video.ID != "" {
+		_, err = completedUploadEvidence(j, p, saved, account.ChannelID)
+		return err
+	}
+	if len(j.Result) != 0 || !youtube.ValidResumableCheckpointForChannel(saved, account.ChannelID) {
+		return jobs.ErrConflict
+	}
+	if err = saved.RetryReady(time.Now()); err != nil {
+		return errors.Join(jobs.ErrConflict, err)
 	}
 	return nil
 }
 
-func validCompletedCheckpoint(cp youtube.Checkpoint) bool {
-	return !cp.SourceVerificationFailed && ytVideoID.MatchString(cp.Video.ID) && cp.SourceSize > 0 && cp.Offset == cp.SourceSize && cp.SessionURL == ""
+// Completed legacy checkpoints may omit the top-level channel, but the
+// protected provider video itself must identify the exact configured channel.
+// A current top-level channel, when present, must agree with that identity.
+func validCompletedCheckpoint(cp youtube.Checkpoint, channel string) bool {
+	return !cp.SourceVerificationFailed && ytVideoID.MatchString(cp.Video.ID) &&
+		ytChannelID.MatchString(channel) && cp.Video.Snippet.ChannelID == channel &&
+		(cp.ChannelID == "" || cp.ChannelID == channel) &&
+		cp.SourceSize > 0 && cp.SourceSize <= youtube.MaxVideoSize &&
+		cp.Offset == cp.SourceSize && cp.SessionURL == ""
+}
+
+// The protected receipt and the durable public job result are independent
+// evidence. Never choose one silently if they identify different videos.
+// A successful thumbnail result also prevents a redundant mutation.
+func completedUploadEvidence(j jobs.Job, p uploadPayload, cp youtube.Checkpoint, channel string) (bool, error) {
+	if j.CancelRequested || !validCompletedCheckpoint(cp, channel) {
+		return false, jobs.ErrConflict
+	}
+	switch p.Privacy {
+	case "", youtube.Private, youtube.Unlisted:
+	case youtube.Public:
+		if !p.ConfirmPublic {
+			return false, jobs.ErrConflict
+		}
+	default:
+		return false, jobs.ErrConflict
+	}
+	if len(j.Result) == 0 {
+		return false, nil
+	}
+	var prior struct {
+		Video        youtube.Video `json:"video"`
+		ThumbnailSet *bool         `json:"thumbnail_set"`
+		ReviewStage  string        `json:"review_stage"`
+	}
+	if json.Unmarshal(j.Result, &prior) != nil || prior.Video.ID != cp.Video.ID ||
+		prior.Video.Snippet.ChannelID != channel {
+		return false, jobs.ErrConflict
+	}
+	done := prior.ThumbnailSet != nil && *prior.ThumbnailSet
+	if (done && p.ThumbnailAssetID == "") ||
+		(prior.ReviewStage != "" && (prior.ReviewStage != "thumbnail" || p.ThumbnailAssetID == "" || done)) {
+		return false, jobs.ErrConflict
+	}
+	return done, nil
+}
+
+func reviewUpload(j jobs.Job, video youtube.Video, err error) jobs.Outcome {
+	out := reviewVideo(video, err)
+	if len(j.Result) != 0 {
+		// Contradictions or new read failures must not erase durable evidence.
+		out.Result = j.Result
+	}
+	return out
 }
 
 // A completed protected checkpoint is a durable remote video identity. On an
 // explicit resume, do not open the original media or call videos.insert again.
 // Recheck ownership and the requested visibility before any thumbnail mutation.
 func (m *YouTubeManager) resumeCompletedUpload(ctx context.Context, j jobs.Job, a jobs.YouTubeAccount, yt *youtube.Client, p uploadPayload, cp youtube.Checkpoint, thumbnail []byte, progress func(int) error) jobs.Outcome {
-	if !validCompletedCheckpoint(cp) {
-		return reviewVideo(cp.Video, errors.New("completed upload checkpoint is invalid; review required"))
+	done, err := completedUploadEvidence(j, p, cp, a.ChannelID)
+	if err != nil || a.ID != p.AccountID {
+		return reviewUpload(j, cp.Video, errors.New("completed upload evidence conflicts; review required"))
+	}
+	if err = m.store.CheckLeaseChecked(ctx, j); err != nil {
+		return reviewUpload(j, cp.Video, err)
 	}
 	v, err := yt.GetVideo(ctx, cp.Video.ID)
 	if err != nil {
-		return reviewVideo(cp.Video, err)
+		return reviewUpload(j, cp.Video, err)
 	}
-	if v.Snippet.ChannelID != a.ChannelID {
-		return reviewVideo(v, errors.New("uploaded video channel is unverified"))
+	if v.ID != cp.Video.ID || v.Snippet.ChannelID != a.ChannelID {
+		return reviewUpload(j, cp.Video, errors.New("uploaded video identity is unverified"))
 	}
 	wanted := p.Privacy
 	if wanted == "" {
 		wanted = youtube.Private
 	}
 	if v.Status.Privacy != wanted || (wanted == youtube.Public && !p.ConfirmPublic) {
-		return reviewVideo(v, youtube.ErrPrivacyMismatch)
+		return reviewUpload(j, cp.Video, youtube.ErrPrivacyMismatch)
 	}
-	if err = progress(99); err != nil && p.ThumbnailAssetID != "" {
-		return reviewVideo(v, err)
+	if err = progress(99); err != nil && p.ThumbnailAssetID != "" && !done {
+		return reviewUpload(j, cp.Video, err)
+	}
+	if done {
+		// Prior successful thumbnail effect is durable. Recheck the video
+		// above, but do not reapply an already confirmed thumbnail.
+		return jobs.Outcome{State: jobs.Succeeded, Result: j.Result}
 	}
 	return m.completeUpload(ctx, j, yt, p, v, thumbnail)
 }
@@ -787,8 +899,17 @@ func (m *YouTubeManager) completeUpload(ctx context.Context, j jobs.Job, yt *you
 		if len(thumbnail) == 0 {
 			err = jobs.ErrConflict
 		} else {
-			guarded := youtube.WithMutationGuard(ctx, func(effectCtx context.Context) error { return m.beginEffect(effectCtx, j) })
-			err = yt.SetThumbnailBytes(guarded, v.ID, thumbnail)
+			var accounting *transferbudget.Hooks
+			var rate int64
+			accounting, rate, err = m.youtubeAccountingHooks(ctx, j)
+			if err == nil {
+				guarded := youtube.WithMutationGuard(ctx, func(effectCtx context.Context) error { return m.beginEffect(effectCtx, j) })
+				wanted := p.Privacy
+				if wanted == "" {
+					wanted = youtube.Private
+				}
+				err = yt.SetThumbnailBytesForPrivacyAccounted(guarded, v.ID, thumbnail, wanted, accounting, rate)
+			}
 		}
 		if err != nil {
 			data, _ := json.Marshal(map[string]any{"video": v, "thumbnail_set": false, "review_stage": "thumbnail"})
@@ -805,10 +926,11 @@ func (m *YouTubeManager) upload(ctx context.Context, j jobs.Job, progress func(i
 
 func (m *YouTubeManager) runUpload(ctx context.Context, j jobs.Job, progress func(int) error, client func(context.Context, string) (jobs.YouTubeAccount, *youtube.Client, error)) jobs.Outcome {
 	var priorVideo youtube.Video
-	hasHistory := j.Attempts > 1 && !j.FreshUploadRetry
+	var thumbnailAlreadySet bool
+	hasHistory := (j.Attempts > 1 && !j.FreshUploadRetry) || len(j.Result) != 0
 	preflight := func(err error) jobs.Outcome {
 		if hasHistory {
-			return reviewVideo(priorVideo, err)
+			return reviewUpload(j, priorVideo, err)
 		}
 		return fail(err)
 	}
@@ -831,20 +953,44 @@ func (m *YouTubeManager) runUpload(ctx context.Context, j jobs.Job, progress fun
 		if hasHistory {
 			return preflight(errors.New("existing upload checkpoint missing; new upload forbidden"))
 		}
+		if j.CancelRequested {
+			return canceledBeforeEffect(jobs.ErrCancelRequested)
+		}
 	case err != nil:
-		return reviewVideo(priorVideo, err)
+		return reviewUpload(j, priorVideo, err)
 	default:
 		hasHistory = true
 		cp.requireExisting = true
 		priorVideo = saved.Video
-		if saved.SourceVerificationFailed || (saved.Video.ID != "" && !validCompletedCheckpoint(saved)) || (saved.Video.ID == "" && !youtube.ValidResumableCheckpoint(saved)) {
+		account, accountErr := m.store.YouTubeAccount(ctx, p.AccountID)
+		if accountErr != nil {
+			return preflight(accountErr)
+		}
+		if j.FreshUploadRetry || j.CancelRequested {
+			return preflight(jobs.ErrConflict)
+		}
+		if saved.Video.ID != "" {
+			if thumbnailAlreadySet, err = completedUploadEvidence(j, p, saved, account.ChannelID); err != nil {
+				return preflight(errors.New("completed upload evidence conflicts; review required"))
+			}
+		} else if len(j.Result) != 0 || !youtube.ValidResumableCheckpointForChannel(saved, account.ChannelID) {
 			return preflight(errors.New("upload checkpoint is invalid; review required"))
+		} else if err = saved.RetryReady(time.Now()); err != nil {
+			return preflight(err)
 		}
 	}
 	if saved.Video.ID != "" {
-		_, thumbnail, thumbErr := m.thumbnailSnapshot(ctx, p.ThumbnailAssetID)
-		if thumbErr != nil {
-			return reviewVideo(saved.Video, thumbErr)
+		if err = m.store.CheckLeaseChecked(ctx, j); err != nil {
+			return preflight(err)
+		}
+		var thumbnail []byte
+		// A known successful thumbnail does not require its local asset to
+		// still exist. Pending work must use the exact digest-verified bytes.
+		if !thumbnailAlreadySet {
+			_, thumbnail, err = m.thumbnailSnapshot(ctx, p.ThumbnailAssetID)
+			if err != nil {
+				return preflight(err)
+			}
 		}
 		a, yt, clientErr := client(ctx, p.AccountID)
 		if clientErr != nil {
@@ -852,9 +998,15 @@ func (m *YouTubeManager) runUpload(ctx context.Context, j jobs.Job, progress fun
 		}
 		return m.resumeCompletedUpload(ctx, j, a, yt, p, saved, thumbnail, progress)
 	}
-	settings, err := m.store.Resources(ctx)
+	// Completed upload reconciliation above does not need the local media.
+	// Any new or unfinished transfer must use an eligible current asset.
+	want, err := finalMediaAsset(ctx, m.store, p.AssetID)
 	if err != nil {
 		return preflight(err)
+	}
+	accounting, uploadRate, err := m.youtubeAccountingHooks(ctx, j)
+	if err != nil {
+		return reviewUpload(j, priorVideo, err)
 	}
 	free, err := m.library.FreeBytes()
 	if err != nil {
@@ -862,7 +1014,7 @@ func (m *YouTubeManager) runUpload(ctx context.Context, j jobs.Job, progress fun
 	}
 	if free <= uint64(m.library.Reserve) {
 		if hasHistory {
-			return reviewVideo(priorVideo, assets.ErrSpace)
+			return preflight(assets.ErrSpace)
 		}
 		return jobs.Outcome{State: jobs.WaitingSpace, Message: "Insufficient free disk space before upload."}
 	}
@@ -871,6 +1023,9 @@ func (m *YouTubeManager) runUpload(ctx context.Context, j jobs.Job, progress fun
 		return preflight(err)
 	}
 	defer fileHandle.Close()
+	if !sameCommittedAsset(asset, want) {
+		return preflight(jobs.ErrConflict)
+	}
 	if asset.Bytes < 1 || asset.Bytes > youtube.MaxVideoSize || !strings.HasPrefix(assets.MediaType(asset.Name), "video/") {
 		return preflight(jobs.ErrInvalid)
 	}
@@ -914,9 +1069,16 @@ func (m *YouTubeManager) runUpload(ctx context.Context, j jobs.Job, progress fun
 		}
 		return err
 	})
-	v, err := yt.Upload(guarded, youtube.UploadRequest{Key: j.ID, Path: absolute, File: fileHandle, ExpectedSHA256: asset.SHA256, BytesPerSecond: settings.UploadBytesPerSecond, Metadata: youtube.Metadata{Title: p.Title, Description: p.Description, Tags: p.Tags, CategoryID: p.CategoryID, Privacy: p.Privacy, AllowPublic: p.ConfirmPublic, MadeForKids: p.MadeForKids}}, cp)
+	v, err := yt.Upload(guarded, youtube.UploadRequest{Key: j.ID, Path: absolute, File: fileHandle, ExpectedSHA256: asset.SHA256, BytesPerSecond: uploadRate, Accounting: accounting, Metadata: youtube.Metadata{Title: p.Title, Description: p.Description, Tags: p.Tags, CategoryID: p.CategoryID, Privacy: p.Privacy, AllowPublic: p.ConfirmPublic, MadeForKids: p.MadeForKids}}, cp)
 	// Never create a fresh upload automatically after possible remote effects.
 	if err != nil {
+		if errors.Is(err, youtube.ErrRetryCheckpointUnconfirmed) && v.ID == "" {
+			// The protected checkpoint may still contain an older deadline.
+			// Preserve independent review evidence so an explicit retry cannot
+			// reopen that session using stale timing information.
+			data, _ := json.Marshal(map[string]bool{"retry_after_checkpoint_unconfirmed": true})
+			return jobs.Outcome{State: jobs.NeedsReview, Result: data, Message: err.Error()}
+		}
 		if errors.Is(err, jobs.ErrCancelRequested) && !effectStarted && !hasHistory {
 			return canceledBeforeEffect(err)
 		}
@@ -948,7 +1110,13 @@ func (m *YouTubeManager) edit(ctx context.Context, j jobs.Job, progress func(int
 	}
 	defer release()
 	var thumbnail []byte
+	var accounting *transferbudget.Hooks
+	var uploadRate int64
 	if j.Kind == "youtube_thumbnail" {
+		accounting, uploadRate, err = m.youtubeAccountingHooks(ctx, j)
+		if err != nil {
+			return reviewVideo(youtube.Video{}, err)
+		}
 		_, thumbnail, err = m.thumbnailSnapshot(ctx, p.ThumbnailAssetID)
 		if err != nil {
 			return fail(err)
@@ -967,7 +1135,7 @@ func (m *YouTubeManager) edit(ctx context.Context, j jobs.Job, progress func(int
 	}
 	guarded := youtube.WithMutationGuard(ctx, func(effectCtx context.Context) error { return m.beginEffect(effectCtx, j) })
 	if j.Kind == "youtube_thumbnail" {
-		if err = yt.SetThumbnailBytes(guarded, p.VideoID, thumbnail); err != nil {
+		if err = yt.SetThumbnailBytesAccounted(guarded, p.VideoID, thumbnail, accounting, uploadRate); err != nil {
 			if errors.Is(err, jobs.ErrCancelRequested) {
 				return canceledBeforeEffect(err)
 			}

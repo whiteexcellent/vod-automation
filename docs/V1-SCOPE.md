@@ -1,5 +1,7 @@
 # V1 gereksinimleri
 
+11 Aralık 2026 yürütme notu: 24 aşama, 93 iş ve 32 bağımsız kabul kapısının kapsamı korunur. [Güncel izole aday, PASS/FAIL/SKIP ve sahiplik](VALIDATION-2026-12-11-CONTINUATION-3.md) · [önceki teslimatlar](VALIDATION-2026-12-11-CONTINUATION-2.md) · [uzlaştırma](VALIDATION-2026-12-11-CONTINUATION.md). Küçük gerçek AMF/direct-HLS, yeni 12/12 desteklenen cover browser kontrolleri ve yerel/mock kanıtlar tam ürün kabulü değildir. Ara aday geniş Go koşusu exit1; ikinci kaynak kopyası byte değişimi nedeniyle reddedildi. 32 kapı açık. 5M, 2h, 4h ve iki-process remote tek çalıştırım kanıtları yeniden üretilmeyecek. Gerçek hesap/sağlayıcı, yükleme, fiziksel kurulum, imzalama ve GitHub yayını ayrı açık kullanıcı onayı olmadan yapılmaz. Bu not hiçbir gereksinimi düşürmez.
+
 Kullanıcının V1 planındaki 0–23. aşamalar. Buradaki başlangıç sürümü ve doğrulama ifadeleri planın yazıldığı tarihe aittir. Güncel durum ROADMAP.md ve TEST-MATRIX.md içinde tutulur.
 
 # **3. Aşama 0 — Mevcut geliştirmelerin korunması ve projenin düzenlenmesi**

@@ -17,26 +17,41 @@ amd64 with Go 1.27.5, Node 24.19.0 and npm 11.17.0:
 
     bash scripts/build-linux.sh 0.3.2
 
-Unpack the resulting archive and verify its SHA-256 manifest. A non-service
-local test can run without root:
+Unpack the resulting archive and verify its SHA-256 manifest. A local PC-profile
+test can run without root using the explicit unauthenticated loopback policy:
 
-    ./vod-core --listen 127.0.0.1:18765 --mode server --data-dir "$HOME/.local/state/vod-automation-local-test" --web-dir "$PWD/web/dist"
+    ./vod-core --listen 127.0.0.1:18765 --mode pc --admin-auth-legacy-local --data-dir "$HOME/.local/state/vod-automation-local-test" --web-dir "$PWD/web/dist"
 
-Open http://127.0.0.1:18765 on the same machine. Install FFmpeg/FFprobe using your
-OS package manager if media processing is required.
+Open http://127.0.0.1:18765 on the same machine. This PC-only policy has no admin
+sessions or CSRF protection. Server/hybrid Core startup requires a pre-enrolled,
+OS-verified verifier store via --admin-auth-required and --admin-auth-store;
+there is no supported enrollment console yet, so the shipped systemd unit fails
+closed until that store is provisioned and accepted. Install FFmpeg/FFprobe
+using your OS package manager if media processing is required.
 
 For a future separately authorized administrator-managed deployment, provision a dedicated
 `vod-automation` system user/group and put the verified bundle at
 `/opt/vod-automation`, owned by root and read-only to that service user. Put
 `vod-automation.service` in `/etc/systemd/system/`. The unit uses
-`StateDirectory=vod-automation` to create a writable
-`/var/lib/vod-automation` for the service. Then review the unit with
+`StateDirectory=vod-automation vod-automation-admin-auth` to create writable
+data and separate verifier directories for the service. The verifier directory
+starts empty and Core deliberately refuses to start until a trusted enrollment
+flow provisions a ready record. Then review the unit with
 `systemd-analyze verify`. Service installation and activation are separate
 acceptance steps, not part of local testing; do not enable or start the unit
 while service deployment is HOLD. None of those privileged actions are
 performed by the build script. Stop the service gracefully before
 replacing the Core or migrating the database. Preserve and back up the state
 directory; the application bundle never includes it.
+
+The example service runs without ambient or bounding capabilities, under a
+dedicated unprivileged account, with a private temporary directory, restricted
+address families and kernel/system protections. `KillMode=mixed` sends the
+initial SIGTERM to Core so it can cancel and reconcile its workers itself;
+systemd retains a 45-second upper bound before forcibly cleaning up any
+remaining service processes. A stop timeout requires recovery review. The
+service definition assumes an amd64 Linux userspace and modern systemd;
+its directives and actual cancellation behavior need native acceptance.
 
 For login setup or OAuth on Windows, use the system browser rather than
 embedded authentication. The Windows DPAPI secret store is not portable to
@@ -48,15 +63,31 @@ once as that user, and pass `--credential-key-file /absolute/private/key`
 on subsequent starts. Never replace a key while encrypted records depend on it.
 The key is not included in backups; a headless OAuth flow is not provided.
 
-Optional coordinator (future authorized loopback lab only): run server/hybrid mode with
+The shipped unit does not provision a credential key or configure an account.
+For a future authorized service deployment, store a separately provisioned
+key under the private state directory (for example
+`/var/lib/vod-automation/credential.key`, owned by the service user, mode 0600)
+and add the corresponding `--credential-key-file` argument to `ExecStart` in
+the administrator-managed unit override. Keep the key outside exported backup
+archives and the read-only application bundle. Do not put it under a home
+directory, because the unit intentionally protects home directories.
+
+Optional coordinator (blocked until authenticated admin setup is accepted): server/hybrid mode also needs a separately pre-enrolled verifier store and a client that logs in for management calls. The shipped tray and historical hybrid smoke do not implement that client. The TLS listener fragment below is therefore documentation only; do not start it until the verifier store and management client are provisioned:
+
 `--remote-tls-listen 127.0.0.1:18766 --remote-cert CERT.pem --remote-key KEY.pem`.
 Use a trusted certificate valid for the intended address. A different-machine
-rollout is not accepted; do not publish the management port. Issue a scoped
-enrollment code in the local Devices panel only during an approved lab test.
+rollout is not accepted; do not publish the management port. The coordinator
+and every hybrid agent also require separate pre-enrolled admin verifier stores
+and authenticated management clients. The tray and historical
+Remote-Hybrid-Smoke harness currently refuse this mode because the trusted
+enrollment console and authenticated management UI/client are not available.
 The agent uses `--mode hybrid --agent-origin https://COORDINATOR:18766`
-with optional `--agent-ca CA.pem`. First pass `--agent-enroll --agent-label NAME`
-and provide the code on stdin, then restart without enrollment flags. Use a
-separate data directory per agent and the Linux credential key when applicable.
+with optional `--agent-ca CA.pem`, plus
+`--admin-auth-required --admin-auth-store /absolute/pre-enrolled-admin-store`.
+Use a separate data directory and verifier
+store per Core process and the Linux credential key when applicable. Only
+authorized probe/direct HTTPS/finite HLS jobs are dispatched. Results
+reference agent-local assets, not transferred media. The package contains an
 Only authorized probe/direct HTTPS/finite HLS jobs are dispatched. Results
 reference agent-local assets, not transferred media. The package contains an
 optional small-artifact protocol foundation (8 MiB/file, 32 MiB total logical

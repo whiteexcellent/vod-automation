@@ -118,6 +118,9 @@ func TestHLSRejectUnsupportedPlaylistBeforeSegmentFetch(t *testing.T) {
 		{"fragment", strings.ReplaceAll(mediaVOD, "b.ts", "b.ts#x")},
 		{"insecure", strings.ReplaceAll(mediaVOD, "b.ts", "http://media.example.test/b.ts")},
 		{"nested segment playlist", strings.ReplaceAll(mediaVOD, "b.ts", "b.m3u8")},
+		{"duplicate segment", strings.ReplaceAll(mediaVOD, "b.ts", "a.ts")},
+		{"duplicate segment alias", strings.ReplaceAll(mediaVOD, "b.ts", "https://MEDIA.EXAMPLE.TEST:443/v/%61.ts")},
+		{"duplicate variant", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1280x720\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3000,RESOLUTION=1920x1080\na.m3u8\n"},
 		{"external audio", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"a.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2000,AUDIO=\"a\"\nv.m3u8\n"},
 		{"audio reference", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000,AUDIO=\"a\"\nv.m3u8\n"},
 		{"duplicate attribute", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000,BANDWIDTH=1000\nv.m3u8\n"},
@@ -252,9 +255,16 @@ func TestHLSRedirectAndDirectPlaylist(t *testing.T) {
 
 func TestHLSParserResourceBounds(t *testing.T) {
 	base, _ := url.Parse("https://media.example.test/list.m3u8")
+	var segments, variants strings.Builder
+	for i := 0; i <= maxSegments; i++ {
+		fmt.Fprintf(&segments, "#EXTINF:1,\ns%d.ts\n", i)
+	}
+	for i := 0; i <= maxVariants; i++ {
+		fmt.Fprintf(&variants, "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1x1\nv%d.m3u8\n", i)
+	}
 	for _, tc := range []struct{ name, body string }{
-		{"segments", "#EXTM3U\n#EXT-X-TARGETDURATION:1\n" + strings.Repeat("#EXTINF:1,\na.ts\n", maxSegments+1) + "#EXT-X-ENDLIST\n"},
-		{"variants", "#EXTM3U\n" + strings.Repeat("#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1x1\na.m3u8\n", maxVariants+1)},
+		{"segments", "#EXTM3U\n#EXT-X-TARGETDURATION:1\n" + segments.String() + "#EXT-X-ENDLIST\n"},
+		{"variants", "#EXTM3U\n" + variants.String()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := parsePlaylist([]byte(tc.body), base, base); !errors.Is(err, ErrUnsupportedHLS) {

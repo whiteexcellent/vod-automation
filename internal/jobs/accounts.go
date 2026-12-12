@@ -97,7 +97,9 @@ func youtubeAccountDeletionBlocked(ctx context.Context, q interface {
 		LEFT JOIN jobs u ON u.id=w.upload_job_id
 		WHERE json_extract(w.spec,'$.account_id')=? AND w.canceled=0
 		AND (w.upload_job_id IS NULL OR u.id IS NULL OR u.state IN ('queued','running','waiting_space','needs_review'))
-	)`, accountID, accountID).Scan(&blocked)
+		UNION ALL
+		SELECT 1 FROM settings WHERE key GLOB 'workflow_profile_v1:*' AND json_extract(value,'$.account_id')=?
+	)`, accountID, accountID, accountID).Scan(&blocked)
 	return blocked != 0, err
 }
 
@@ -132,6 +134,9 @@ func (s *Store) DeleteYouTubeAccount(ctx context.Context, accountID string) erro
 		return err
 	}
 	defer tx.Rollback()
+	if err = fenceStoreWrite(ctx, tx); err != nil {
+		return err
+	}
 	var exists int
 	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM youtube_accounts WHERE id=?)", accountID).Scan(&exists); err != nil {
 		return err
@@ -145,6 +150,9 @@ func (s *Store) DeleteYouTubeAccount(ctx context.Context, accountID string) erro
 	}
 	if blocked {
 		return ErrConflict
+	}
+	if err = rememberAccountUploads(ctx, tx, accountID); err != nil {
+		return err
 	}
 	res, err := tx.ExecContext(ctx, "DELETE FROM youtube_accounts WHERE id=?", accountID)
 	if err != nil {

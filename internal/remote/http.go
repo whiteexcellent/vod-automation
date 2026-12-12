@@ -62,6 +62,10 @@ func (s *Coordinator) Handler() http.Handler {
 			}
 			bearer = strings.TrimPrefix(values[0], "Bearer ")
 		}
+		if artifact && s.transferAdmissionDenied(r.Context()) {
+			writeStoreError(w, ErrConflict)
+			return
+		}
 		ct, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if err != nil || ct != "application/json" || (len(params) > 0 && (len(params) != 1 || !strings.EqualFold(params["charset"], "utf-8"))) ||
 			len(r.Header.Values("Content-Type")) != 1 || len(r.Header.Values("Content-Encoding")) != 0 {
@@ -119,7 +123,7 @@ func (s *Coordinator) Handler() http.Handler {
 			}
 		case ProtocolPrefix + "claim":
 			var req ClaimRequest
-			if err = decode(raw, &req, "attempt_id"); err != nil {
+			if err = decode(raw, &req, "attempt_id", "resumable"); err != nil {
 				writeStoreError(w, err)
 				return
 			}
@@ -135,7 +139,7 @@ func (s *Coordinator) Handler() http.Handler {
 			}
 		case ProtocolPrefix + "heartbeat":
 			var req HeartbeatRequest
-			if err = decode(raw, &req, "job_id", "fence"); err != nil {
+			if err = decode(raw, &req, "job_id", "fence", "payload_sha256"); err != nil {
 				writeStoreError(w, err)
 				return
 			}
@@ -147,7 +151,7 @@ func (s *Coordinator) Handler() http.Handler {
 			}
 		case ProtocolPrefix + "finish":
 			var req FinishRequest
-			if err = decode(raw, &req, "job_id", "fence", "state", "result"); err != nil {
+			if err = decode(raw, &req, "job_id", "fence", "payload_sha256", "state", "result"); err != nil {
 				writeStoreError(w, err)
 				return
 			}

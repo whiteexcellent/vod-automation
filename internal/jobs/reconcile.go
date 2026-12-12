@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -32,6 +33,34 @@ func (s *Store) WorkflowBySource(ctx context.Context, channel, sourceID string) 
 // caller has independently verified the local file and the report exactly
 // matches the immutable asset record. It never repeats a network request.
 func (s *Store) ReconcileDownloadedAsset(ctx context.Context, id string, result json.RawMessage) (Job, error) {
+	return s.reconcileDownloadedAsset(ctx, id, result, nil)
+}
+
+// ReconcileDownloadedAssetChecked commits a verified file only for the exact
+// review snapshot inspected by Core. The payload digest is compared under the
+// same writer lock as the state transition.
+func (s *Store) ReconcileDownloadedAssetChecked(ctx context.Context, snapshot Job, result json.RawMessage) (Job, error) {
+	if snapshot.ID == "" || snapshot.PayloadSHA256 == "" || snapshot.State != NeedsReview ||
+		snapshot.CancelRequested || snapshot.LeaseToken != "" || !isDownloadKind(snapshot.Kind) {
+		return Job{}, ErrConflict
+	}
+	return s.reconcileDownloadedAsset(ctx, snapshot.ID, result, &snapshot)
+}
+
+func sameDownloadReviewSnapshot(current, snapshot Job) bool {
+	return current.ID == snapshot.ID && current.Kind == snapshot.Kind && current.State == snapshot.State &&
+		current.Attempts == snapshot.Attempts && current.Progress == snapshot.Progress && current.Error == snapshot.Error &&
+		current.CreatedAt.Equal(snapshot.CreatedAt) && current.UpdatedAt.Equal(snapshot.UpdatedAt) &&
+		current.PayloadSHA256 == snapshot.PayloadSHA256 && bytes.Equal(current.Payload, snapshot.Payload) &&
+		bytes.Equal(current.Result, snapshot.Result) && !current.CancelRequested && !snapshot.CancelRequested &&
+		current.LeaseToken == "" && snapshot.LeaseToken == "" &&
+		current.DownloadResumeRequired == snapshot.DownloadResumeRequired && current.ChannelID == snapshot.ChannelID &&
+		sameDependencies(current.DependsOn, snapshot.DependsOn) && current.DependencyStatus == DependenciesReady &&
+		current.DependencyStatus == snapshot.DependencyStatus && current.Priority == snapshot.Priority &&
+		sameEffectTime(current.NotBefore, snapshot.NotBefore) && sameEffectTime(current.RetryNotBefore, snapshot.RetryNotBefore)
+}
+
+func (s *Store) reconcileDownloadedAsset(ctx context.Context, id string, result json.RawMessage, snapshot *Job) (Job, error) {
 	if len(id) != 32 || !json.Valid(result) {
 		return Job{}, ErrInvalid
 	}
@@ -60,6 +89,18 @@ func (s *Store) ReconcileDownloadedAsset(ctx context.Context, id string, result 
 		return Job{}, err
 	}
 	defer tx.Rollback()
+	if err = fenceStoreWrite(ctx, tx); err != nil {
+		return Job{}, err
+	}
+	if snapshot != nil {
+		current, e := scanJob(tx.QueryRowContext(ctx, "SELECT "+columns+" FROM jobs WHERE id=?", id))
+		if e != nil {
+			return Job{}, e
+		}
+		if !sameDownloadReviewSnapshot(current, *snapshot) {
+			return Job{}, ErrConflict
+		}
+	}
 	var bytes int64
 	var digest string
 	err = tx.QueryRowContext(ctx, "SELECT bytes,sha256 FROM assets WHERE id=?", id).Scan(&bytes, &digest)
@@ -72,10 +113,15 @@ func (s *Store) ReconcileDownloadedAsset(ctx context.Context, id string, result 
 	if bytes != report.Asset.Bytes || digest != report.Asset.SHA256 {
 		return Job{}, ErrConflict
 	}
-	j, err := scanJob(tx.QueryRowContext(ctx, `UPDATE jobs SET state='succeeded',progress=100,result=?,error='',lease_token='',lease_until_ms=0,updated_ms=?
+	query := `UPDATE jobs SET state='succeeded',progress=100,result=?,error='',lease_token='',lease_until_ms=0,updated_ms=MAX(updated_ms+1,?)
 		WHERE id=? AND kind IN ('media_download','media_hls_download') AND state='needs_review' AND cancel_requested=0
-		AND NOT EXISTS(SELECT 1 FROM workflows WHERE canceled=1 AND download_job_id=jobs.id)
-		RETURNING `+columns, string(raw), time.Now().UnixMilli(), id))
+		AND NOT EXISTS(SELECT 1 FROM workflows WHERE canceled=1 AND download_job_id=jobs.id)`
+	args := []any{string(raw), time.Now().UnixMilli(), id}
+	if snapshot != nil {
+		query += " AND updated_ms=? AND payload=? AND attempts=? AND lease_token=''"
+		args = append(args, snapshot.UpdatedAt.UnixMilli(), string(snapshot.Payload), snapshot.Attempts)
+	}
+	j, err := scanJob(tx.QueryRowContext(ctx, query+" RETURNING "+columns, args...))
 	if errors.Is(err, ErrNotFound) {
 		return Job{}, ErrConflict
 	}

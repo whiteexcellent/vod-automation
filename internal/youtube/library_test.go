@@ -31,7 +31,7 @@ func TestOwnedLibraryAndPlaylist(t *testing.T) {
 				return
 			}
 			if inserts.Load() > 0 {
-				w.Write([]byte(`{"items":[{"id":"item1","contentDetails":{"videoId":"abcdefghijk"}}]}`))
+				w.Write([]byte(`{"items":[{"id":"item1","snippet":{"playlistId":"PL123","resourceId":{"kind":"youtube#video","videoId":"abcdefghijk"}},"contentDetails":{"videoId":"abcdefghijk"}}]}`))
 			} else {
 				w.Write([]byte(`{"items":[]}`))
 			}

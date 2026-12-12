@@ -16,14 +16,32 @@ const MaxRate int64 = 1 << 30
 var ErrInvalid = errors.New("invalid resource profile or transfer limit")
 
 type Settings struct {
-	Profile                string `json:"profile"`
-	DownloadBytesPerSecond int64  `json:"download_bytes_per_second"`
-	UploadBytesPerSecond   int64  `json:"upload_bytes_per_second"`
+	Profile                string           `json:"profile"`
+	DownloadBytesPerSecond int64            `json:"download_bytes_per_second"`
+	UploadBytesPerSecond   int64            `json:"upload_bytes_per_second"`
+	Custom                 CustomSettings   `json:"custom,omitzero"`
+	Transfer               TransferSettings `json:"transfer,omitzero"`
+}
+
+const MaxThreads = 8
+const MaxConcurrentJobs = 8
+
+// CustomSettings is kept when switching presets. Zero values select the
+// conservative defaults. ProxyHeight is an explicit proxy-only preference;
+// it must never change the resolution or FPS of source media or final exports.
+type CustomSettings struct {
+	Threads         int    `json:"threads,omitempty"`
+	ConcurrentJobs  int    `json:"concurrent_jobs,omitempty"`
+	ProcessPriority string `json:"process_priority,omitempty"`
+	ProxyHeight     int    `json:"proxy_height,omitempty"`
 }
 
 type Plan struct {
 	Settings
-	Threads int `json:"threads"`
+	Threads         int    `json:"threads"`
+	ConcurrentJobs  int    `json:"concurrent_jobs"`
+	ProcessPriority string `json:"process_priority"`
+	ProxyHeight     int    `json:"proxy_height"`
 }
 
 func Default() Settings { return Settings{Profile: "balanced"} }
@@ -33,26 +51,66 @@ func ValidRate(rate int64) bool {
 }
 
 func (s Settings) Validate() error {
+	if err := s.validateBase(); err != nil {
+		return err
+	}
+	_, err := s.Transfer.location()
+	return err
+}
+
+func (s Settings) validateBase() error {
 	switch s.Profile {
-	case "eco", "balanced", "performance":
+	case "eco", "balanced", "performance", "custom":
 	default:
 		return ErrInvalid
 	}
 	if !ValidRate(s.DownloadBytesPerSecond) || !ValidRate(s.UploadBytesPerSecond) {
 		return ErrInvalid
 	}
+	c := s.Custom
+	if c.Threads < 0 || c.Threads > MaxThreads || c.ConcurrentJobs < 0 || c.ConcurrentJobs > MaxConcurrentJobs {
+		return ErrInvalid
+	}
+	switch c.ProcessPriority {
+	case "", "normal", "below_normal", "idle":
+	default:
+		return ErrInvalid
+	}
+	switch c.ProxyHeight {
+	case 0, 360, 480, 720, 1080:
+	default:
+		return ErrInvalid
+	}
 	return nil
 }
 
+// Plan derives requested resource limits, not an assertion that a scheduler
+// or operating system implements every preference. Existing presets retain
+// their thread limits and the single-job default. Validate before persisting.
 func (s Settings) Plan() Plan {
 	threads := 2
+	p := Plan{Settings: s, ConcurrentJobs: 1, ProcessPriority: "normal"}
 	switch s.Profile {
 	case "eco":
 		threads = 1
 	case "performance":
-		threads = 8
+		threads = MaxThreads
+	case "custom":
+		if s.validateBase() == nil {
+			if s.Custom.Threads != 0 {
+				threads = s.Custom.Threads
+			}
+			if s.Custom.ConcurrentJobs != 0 {
+				p.ConcurrentJobs = s.Custom.ConcurrentJobs
+			}
+			if s.Custom.ProcessPriority != "" {
+				p.ProcessPriority = s.Custom.ProcessPriority
+			}
+			p.ProxyHeight = s.Custom.ProxyHeight
+		}
 	}
-	return Plan{Settings: s, Threads: max(1, min(threads, runtime.NumCPU()))}
+	p.Threads = max(1, min(threads, runtime.NumCPU()))
+	return p
 }
 
 // Limit combines a global cap and an optional per-job cap, taking the tighter

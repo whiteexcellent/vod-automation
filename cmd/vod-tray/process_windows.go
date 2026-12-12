@@ -142,6 +142,9 @@ func autoStartCommand(cfg configuration) string {
 	if cfg.mode != "pc" {
 		args = append(args, "--mode", cfg.mode)
 	}
+	if cfg.backupBinding != "" && cfg.backupInstallation != "" {
+		args = append(args, "--backup-binding-dir", cfg.backupBinding, "--backup-installation-id", cfg.backupInstallation)
+	}
 	for i := range args {
 		args[i] = windows.EscapeArg(args[i])
 	}
@@ -273,3 +276,24 @@ func webviewRuntimeAvailable() bool {
 }
 
 var _ io.Writer = (*boundedLog)(nil)
+
+func localMediaPath(path string) bool {
+	volume := filepath.VolumeName(path)
+	if !filepath.IsAbs(path) || len(volume) != 2 || volume[1] != ':' {
+		return false
+	}
+	root, err := windows.UTF16PtrFromString(volume + `\`)
+	if err != nil {
+		return false
+	}
+	switch windows.GetDriveType(root) {
+	case windows.DRIVE_FIXED, windows.DRIVE_REMOVABLE, windows.DRIVE_RAMDISK:
+		return true
+	default:
+		return false
+	}
+}
+
+func configureMediaVersionProcess(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+}

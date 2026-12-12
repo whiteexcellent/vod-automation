@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/whiteexcellent/vod-automation/internal/childproc"
 )
 
 const (
@@ -133,7 +135,7 @@ func (s *Service) runOutputDir(ctx context.Context, timeout time.Duration, binar
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Stderr = &stderr
 	cmd.Stdout = stdout
-	err := cmd.Run()
+	err := childproc.Run(cmd)
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}

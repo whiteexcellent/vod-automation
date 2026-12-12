@@ -1,0 +1,37 @@
+[Unit]
+Description=VOD Automation Studio offline encrypted backup tick (%i)
+# The administrator supplies the exact existing binding and independently
+# provisions the same-account protected key. Never stop Core automatically.
+
+[Service]
+Type=oneshot
+User=vod-automation
+Group=vod-automation
+StateDirectory=vod-automation-backup
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/vod-automation-backup
+ExecStart=/opt/vod-automation/vod-maintenance backup-installed-tick --binding-dir /var/lib/vod-automation-backup/%i/installed --installation-id %i --data-dir /var/lib/vod-automation --confirm
+TimeoutStartSec=1h
+TimeoutStopSec=45s
+KillSignal=SIGTERM
+KillMode=control-group
+Restart=no
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/vod-automation /var/lib/vod-automation-backup
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native

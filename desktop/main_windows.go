@@ -45,12 +45,43 @@ func checkCoreAt(ctx context.Context, baseURL, instance string) error {
 	var health struct {
 		Status     string `json:"status"`
 		InstanceID string `json:"instance_id"`
+		Mode       string `json:"mode"`
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
-	if err != nil || len(body) > 65536 || resp.StatusCode != 200 || json.Unmarshal(body, &health) != nil || health.Status != "ok" || health.InstanceID != instance {
+	// The Windows tray currently owns only explicitly configured PC legacy
+	// mode. Authenticated Core refuses this unauthenticated health request;
+	// never adopt a server/hybrid instance or fall back to another listener.
+	if err != nil || len(body) > 65536 || resp.StatusCode != 200 || json.Unmarshal(body, &health) != nil || health.Status != "ok" || health.Mode != "pc" || health.InstanceID != instance {
 		return errors.New("local Core instance could not be verified")
 	}
 	return nil
+}
+
+func validateWebviewDataDir(data string) error {
+	if data == "" || !filepath.IsAbs(data) {
+		return errors.New("Studio requires an absolute WebView2 data directory")
+	}
+	data = filepath.Clean(data)
+	for _, part := range strings.Split(strings.ToLower(filepath.ToSlash(data)), "/") {
+		if part == ".legacy-local" {
+			return errors.New("legacy data paths are not permitted")
+		}
+	}
+	// WebView creates its profile if absent; verify the nearest existing
+	// ancestor so it cannot follow a pre-existing junction or file alias.
+	for probe := data; ; probe = filepath.Dir(probe) {
+		st, err := os.Lstat(probe)
+		if err == nil {
+			resolved, e := filepath.EvalSymlinks(probe)
+			if e != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 || !strings.EqualFold(filepath.Clean(resolved), probe) {
+				return errors.New("invalid or indirect WebView2 data directory")
+			}
+			return nil
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(probe) == probe {
+			return errors.New("could not validate WebView2 data directory")
+		}
+	}
 }
 
 func run() error {
@@ -58,18 +89,16 @@ func run() error {
 	parentPipe := flag.Bool("shutdown-stdin", false, "quit when the owning Tray closes stdin")
 	data := flag.String("data-dir", "", "isolated WebView2 user data directory")
 	flag.Parse()
+	if flag.NArg() != 0 || !*parentPipe {
+		return errors.New("start Studio using the owning tray launcher")
+	}
+	if err := validateWebviewDataDir(*data); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	if err := checkCore(ctx, *instance); err != nil {
 		return err
-	}
-	if *data == "" || !filepath.IsAbs(*data) {
-		return errors.New("Studio requires an absolute WebView2 data directory")
-	}
-	for _, part := range strings.Split(strings.ToLower(filepath.ToSlash(filepath.Clean(*data))), "/") {
-		if part == ".legacy-local" {
-			return errors.New("legacy data paths are not permitted")
-		}
 	}
 	app := application.New(application.Options{
 		Name:        "VOD Automation Studio",

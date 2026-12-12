@@ -273,7 +273,7 @@ func TestBackupVerifyRestoreWALAndRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("backup: %v", err)
 	}
-	if len(m.Files) != 3 || m.Redactions.Jobs != 7 || m.Redactions.NeedsReview != 4 || m.Redactions.Accounts != 1 || m.Redactions.Settings != 1 ||
+	if len(m.Files) != 3 || m.Redactions.Jobs != 7 || m.Redactions.NeedsReview != 4 || m.Redactions.Accounts != 1 || m.Redactions.Settings != 2 ||
 		!reflect.DeepEqual(m.Orphans.CanonicalNames, []string{orphanFile}) || m.Orphans.OtherEntries != 1 {
 		t.Fatalf("wrong manifest %+v", m)
 	}
@@ -356,6 +356,13 @@ func TestBackupVerifyRestoreWALAndRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restored.Close()
+	var sourceID string
+	if err = f.db.QueryRow("SELECT value FROM settings WHERE key='data_id_v1'").Scan(&sourceID); err != nil {
+		t.Fatal(err)
+	}
+	if restoredID, e := restored.DataID(ctx); e != nil || len(restoredID) != 32 || restoredID == sourceID {
+		t.Fatalf("restored database identity: %q %v", restoredID, e)
+	}
 	if _, err = restored.Claim(ctx, time.Minute); !errors.Is(err, jobs.ErrNotFound) {
 		t.Fatalf("restored queue was claimable: %v", err)
 	}
@@ -364,6 +371,48 @@ func TestBackupVerifyRestoreWALAndRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	chatStore.Close()
+}
+
+func TestSignedStreamEvidenceBackupRestore(t *testing.T) {
+	ctx := context.Background()
+	f := makeFixture(t)
+	archive, err := chat.Open(ctx, filepath.Join(f.data, "chat.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 1, 1, 10, 0, 0, 123456789, time.UTC)
+	end := start.Add(time.Hour)
+	s := chat.Stream{Channel: "synthetic", BroadcasterID: "12345", Title: "Fixture", StartedAt: start, EndedAt: &end, EndSource: "signed_webhook", LastObserved: end}
+	if err = archive.ObserveStream(ctx, s, false, "exact-end-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = archive.MatchCompletedStream(ctx, s.Channel, s.BroadcasterID, start, end); err != nil {
+		t.Fatal(err)
+	}
+	if err = archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Backup(ctx, f.data, f.archive); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Verify(ctx, f.archive); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(f.root, "restored-signed")
+	if _, err = Restore(ctx, f.archive, dest); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := chat.Open(ctx, filepath.Join(dest, "chat.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if _, err = restored.MatchCompletedStream(ctx, s.Channel, s.BroadcasterID, start, end); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = restored.MatchCompletedStream(ctx, s.Channel, s.BroadcasterID, start.Truncate(time.Millisecond), end); !errors.Is(err, chat.ErrConflict) {
+		t.Fatalf("rounded interval accepted: %v", err)
+	}
 }
 
 func TestCatalogBackupWithOfflineMedia(t *testing.T) {

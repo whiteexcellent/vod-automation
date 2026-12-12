@@ -175,6 +175,57 @@ func qualitySSIM(t *testing.T, ctx context.Context, s *Service, a, b string) flo
 	return qualityFilteredSSIM(t, ctx, s, a, b, "[0:v:0][1:v:0]ssim[out]")
 }
 
+// A longer, low-resolution synthetic probe; deliberately not a production VOD
+// or a claim about multi-hour/full-resolution performance. Use the same hard
+// fixture/output limits and sampled Windows process instrumentation.
+func TestProxyTwoMinuteResourceSmoke(t *testing.T) {
+	if os.Getenv("VOD_PROXY_RESOURCE_SMOKE") != "1" {
+		t.Skip("set VOD_PROXY_RESOURCE_SMOKE=1 for bounded local proxy measurement")
+	}
+	if err := qualityGetMemory.Find(); err != nil {
+		t.Fatal(err)
+	}
+	s := testService(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	path, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var free uint64
+	if err = windows.GetDiskFreeSpaceEx(path, &free, nil, nil); err != nil || free < 64<<20 {
+		t.Fatalf("insufficient fixture space: %d %v", free, err)
+	}
+	source := filepath.Join(dir, "source.mp4")
+	qualityCommand(t, ctx, s.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-filter_threads", "1", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60:duration=120", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=120", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "34", "-pix_fmt", "yuv420p", "-threads:v", "1", "-c:a", "aac", "-b:a", "64k", "-t", "120", "-fs", "16777216", source)
+	info, err := s.Probe(ctx, source)
+	if err != nil || math.Abs(info.DurationSeconds-120) > .1 || info.SizeBytes >= 16<<20 {
+		t.Fatalf("unexpected source: %+v %v", info, err)
+	}
+	digest := qualityDigest(t, source)
+	jobCtx, stopJob := context.WithCancel(ctx)
+	defer stopJob()
+	stop := make(chan struct{})
+	observed := make(chan qualityObservation, 1)
+	go func() { observed <- qualityObserve(dir, stop, stopJob, false) }()
+	output := filepath.Join(dir, "preview.mp4")
+	start := time.Now()
+	r, e := s.Proxy(jobCtx, ProxyRequest{Input: source, Output: output, Height: 360, Threads: 1, MaxOutputBytes: 16 << 20})
+	elapsed := time.Since(start)
+	close(stop)
+	o := <-observed
+	qualityReportObservation(t, "proxy-120s-320x180", 1, elapsed, o)
+	if e != nil || o.err != nil {
+		t.Fatalf("preview failed: %v / %v", e, o.err)
+	}
+	v, ok := r.Output.Video()
+	if !ok || math.Abs(v.FPS()-60) > .01 || math.Abs(r.Output.DurationSeconds-120) > .1 || qualityDigest(t, source) != digest {
+		t.Fatalf("preview identity/cadence: %+v", r)
+	}
+	t.Logf("source=%d bytes output=%d bytes duration=%.3fs fps=%.3f original SHA256 unchanged=%x", info.SizeBytes, r.Output.SizeBytes, r.Output.DurationSeconds, v.FPS(), digest)
+}
+
 func TestMediaQualityResourceSmoke(t *testing.T) {
 	if os.Getenv("VOD_MEDIA_QUALITY_SMOKE") != "1" {
 		t.Skip("set VOD_MEDIA_QUALITY_SMOKE=1 or run scripts/Media-Quality-Smoke.ps1")

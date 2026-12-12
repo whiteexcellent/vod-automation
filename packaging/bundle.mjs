@@ -2,10 +2,12 @@
 // All commands operate on a newly created staging directory or a verified bundle.
 import { createHash } from 'node:crypto'
 import { createReadStream, constants } from 'node:fs'
-import { copyFile, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createSBOM, inspectNpm, readSBOM, sbomPath, sbomVersion, writeSBOM } from './sbom.mjs'
+import { addDelivery, captureLinuxSource, extraLinuxFiles, readFreeze, runtimeAliases, setupNotices, verifyDelivery } from './linux-delivery.mjs'
 
 const project = fileURLToPath(new URL('../', import.meta.url))
 const utf8 = 'utf8'
@@ -15,6 +17,7 @@ const files = {
 }
 const common = ['FFMPEG.txt', 'THIRD-PARTY-NOTICES.txt']
 const asset = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*-[a-zA-Z0-9_-]{6,}\.(?:js|css|svg|png|jpe?g|webp|ico|woff2?)$/
+const adminMediaWorker = /^admin-media-worker-[0-9a-f]{16}\.js$/
 const legal = /^(?:licen[cs]e|copying|copyright|notice|patents|unlicense)(?:[._-][a-zA-Z0-9._-]+)?$/i
 const targetOK = target => Object.hasOwn(files, target)
 const versionOK = version => typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version)
@@ -23,7 +26,7 @@ const must = (condition, message) => { if (!condition) throw new Error(message) 
 
 async function regular(path, kind) {
   const s = await lstat(path)
-  must(!s.isSymbolicLink() && (kind === 'dir' ? s.isDirectory() : s.isFile()),
+  must(!s.isSymbolicLink() && (kind === 'dir' ? s.isDirectory() : s.isFile() && s.nlink === 1),
     'Non-regular distribution entry: ' + path)
   return s
 }
@@ -49,7 +52,7 @@ async function listTree(root, prefix = '') {
       must(['web', 'web/dist', 'web/dist/assets'].includes(rel), 'Unexpected bundle directory: ' + rel)
       result.push(...await listTree(path, rel + '/'))
     } else {
-      must(stat.isFile() && stat.size > 0, 'Empty or non-regular bundle file: ' + rel)
+      must(stat.isFile() && stat.nlink === 1 && stat.size > 0, 'Empty, linked or non-regular bundle file: ' + rel)
       result.push({ rel, path, size: stat.size })
     }
   }
@@ -66,8 +69,13 @@ export async function inspectWeb(root) {
   const names = (await readdir(join(root, 'assets'))).sort(order)
   must(names.length > 0 && names.length <= 2048, 'Missing or too many web assets')
   const seen = new Set()
+  let workerSeen = false
   for (const name of names) {
     must(asset.test(name) && !seen.has(name.toLowerCase()), 'Unexpected or duplicate web asset: ' + name)
+    if (name.toLowerCase().startsWith('admin-media-worker')) {
+      must(adminMediaWorker.test(name) && !workerSeen, 'Unexpected or duplicate admin media worker asset: ' + name)
+      workerSeen = true
+    }
     seen.add(name.toLowerCase())
     const stat = await regular(join(root, 'assets', name), 'file')
     must(stat.size > 0, 'Empty web asset: ' + name)
@@ -100,12 +108,17 @@ export async function checkWebEnvironment(web = join(project, 'web')) {
     'Local web .env files must be absent for a distribution build')
 }
 
-async function inventory(stage, target, finalized) {
+async function inventory(stage, target, finalized, schemaVersion, linuxSetup = false) {
   must(targetOK(target), 'Unsupported bundle target: ' + target)
   await regular(stage, 'dir')
   await regular(join(stage, 'web'), 'dir')
   const web = await inspectWeb(join(stage, 'web', 'dist'))
   const expected = new Set([...files[target], ...common, ...web.map(path => 'web/dist/' + path)])
+  if (schemaVersion === 2) expected.add(sbomPath)
+  if (linuxSetup) {
+    must(target === 'linux-amd64' && schemaVersion === 2, 'Linux setup files require Linux manifest schema 2')
+    for (const path of extraLinuxFiles) expected.add(path)
+  }
   if (finalized) for (const path of ['MANIFEST.json', 'SHA256SUMS.txt']) expected.add(path)
   const actual = await listTree(stage)
   for (const item of actual) must(expected.delete(item.rel), 'Unexpected file in distribution: ' + item.rel)
@@ -126,29 +139,62 @@ function checksums(entries) {
 export async function writeManifest(stage, details) {
   const { target, version, webBuild } = details
   must(versionOK(version) && ['fresh', 'prebuilt'].includes(webBuild), 'Invalid manifest metadata')
-  const payload = await hashInventory(await inventory(stage, target, false))
-  await writeFile(join(stage, 'MANIFEST.json'), JSON.stringify({ schemaVersion: 1, ...details, files: payload }, null, 2) + '\n', { flag: 'wx' })
+  const metadata = { ...details, schemaVersion: 2, sbom: { path: sbomPath, schemaVersion: sbomVersion } }
+  const entries = await inventory(stage, target, false, metadata.schemaVersion, Object.hasOwn(metadata,'linuxSetup'))
+  await readSBOM(stage, metadata)
+  const payload = await hashInventory(entries)
+  await writeFile(join(stage, 'MANIFEST.json'), JSON.stringify({ ...metadata, files: payload }, null, 2) + '\n', { flag: 'wx' })
   const manifestPath = join(stage, 'MANIFEST.json')
   const full = [...payload, { path: 'MANIFEST.json', sha256: await digest(manifestPath) }].sort((a, b) => order(a.path, b.path))
   await writeFile(join(stage, 'SHA256SUMS.txt'), checksums(full), { flag: 'wx' })
-  return verifyBundle(stage, target, version)
+  return verifyBundle(stage, target, version, { requireSBOM: true })
 }
 
-export async function verifyBundle(stage, expectedTarget, expectedVersion) {
+export async function verifyBundle(stage, expectedTarget, expectedVersion, { requireSBOM = false, requireLinuxSetup = false, sourceSha256 } = {}) {
   await regular(stage, 'dir')
   const manifestPath = join(stage, 'MANIFEST.json')
   await regular(manifestPath, 'file')
   const manifest = JSON.parse(await readFile(manifestPath, utf8))
-  must(manifest.schemaVersion === 1 && targetOK(manifest.target) && versionOK(manifest.version) &&
+  must([1,2].includes(manifest.schemaVersion) && targetOK(manifest.target) && versionOK(manifest.version) &&
     ['fresh', 'prebuilt'].includes(manifest.webBuild), 'Invalid distribution manifest')
+  must(!requireSBOM || manifest.schemaVersion === 2, 'Distribution SBOM required')
+  const hasSetup = Object.hasOwn(manifest,'linuxSetup')
+  must(!requireLinuxSetup || (hasSetup && manifest.target === 'linux-amd64' && typeof sourceSha256 === 'string'),
+    'Linux delivery and independent source pin required')
+  must(!hasSetup || (manifest.target === 'linux-amd64' && manifest.schemaVersion === 2), 'Invalid Linux setup scope')
+  must(manifest.schemaVersion === 1 ? !Object.hasOwn(manifest, 'sbom') :
+    manifest.sbom?.path === sbomPath && manifest.sbom.schemaVersion === sbomVersion &&
+    Object.keys(manifest.sbom).length === 2, 'Invalid distribution SBOM reference')
   must(!expectedTarget || manifest.target === expectedTarget, 'Distribution target mismatch')
   must(!expectedVersion || manifest.version === expectedVersion, 'Distribution version mismatch')
-  const entries = await inventory(stage, manifest.target, true)
+  const entries = await inventory(stage, manifest.target, true, manifest.schemaVersion, hasSetup)
   const payload = await hashInventory(entries.filter(entry => !['MANIFEST.json', 'SHA256SUMS.txt'].includes(entry.rel)))
   must(JSON.stringify(payload) === JSON.stringify(manifest.files), 'Distribution manifest file/hash mismatch')
   const full = [...payload, { path: 'MANIFEST.json', sha256: await digest(manifestPath) }].sort((a, b) => order(a.path, b.path))
   must(await readFile(join(stage, 'SHA256SUMS.txt'), utf8) === checksums(full), 'Distribution SHA256SUMS mismatch')
+  if (manifest.schemaVersion === 2) await readSBOM(stage, manifest)
+  if (hasSetup) await verifyDelivery(stage, manifest, sourceSha256)
   return manifest
+}
+
+// Preserve the exact existing runtime-only format for the unchanged setup
+// scripts. The full delivery contains that projection's metadata under fixed
+// aliases, and the exact additional support files under flat names.
+export async function finalizeLinuxDelivery(stage, details, npm, sourceRoot, raw, sourcePin) {
+  must(details.target === 'linux-amd64' && !Object.hasOwn(details,'linuxSetup'), 'Invalid Linux delivery inputs')
+  const runtime = await verifyBundle(stage, 'linux-amd64', details.version, {requireSBOM:true})
+  const setup = await addDelivery(stage,sourceRoot,raw,sourcePin,runtime)
+  for (const [path,alias] of Object.entries(runtimeAliases)) {
+    await regular(join(stage,path),'file')
+    await copyFile(join(stage,path),join(stage,alias),constants.COPYFILE_EXCL)
+    await unlink(join(stage,path))
+  }
+  const full = {...details,linuxSetup:setup}
+  await writeFile(join(stage,'THIRD-PARTY-NOTICES.txt'),
+    setupNotices(await readFile(join(stage,runtimeAliases['THIRD-PARTY-NOTICES.txt'])),setup),{flag:'wx'})
+  await writeSBOM(stage,createSBOM(full,npm))
+  await writeManifest(stage,full)
+  return verifyBundle(stage,'linux-amd64',details.version,{requireSBOM:true,requireLinuxSetup:true,sourceSha256:sourcePin})
 }
 
 function run(tool, args) {
@@ -188,6 +234,13 @@ async function inspectBinaries(stage, target, go) {
       entrypoint === expectedPath && !lines.some(line => /^\s+=>\s/.test(line)),
     'Unexpected Go build metadata for ' + name)
     if (program === 'vod-studio') must(info['-tags'] === 'production', 'Studio must use the production build tag')
+    const mainLines = lines.filter(line => /^\s+mod\t/.test(line))
+    const [, mainModulePath, mainVersion, mainIntegrity] = mainLines[0]?.trim().split('\t') ?? []
+    const expectedMain = 'github.com/whiteexcellent/vod-automation' + (program === 'vod-studio' ? '/desktop' : '')
+    must(mainLines.length === 1 && mainModulePath === expectedMain &&
+      (mainVersion === '(devel)' || /^v[A-Za-z0-9.+-]+$/.test(mainVersion ?? '')) &&
+      (!mainIntegrity || /^h1:[A-Za-z0-9+/=]+$/.test(mainIntegrity)), 'Unexpected Go main module metadata for ' + name)
+    const mainModule = { module: mainModulePath, version: mainVersion, integrity: mainIntegrity || null }
     const deps = []
     for (const line of lines.filter(line => /^\s+dep\t/.test(line))) {
       const [, module, version, integrity] = line.trim().split('\t')
@@ -197,7 +250,7 @@ async function inspectBinaries(stage, target, go) {
       modules.set(module + '@' + version, dep)
       deps.push(dep)
     }
-    result.push({ file: name, entrypoint, go: version, dependencies: deps.sort((a,b) => order(a.module,b.module)) })
+    result.push({ file: name, entrypoint, go: version, mainModule, dependencies: deps.sort((a,b) => order(a.module,b.module)) })
   }
   return { binaries: result, modules: [...modules.values()].sort((a,b) => order(a.module + '@' + a.version,b.module + '@' + b.version)) }
 }
@@ -217,7 +270,7 @@ async function licenseTexts(dir) {
 
 const escapeModule = name => name.replace(/[A-Z]/g, char => '!' + char.toLowerCase())
 
-async function writeNotices(stage, go, dependencies, nsis) {
+async function writeNotices(stage, go, dependencies, npm, nsis) {
   const [cache, goroot] = run(go, ['env', 'GOMODCACHE', 'GOROOT']).split(/\r?\n/)
   const missingText = []
   const blocks = [
@@ -241,29 +294,20 @@ async function writeNotices(stage, go, dependencies, nsis) {
     const dir = join(cache, escapeModule(module) + '@' + escapeModule(version))
     append('Go: ' + module + '@' + version, await licenseTexts(dir))
   }
-  const lock = JSON.parse(await readFile(join(project, 'web', 'package-lock.json'), utf8))
-  must(lock.lockfileVersion === 3 && lock.packages, 'Expected npm lockfile version 3')
-  for (const [path, entry] of Object.entries(lock.packages).sort(([a],[b]) => order(a,b))) {
-    if (!path || (entry.dev && path !== 'node_modules/vite')) continue
-    must(/^node_modules\/(?:@[\w.-]+\/)?[\w.-]+(?:\/node_modules\/(?:@[\w.-]+\/)?[\w.-]+)*$/.test(path) &&
-      !path.split('/').some(p => p === '.' || p === '..'), 'Invalid locked dependency path')
+  for (const entry of npm.installed) {
+    const { path } = entry
+    if (entry.scope === 'build/dev-only' && path !== 'node_modules/vite') continue
     const dir = join(project, 'web', path)
-    try { await regular(dir, 'dir') } catch (error) {
-      if (entry.optional && error.code === 'ENOENT') continue
-      throw error
-    }
-    const pkg = JSON.parse(await readFile(join(dir, 'package.json'), utf8))
-    must(pkg.version === entry.version, 'Installed web dependency version differs from lock: ' + path)
-    const label = 'npm: ' + pkg.name + '@' + pkg.version
-    const metadata = typeof pkg.license === 'string' ? pkg.license : ''
+    const label = 'npm: ' + entry.name + '@' + entry.version
+    const metadata = entry.declaredLicense ?? ''
     const texts = await licenseTexts(dir)
     if (texts.length) append(label, texts, metadata)
     else {
       // Some compiler/transitive npm tarballs declare a license but omit the
       // license text. Do not invent a copyright notice or fetch mutable text.
       // This is an explicit redistribution review gap, not a verified license.
-      must(metadata.length > 0 && metadata === entry.license, 'Missing license metadata for ' + label)
-      missingText.push({ dependency: pkg.name + '@' + pkg.version, declaredLicense: metadata })
+      must(metadata.length > 0 && metadata === entry.lockDeclaredLicense, 'Missing license metadata for ' + label)
+      missingText.push({ dependency: entry.name + '@' + entry.version, declaredLicense: metadata })
       blocks.push('\n' + '='.repeat(72), label + ' (declared: ' + metadata + ')',
         'The installed locked package omits a standalone license/notice file.',
         'Determine whether its code is included and obtain the original notice before public redistribution.')
@@ -274,21 +318,34 @@ async function writeNotices(stage, go, dependencies, nsis) {
   return { projectLicenseFound, missingText }
 }
 
-async function finalize(stage, target, version, webBuild, go, nsis) {
+async function finalize(stage, target, version, webBuild, go, nsis, sourceFreeze, sourcePin) {
   must(targetOK(target) && versionOK(version) && ['fresh','prebuilt'].includes(webBuild) && go,
     'Usage: finalize STAGE TARGET VERSION fresh|prebuilt GO [NSIS]')
   await regular(stage, 'dir')
+  // A new Linux delivery must use the pre-build source snapshot. Historical
+  // runtime-only packages can still be verified, but cannot be newly packed.
+  const freeze = target === 'linux-amd64' ? await readFreeze(project,sourceFreeze,sourcePin) : null
   const { binaries, modules } = await inspectBinaries(stage, target, go)
-  const notices = await writeNotices(stage, go, modules, nsis)
+  const lockBytes = await readFile(join(project, 'web', 'package-lock.json'))
+  const npm = await inspectNpm(join(project, 'web'), JSON.parse(lockBytes.toString(utf8)))
+  const notices = await writeNotices(stage, go, modules, npm, nsis)
   await copyFile(join(project, 'packaging', 'FFMPEG.txt'), join(stage, 'FFMPEG.txt'), constants.COPYFILE_EXCL)
   const lockfiles = ['go.sum', 'web/package-lock.json']
   if (target.startsWith('windows')) lockfiles.push('desktop/go.sum')
   const inputLocks = {}
-  for (const path of lockfiles) inputLocks[path] = await digest(join(project, path))
-  await writeManifest(stage, {
+  for (const path of lockfiles) inputLocks[path] = path === 'web/package-lock.json'
+    ? createHash('sha256').update(lockBytes).digest('hex') : await digest(join(project, path))
+  const details = {
     target, version, webBuild, node: process.version, installer: Boolean(nsis),
-    sourceRevision: sourceRevision(), inputLocks, binaries, notices
-  })
+    sourceRevision: freeze ? freeze.revision : sourceRevision(), inputLocks, binaries, notices
+  }
+  await writeSBOM(stage, createSBOM(details, npm))
+  await writeManifest(stage, details)
+  if (freeze) {
+    await finalizeLinuxDelivery(stage,details,npm,project,freeze.raw,freeze.sha256)
+    const after = await readFreeze(project,sourceFreeze,sourcePin)
+    must(JSON.stringify(after.revision)===JSON.stringify(freeze.revision),'Source revision changed during finalization')
+  }
   if (!notices.projectLicenseFound || notices.missingText.length) {
     console.warn('Development artifact: unresolved licensing review items are recorded in MANIFEST.json and THIRD-PARTY-NOTICES.txt.')
   }
@@ -299,9 +356,24 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const [command, ...args] = process.argv.slice(2)
   if (command === 'check-web-env' && args.length === 0) await checkWebEnvironment()
   else if (command === 'stage-web' && args.length === 2) await stageWeb(...args)
-  else if (command === 'finalize' && (args.length === 5 || args.length === 6)) await finalize(...args)
+  else if (command === 'capture-linux-source' && args.length === 1) {
+    const freeze=await captureLinuxSource(project)
+    await writeFile(args[0],freeze.raw,{flag:'wx'})
+    console.log(freeze.sha256)
+  } else if (command === 'check-linux-source' && args.length === 2) {
+    await readFreeze(project,...args)
+    console.log('Frozen Linux source matches')
+  } else if (command === 'finalize' && args[1] === 'linux-amd64' && args.length === 7) {
+    await finalize(...args.slice(0,5),undefined,args[5],args[6])
+  } else if (command === 'finalize' && args[1] === 'windows-amd64' && (args.length === 5 || args.length === 6)) await finalize(...args)
+  else if (command === 'verify-linux-delivery' && args.length === 3) {
+    await verifyBundle(args[0],'linux-amd64',args[1],{requireSBOM:true,requireLinuxSetup:true,sourceSha256:args[2]})
+    console.log('Verified Linux delivery/source binding; release HOLD')
+  }
   else if (command === 'verify' && args.length === 3) {
-    await verifyBundle(...args)
+    const manifest = await verifyBundle(...args)
     console.log('Verified manifest, SHA-256 hashes and allowlisted bundle contents')
-  } else throw new Error('Expected check-web-env, stage-web, finalize or verify')
+    console.log(manifest.schemaVersion === 2 ? 'Verified SBOM schema and manifest consistency' :
+      'Legacy manifest schema 1: no dependency SBOM available')
+  } else throw new Error('Expected check-web-env, stage-web, finalize, verify, capture-linux-source, check-linux-source or verify-linux-delivery')
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/whiteexcellent/vod-automation/internal/assets"
+	"github.com/whiteexcellent/vod-automation/internal/download"
 	"github.com/whiteexcellent/vod-automation/internal/jobs"
 	"github.com/whiteexcellent/vod-automation/internal/media"
 )
@@ -56,7 +57,7 @@ func NewDownloadReconciler(library *assets.Library, probe func(context.Context, 
 		return nil
 	}
 	return func(ctx context.Context, j jobs.Job) (json.RawMessage, error) {
-		if j.State != jobs.NeedsReview || (j.Kind != "media_download" && j.Kind != "media_hls_download") {
+		if j.State != jobs.NeedsReview || j.CancelRequested || (j.Kind != "media_download" && j.Kind != "media_hls_download") {
 			return nil, jobs.ErrConflict
 		}
 		var p downloadPayload
@@ -76,6 +77,9 @@ func NewDownloadReconciler(library *assets.Library, probe func(context.Context, 
 			return nil, err
 		}
 		defer release()
+		if err = checkDownloadSnapshot(ctx, library.Store, j); err != nil {
+			return nil, err
+		}
 
 		ext := strings.ToLower(filepath.Ext(p.Name))
 		filename := j.ID + ext
@@ -84,24 +88,35 @@ func NewDownloadReconciler(library *assets.Library, probe func(context.Context, 
 		if assetErr != nil && !errors.Is(assetErr, jobs.ErrNotFound) {
 			return nil, assetErr
 		}
-		if errors.Is(assetErr, jobs.ErrNotFound) {
-			if hls {
-				// HLS quality is compared with the advertised variant before the
-				// original handler registers an asset. An absent final file is
-				// not reconciliation evidence; an existing unregistered file
-				// lacks the original variant proof. Never redownload here.
-				f, openErr := library.Root.Open(filename)
-				if openErr != nil && os.IsNotExist(openErr) {
-					return nil, ErrNoCompletedDownload
-				}
-				if openErr != nil {
-					return nil, jobs.ErrConflict
-				}
-				_ = f.Close()
+		req, err := downloadRequestForJob(library, j, p, 0)
+		if err != nil {
+			return nil, err
+		}
+		proof, proofErr := download.InspectCheckpoint(ctx, req, hls)
+		registered := assetErr == nil
+		published := proofErr == nil && proof.State == download.CheckpointPublished
+		if !registered {
+			if proofErr != nil {
 				return nil, jobs.ErrConflict
 			}
-		} else if asset.Filename != filename || asset.Name != p.Name || asset.Bytes < 1 || len(asset.SHA256) != 64 {
+			if !published {
+				return nil, ErrNoCompletedDownload
+			}
+		} else if asset.Filename != filename || asset.Name != p.Name || asset.Bytes < 1 || asset.Bytes > library.MaxBytes || len(asset.SHA256) != 64 {
 			return nil, jobs.ErrConflict
+		}
+		if registered && !published {
+			// Previously registered assets may predate checkpoints or have
+			// completed cleanup. Any remaining conflicting sidecar is evidence,
+			// not permission to bypass receipt validation.
+			if !errors.Is(proofErr, download.ErrDestination) {
+				return nil, jobs.ErrConflict
+			}
+			for _, suffix := range []string{".part", ".checkpoint.json"} {
+				if _, e := library.Root.Lstat(".vod-" + j.ID + suffix); !os.IsNotExist(e) {
+					return nil, jobs.ErrConflict
+				}
+			}
 		}
 
 		var file *os.File
@@ -121,7 +136,7 @@ func NewDownloadReconciler(library *assets.Library, probe func(context.Context, 
 		}
 		defer file.Close()
 		openedInfo, err := file.Stat()
-		if err != nil || !openedInfo.Mode().IsRegular() || openedInfo.Size() < 1 {
+		if err != nil || !openedInfo.Mode().IsRegular() || openedInfo.Size() < 1 || openedInfo.Size() > library.MaxBytes || (registered && openedInfo.Size() != asset.Bytes) || (published && openedInfo.Size() != proof.Result.Bytes) {
 			return nil, jobs.ErrConflict
 		}
 		pathInfo, err := os.Lstat(path)
@@ -139,16 +154,25 @@ func NewDownloadReconciler(library *assets.Library, probe func(context.Context, 
 		if !errors.Is(assetErr, jobs.ErrNotFound) && (size != asset.Bytes || digest != asset.SHA256) {
 			return nil, jobs.ErrConflict
 		}
+		if published && (size != proof.Result.Bytes || digest != proof.Result.SHA256) {
+			return nil, jobs.ErrConflict
+		}
 
 		info, err := probe(ctx, path)
-		if err != nil || info.SizeBytes != size || info.DurationSeconds <= 0 {
+		if err != nil || !validDownloadedMedia(info, size) {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			return nil, jobs.ErrConflict
 		}
-		if _, ok := info.Video(); !ok {
+		if hls && published && !verifiedHLSQuality(info, proof.HLS) {
 			return nil, jobs.ErrConflict
+		}
+		if hls && !published && p.QualityHeight > 0 {
+			v, _ := info.Video()
+			if v.Height != p.QualityHeight {
+				return nil, jobs.ErrConflict
+			}
 		}
 		pathInfo, err = os.Lstat(path)
 		if err != nil || !pathInfo.Mode().IsRegular() || !os.SameFile(openedInfo, pathInfo) {
@@ -162,20 +186,38 @@ func NewDownloadReconciler(library *assets.Library, probe func(context.Context, 
 			return nil, jobs.ErrConflict
 		}
 
+		info.Path = ""
+		if _, err = json.Marshal(info); err != nil {
+			return nil, jobs.ErrConflict
+		}
+		// Cancellation or a changed review snapshot during probing invalidates
+		// the authorization. Do not register or commit a stale review decision.
+		if err = checkDownloadSnapshot(ctx, library.Store, j); err != nil {
+			return nil, err
+		}
+		if err = CheckWorkflowEffect(ctx); err != nil {
+			return nil, err
+		}
 		if errors.Is(assetErr, jobs.ErrNotFound) {
-			asset, err = library.RegisterGenerated(ctx, j.ID, p.Name, ext, digest)
+			asset, err = library.RegisterGeneratedForReview(ctx, j, p.Name, ext, digest, CheckWorkflowEffect)
 			if err != nil {
 				return nil, err
 			}
 		}
-		info.Path = ""
-		result, err := json.Marshal(map[string]any{
+		report := map[string]any{
 			"asset":        asset,
 			"source":       info,
 			"reencoded":    false,
 			"content_type": assets.MediaType(p.Name),
 			"reconciled":   true,
-		})
+		}
+		if published {
+			report["content_type"] = proof.Result.ContentType
+			if hls {
+				report["hls"] = hlsQualityReport(proof.HLS)
+			}
+		}
+		result, err := json.Marshal(report)
 		if err != nil {
 			return nil, jobs.ErrInvalid
 		}

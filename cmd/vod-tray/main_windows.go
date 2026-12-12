@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -46,6 +47,10 @@ const (
 	idEco             = 110
 	idBalanced        = 111
 	idPerformance     = 112
+	idSetup           = 113
+	idStartBackground = 114
+	idAlertToggle     = 115
+	idAlertPoll       = 116
 )
 
 var (
@@ -103,16 +108,20 @@ type notifyIconData struct {
 	balloonIcon         uintptr
 }
 type result struct {
-	text    string
-	failure bool
-	exit    bool
+	text       string
+	failure    bool
+	exit       bool
+	balloon    bool
+	alertEpoch uint64
 }
 type tray struct {
 	cfg            configuration
 	hwnd, icon     uintptr
 	taskbarCreated uint32
 	actions        chan int
+	exitRequests   chan struct{}
 	results        chan result
+	alertEpoch     atomic.Uint64 // odd = enabled; every toggle invalidates queued notices
 }
 
 var activeTray *tray
@@ -131,6 +140,30 @@ func messageBox(hwnd uintptr, message string, failure bool) {
 	messageBoxProc.Call(hwnd, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(t)), flags)
 }
 
+func confirmStop(hwnd uintptr) bool {
+	// Manual menu action only; installer --quit and session shutdown retain
+	// their existing non-interactive, owned-child shutdown protocol.
+	m := ptr("Stopping Core or exiting the tray may interrupt active jobs. Check Core and job status first. Continue with graceful shutdown?")
+	title := ptr(appName)
+	answer, _, _ := messageBoxProc.Call(hwnd, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(title)), 0x4|0x30|0x100) // Yes/No, warning, default No
+	return answer == 6
+}
+
+func platformDiskFree(dir string) (uint64, error) {
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return 0, err
+	}
+	var free uint64
+	err = windows.GetDiskFreeSpaceEx(p, &free, nil, nil)
+	return free, err
+}
+
+func platformOSVersion() string {
+	v := windows.RtlGetVersion()
+	return fmt.Sprintf("Windows %d.%d build %d (%s)", v.MajorVersion, v.MinorVersion, v.BuildNumber, runtime.GOARCH)
+}
+
 func (t *tray) iconData() notifyIconData {
 	d := notifyIconData{hwnd: t.hwnd, id: 1, flags: 1 | 2 | 4, callback: wmTray, icon: t.icon}
 	d.size = uint32(unsafe.Sizeof(d))
@@ -147,7 +180,28 @@ func (t *tray) removeIcon() {
 	d := t.iconData()
 	shellNotify.Call(2, uintptr(unsafe.Pointer(&d)))
 }
+func (t *tray) showAlert(message string, warning bool) {
+	d := t.iconData()
+	d.flags = 0x10  // NIF_INFO; best-effort Windows notification
+	d.infoFlags = 1 // NIIF_INFO
+	if warning {
+		d.infoFlags = 2 // NIIF_WARNING
+	}
+	title, _ := windows.UTF16FromString(appName)
+	info, _ := windows.UTF16FromString(message)
+	copy(d.infoTitle[:], title)
+	copy(d.info[:len(d.info)-1], info)
+	shellNotify.Call(1, uintptr(unsafe.Pointer(&d))) // NIM_MODIFY
+}
 func (t *tray) enqueue(a int) {
+	if a == idExit {
+		// A full menu queue must never discard an installer/user exit.
+		select {
+		case t.exitRequests <- struct{}{}:
+		default:
+		}
+		return
+	}
 	select {
 	case t.actions <- a:
 	default:
@@ -171,6 +225,12 @@ func (t *tray) menu() {
 	appendItem(idPause, "Pause automation", 0)
 	appendItem(idResume, "Resume automation", 0)
 	appendItem(idStatus, "Core and job status", 0)
+	appendItem(idSetup, "Local setup diagnostics", 0)
+	alertFlags := uintptr(0)
+	if t.alertEpoch.Load()%2 != 0 {
+		alertFlags = 8
+	}
+	appendItem(idAlertToggle, "Local job/disk alerts (this session)", alertFlags)
 	sep()
 	appendItem(idEco, "Resource profile: Eco", 0)
 	appendItem(idBalanced, "Resource profile: Balanced", 0)
@@ -193,12 +253,24 @@ func (t *tray) menu() {
 	cmd, _, _ := trackPopupMenu.Call(menu, 0x100|0x80|0x2, uintptr(pt.X), uintptr(pt.Y), 0, t.hwnd, 0)
 	postMessage.Call(t.hwnd, 0, 0, 0)
 	if cmd != 0 {
+		if (int(cmd) == idStop || int(cmd) == idExit) && !confirmStop(t.hwnd) {
+			return
+		}
 		t.enqueue(int(cmd))
 	}
 }
 func (t *tray) worker() {
 	c := newController(t.cfg, launchWindows, openBrowser)
-	for a := range t.actions {
+	var alerts trayAlertState
+	var ticker *time.Ticker
+	var ticks <-chan time.Time
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
+	for {
+		a := t.nextActionOrTick(ticks)
 		var r result
 		var err error
 		switch a {
@@ -206,7 +278,7 @@ func (t *tray) worker() {
 			err = c.openStudio(false)
 		case idBrowser:
 			err = c.openStudio(true)
-		case idStart:
+		case idStart, idStartBackground:
 			err = c.start()
 		case idPause:
 			err = c.setPaused(true)
@@ -214,6 +286,25 @@ func (t *tray) worker() {
 			err = c.setPaused(false)
 		case idStatus:
 			r.text, err = c.status()
+		case idSetup:
+			r.text = c.setupStatus()
+		case idAlertToggle:
+			if ticker != nil {
+				ticker.Stop()
+				ticker, ticks = nil, nil
+				alerts = trayAlertState{}
+				t.alertEpoch.Add(1)
+			} else {
+				ticker = time.NewTicker(trayAlertInterval)
+				ticks = ticker.C
+				t.alertEpoch.Add(1)
+			}
+		case idAlertPoll:
+			if ticker != nil {
+				alert := c.pollTrayAlerts(&alerts)
+				r.text, r.failure, r.balloon = alert.text, alert.warning, true
+				r.alertEpoch = t.alertEpoch.Load()
+			}
 		case idEco:
 			err = c.setProfile("eco")
 			if err == nil {
@@ -239,21 +330,52 @@ func (t *tray) worker() {
 			}
 		case idExit:
 			err = c.stop()
-			// A timeout leaves the tray alive so the user can retry. Never
-			// forcibly kill an unrelated process or interrupt durable writes.
-			r.exit = !c.core.alive() && !c.studio.alive()
+			// Any failed child shutdown requires explicit review/retry before
+			// the installer receives proof that the tray exited normally.
+			r.exit = err == nil && !c.core.alive() && !c.studio.alive()
+		}
+		if err == nil && (a == idStudio || a == idBrowser || a == idStart) {
+			r.text = c.takeSetupNotice()
 		}
 		if err != nil {
 			r.failure = true
 			r.text = err.Error()
 		}
-		if r.text != "" || r.exit {
+		if r.balloon {
+			// Background notifications must not block an exit request if
+			// Windows is busy showing a modal dialog.
+			if r.text != "" {
+				select {
+				case t.results <- r:
+					postMessage.Call(t.hwnd, wmResult, 0, 0)
+				default:
+				}
+			}
+		} else if r.text != "" || r.exit {
 			t.results <- r
 			postMessage.Call(t.hwnd, wmResult, 0, 0)
 		}
 		if r.exit {
 			return
 		}
+	}
+}
+func (t *tray) nextAction() int {
+	return t.nextActionOrTick(nil)
+}
+func (t *tray) nextActionOrTick(ticks <-chan time.Time) int {
+	select {
+	case <-t.exitRequests:
+		return idExit
+	default:
+	}
+	select {
+	case <-t.exitRequests:
+		return idExit
+	case a := <-t.actions:
+		return a
+	case <-ticks:
+		return idAlertPoll
 	}
 }
 func windowProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
@@ -281,7 +403,11 @@ func windowProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 					destroyWindow.Call(hwnd)
 					return 0
 				}
-				if r.text != "" {
+				if r.balloon {
+					if r.alertEpoch%2 != 0 && r.alertEpoch == t.alertEpoch.Load() {
+						t.showAlert(r.text, r.failure)
+					}
+				} else if r.text != "" {
 					messageBox(hwnd, r.text, r.failure)
 				}
 			default:
@@ -347,9 +473,12 @@ func run() error {
 	background := flag.Bool("background", false, "start Core in the notification area without opening Studio")
 	quit := flag.Bool("quit", false, "ask the existing tray to shut down its own children and exit")
 	removeAutostart := flag.Bool("remove-autostart", false, "remove only this installation's opt-in startup entry")
+	preflight := flag.Bool("preflight", false, "print read-only local setup diagnostics without starting Core or Studio")
 	data := flag.String("data-dir", "", "application data directory")
 	web := flag.String("web-dir", "", "built Studio web directory")
-	mode := flag.String("mode", "pc", "pc, server or hybrid (loopback only)")
+	backupBinding := flag.String("backup-binding-dir", "", "explicit installed backup binding (read-only status)")
+	backupInstallation := flag.String("backup-installation-id", "", "stable backup installation ID (read-only status)")
+	mode := flag.String("mode", "pc", "pc only; server/hybrid require a pre-enrolled verifier store and authenticated tray client, which are not available")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		return errors.New("unexpected launcher arguments")
@@ -364,6 +493,20 @@ func run() error {
 	exe, err = validatePath(exe)
 	if err != nil {
 		return err
+	}
+	if *preflight {
+		if *background || *quit || *removeAutostart {
+			return errors.New("preflight cannot be combined with startup, quit or autostart removal")
+		}
+		cfg, err := resolveConfiguration(exe, *data, *web, *mode)
+		if err != nil {
+			return err
+		}
+		if err = cfg.configureBackupStatus(*backupBinding, *backupInstallation); err != nil {
+			return err
+		}
+		fmt.Println(newController(cfg, nil, nil).setupStatus())
+		return nil
 	}
 	if *removeAutostart {
 		return setAutoStart(configuration{exe: exe}, false)
@@ -421,26 +564,14 @@ func run() error {
 		}
 		return nil
 	}
-	dir := filepath.Dir(exe)
-	if *data == "" {
-		*data, err = defaultDataDir()
-		if err != nil {
-			return err
-		}
-	}
-	if *web == "" {
-		*web = filepath.Join(dir, "web", "dist")
-	}
-	*data, err = validatePath(*data)
+	cfg, err := resolveConfiguration(exe, *data, *web, *mode)
 	if err != nil {
 		return err
 	}
-	*web, err = validatePath(*web)
-	if err != nil {
+	if err = cfg.configureBackupStatus(*backupBinding, *backupInstallation); err != nil {
 		return err
 	}
-	cfg := configuration{exe: exe, core: filepath.Join(dir, "vod-core.exe"), studio: filepath.Join(dir, "vod-studio.exe"), data: *data, web: *web, mode: *mode}
-	t := &tray{cfg: cfg, actions: make(chan int, 16), results: make(chan result, 16)}
+	t := &tray{cfg: cfg, actions: make(chan int, 16), exitRequests: make(chan struct{}, 1), results: make(chan result, 16)}
 	activeTray = t
 	defer func() { activeTray = nil }()
 	instance, _, _ := getModuleHandle.Call(0)
@@ -466,7 +597,7 @@ func run() error {
 	}
 	go t.worker()
 	if *background {
-		t.enqueue(idStart)
+		t.enqueue(idStartBackground)
 	} else {
 		t.enqueue(idStudio)
 	}
@@ -483,6 +614,32 @@ func run() error {
 		dispatchMessage.Call(uintptr(unsafe.Pointer(&m)))
 	}
 	return nil
+}
+
+func resolveConfiguration(exe, data, web, mode string) (configuration, error) {
+	dir := filepath.Dir(exe)
+	var err error
+	if data == "" {
+		data, err = defaultDataDir()
+		if err != nil {
+			return configuration{}, err
+		}
+	}
+	if web == "" {
+		web = filepath.Join(dir, "web", "dist")
+	}
+	data, err = validatePath(data)
+	if err != nil {
+		return configuration{}, err
+	}
+	web, err = validatePath(web)
+	if err != nil {
+		return configuration{}, err
+	}
+	if err := validateLayout(data, web); err != nil {
+		return configuration{}, err
+	}
+	return configuration{exe: exe, core: filepath.Join(dir, "vod-core.exe"), studio: filepath.Join(dir, "vod-studio.exe"), data: data, web: web, mode: mode}, nil
 }
 func main() {
 	if err := run(); err != nil {

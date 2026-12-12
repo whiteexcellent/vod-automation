@@ -80,6 +80,11 @@ func TestChatOverlayJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	claimed, err := store.Claim(ctx, time.Minute)
+	if err != nil || claimed.ID != j.ID {
+		t.Fatalf("claim: %+v %v", claimed, err)
+	}
+	j = claimed
 	result := m.Overlay(ctx, j, func(int) error { return nil })
 	if result.State != jobs.Succeeded {
 		t.Fatalf("overlay state %s: %s", result.State, result.Message)

@@ -145,6 +145,11 @@ func TestYouTubeCompletedCheckpointRetriesOnlyThumbnail(t *testing.T) {
 			t.Error("missing mock token")
 		}
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/youtube/v3/channels":
+			if r.URL.Query().Get("mine") != "true" {
+				t.Error("unexpected channel verification")
+			}
+			fmt.Fprintf(w, `{"items":[{"id":%q}]}`, account.ChannelID)
 		case r.Method == http.MethodGet && r.URL.Path == "/youtube/v3/videos":
 			lookups.Add(1)
 			if r.URL.Query().Get("id") != videoID {
@@ -175,7 +180,7 @@ func TestYouTubeCompletedCheckpointRetriesOnlyThumbnail(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	client, err := youtube.NewClient(youtube.Config{BaseURL: server.URL + "/youtube/v3", UploadBaseURL: server.URL + "/upload/youtube/v3", HTTPClient: server.Client(), TokenSource: func(context.Context) (string, error) { return "mock-token", nil }})
+	client, err := youtube.NewClient(youtube.Config{BaseURL: server.URL + "/youtube/v3", UploadBaseURL: server.URL + "/upload/youtube/v3", HTTPClient: server.Client(), ExpectedChannelID: account.ChannelID, TokenSource: func(context.Context) (string, error) { return "mock-token", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +208,6 @@ func TestYouTubeCompletedCheckpointRetriesOnlyThumbnail(t *testing.T) {
 	if j.ID != created.ID {
 		t.Fatal("claimed a different test job")
 	}
-	j.State = jobs.NeedsReview
 	j.Attempts = 2
 	cp, err := m.checkpoint(account.ID, j.ID, nil)
 	if err != nil {
@@ -213,7 +217,9 @@ func TestYouTubeCompletedCheckpointRetriesOnlyThumbnail(t *testing.T) {
 	if err := cp.Save(ctx, j.ID, completed); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.CanResume(ctx, j); err != nil {
+	retry := j
+	retry.State = jobs.NeedsReview
+	if err := m.CanResume(ctx, retry); err != nil {
 		t.Fatal(err)
 	}
 	progress := func(int) error { return nil }
@@ -224,7 +230,7 @@ func TestYouTubeCompletedCheckpointRetriesOnlyThumbnail(t *testing.T) {
 	failThumb.Store(false)
 	j.Attempts++
 	second := m.runUpload(ctx, j, progress, connect)
-	if second.State != jobs.Succeeded || !strings.Contains(string(second.Result), `"thumbnail_set":true`) || thumbs.Load() != 2 || lookups.Load() != 2 {
+	if second.State != jobs.Succeeded || !strings.Contains(string(second.Result), `"thumbnail_set":true`) || thumbs.Load() != 2 || lookups.Load() != 4 {
 		t.Fatalf("thumbnail retry failed: %+v", second)
 	}
 	wrongOwner.Store(true)

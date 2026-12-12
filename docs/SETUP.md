@@ -43,6 +43,8 @@ Yerel hesabı silme, Google'daki yetkiyi iptal etmez veya video/oynatma listesi 
 
 Çevrimdışı kullanım için hiçbir Kick yapılandırma bayrağı vermeyin. Mevcut güvenli yaklaşım izinli yerel medya, doğrudan HTTPS veya kısıtlı sonlu şifresiz MPEG-TS HLS kaynağını elle eklemek ve varsa izinli chat JSONL aktarmaktır. İş akışında kayıtlı kanal, sabit kaynak kimliği, tamamlanmış başlangıç/bitiş zamanı ve kaynak URL'si açıkça belirtilir. Bir yayının bitmesi VOD bulunduğunu kanıtlamaz. Aynı kaynak yeni bir zincir oluşturmaz; farklı veri çakışma verir.
 
+Tamamlanan VOD otomasyonu ekranında kayıtlı kanal seçip **Kayıtlı profili yükle** düğmesine basın. Sadece arşiv veya özel yükleme modunda kaydedilecek HLS kalite yüksekliğini belirleyin: 0/boş değer en yüksek mevcut varyant, 1–16384 arasında tam sayı ise listede bulunması gereken kesin yüksekliktir (ör. 1080). Bu bir dönüştürme veya yaklaşık kalite seçimi değildir; pozitif tercih doğrudan HTTPS ve yerel dosya modlarıyla kullanılamaz. Pozitif profil için önce HLS kaynak türünü seçin, ardından **Kayıtlı profili uygula** düğmesini kullanın. İlgili kalite ve yükleme alanları kilitlenir; değiştirmek için manuel politikaya geçin veya yeni profil revizyonunu uygulayın. Profil kaydetmek kaynak izni vermez, kaynak sorgulamaz ve iş kuyruğu oluşturmaz. Kaynağı ayrıca seçip yetkinizi onaylayın. Sonradan yapılan profil değişiklikleri önceden oluşturulan işleri değiştirmez; eski revizyonla yeni iş oluşturulamaz.
+
 Resmi Kick uygulama belirteciyle canlı kanal sorgulama ve imzalı chat/durum webhook alıcısı kodda bulunmaktadır; gerçek sağlayıcı erişimi, abonelik oluşturma ve HTTPS relay kurulumu HOLD'dur. Otomatik VOD keşfi, özel/korumalı uç noktalardan indirme ve geçmiş chat çekme desteklenmiş değildir. `channel.followed` mevcut webhook yapılandırmasında kabul edilmez.
 
 ## English quick start
@@ -93,6 +95,8 @@ Local account deletion blocks unresolved associated work and does not revoke the
 
 With no Kick flags supplied, Core is usable offline. Import authorized local media and permitted chat JSONL. The source workflow also accepts an explicitly authorized completed source (registered channel, stable source ID, UTC interval and eligible URL), with an optional private-upload child. Repeating identical inputs deduplicates; changing the same identity conflicts. Direct HTTPS and restricted finite unencrypted same-origin MPEG-TS HLS are the implemented download types. No real external fetch is authorized by this guide.
 
+In Completed VOD automation, choose a registered channel and **Load saved profile**. For archive-only or private-upload mode, set the HLS quality to save: 0/blank means the highest available variant, and an integer from 1 to 16384 requires that exact advertised height (e.g. 1080). It is not a transcode or a nearest-quality fallback. Positive preferences cannot be applied to direct HTTPS or imported local sources. For a positive preference, select HLS source mode first, then **Apply saved profile**. The applied quality and upload fields are locked; detach to manual policy or explicitly apply a newly saved revision to change them. Saving a profile neither authorizes a source, inspects a playlist nor queues work. Select and authorize each source separately. Later profile edits do not change existing workflows, and an old revision cannot authorize new work.
+
 Official live-channel polling and signed chat/status webhook ingress are configurable source features. Live access, subscription provisioning and relay deployment remain HOLD. No supported official completed-VOD listing/playback/download or historical chat endpoint has been established. An ended stream is not proof of VOD availability, and a follower event is not a completion event.
 
 ## Core CLI reference
@@ -101,8 +105,10 @@ All flags below come from `cmd/vod-core/main.go`. A profile alone does not enabl
 
 | Flag | Default / constraint |
 | --- | --- |
-| `--mode pc\|server\|hybrid` | `pc`. Local Core works in each profile. |
+| `--mode pc\|server\|hybrid` | `pc`. Server/hybrid require authenticated management with a pre-enrolled verifier store; no legacy unauthenticated server/hybrid mode exists. |
 | `--listen IP:PORT` | `127.0.0.1:18765`. Explicit IPv4/IPv6 loopback IP only; no `0.0.0.0` or public management listener. |
+| `--admin-auth-required` / `--admin-auth-store PATH` | Required together for authenticated management. PATH must be an existing absolute canonical private verifier directory outside Core data, already enrolled and StoreReady. Empty, missing, unsafe or unsupported storage stops startup before any listener. Core does not create or enroll the store. Windows OpenStore is currently unsupported. |
+| `--admin-auth-legacy-local` | Explicitly selects the historical unauthenticated loopback policy for PC mode only. It is not authentication or proof of never-enrollment; never use it for an enrolled installation. Exactly one of this flag or `--admin-auth-required` is required. With neither, startup refuses. |
 | `--data-dir PATH` | `os.UserConfigDir()/VODAutomationStudio`. Use a separate fresh path per instance; never legacy data. |
 | `--web-dir PATH` | `web/dist`. Built Studio assets; choose an absolute path for detached launches. |
 | `--ffmpeg PATH` / `--ffprobe PATH` | `ffmpeg` / `ffprobe`. External executables. |
@@ -120,10 +126,12 @@ All flags below come from `cmd/vod-core/main.go`. A profile alone does not enabl
 
 In an extracted directory containing all files, with tray/Core stopped, start a separate local Core:
 
+This example explicitly selects the legacy local-only policy. It has no admin sessions or CSRF protection; local loopback, Host and Origin checks remain in force.
+
 ~~~powershell
 $data = Join-Path $env:LOCALAPPDATA 'VODAutomationStudio\docs-local-test'
 $web = (Resolve-Path 'web/dist').Path
-.\vod-core.exe --mode pc --listen 127.0.0.1:18765 --data-dir $data --web-dir $web
+.\vod-core.exe --mode pc --listen 127.0.0.1:18765 --data-dir $data --web-dir $web --admin-auth-legacy-local
 ~~~
 
 Open the local browser; in another terminal, a read-only health check is:
@@ -132,15 +140,19 @@ Open the local browser; in another terminal, a read-only health check is:
 curl.exe --noproxy "*" http://127.0.0.1:18765/api/v1/health
 ~~~
 
-Use Ctrl+C for manually started Core. Stop it before starting a tray on the same port. Tray supports `--background`, `--quit`, `--remove-autostart`, `--data-dir`, `--web-dir` and `--mode`, but it does **not** forward all optional Core flags (Kick/remote/credential configuration requires direct Core invocation). Do not launch native `vod-studio.exe` independently; it expects its owning tray's verified instance ID and an explicit WebView2 profile.
+Use Ctrl+C for manually started Core. Stop it before starting a tray on the same port. Tray supports `--background`, `--quit`, `--remove-autostart`, `--data-dir` and `--web-dir`; it explicitly selects the PC legacy policy and refuses server/hybrid because its management client has no authenticated session UI. It does **not** forward all optional Core flags (Kick/remote/credential configuration requires direct Core invocation). Do not launch native `vod-studio.exe` independently; it expects its owning tray's verified instance ID and an explicit WebView2 profile.
 
 ### Server / Linux local Core
 
-An extracted Linux amd64 development bundle contains Core, maintenance and static web assets; no Win32 tray or Wails window. Test locally, without root or systemd, and use a new directory:
+An extracted Linux amd64 development bundle contains Core, maintenance and static web assets; no Win32 tray or Wails window. Authenticated mode requires a pre-enrolled ready verifier store. The trusted offline enrollment console and Linux native-runtime acceptance are not yet available, so this is a future command shape rather than a runnable smoke test:
 
 ~~~bash
-./vod-core --mode server --listen 127.0.0.1:18765 --data-dir "$HOME/.local/state/vod-automation-local-test" --web-dir "$PWD/web/dist"
+./vod-core --mode server --listen 127.0.0.1:18765 --data-dir "$HOME/.local/state/vod-automation-local-test" --web-dir "$PWD/web/dist" --admin-auth-required --admin-auth-store "$HOME/.local/state/vod-admin-auth"
 ~~~
+
+The verifier directory must already exist, be OS-verified and contain a valid enrolled record bound to that exact Core data directory and identity. No automatic enrollment or fallback is performed. Do not substitute the PC legacy flag for a server/hybrid profile.
+
+The historical Remote-Hybrid-Smoke harness is currently blocked before build or listener creation. It does not manufacture verifier records or send unauthenticated management requests; a future revision must use separate synthetic verifier stores and authenticated clients for each Core process before the TLS smoke can run again.
 
 Local media operations do not need provider credentials. For a later separately authorized protected-credential configuration on Linux, create a user-owned private parent directory (0700) and generate a new key once:
 
@@ -160,13 +172,13 @@ The current implementation supports a separate TLS coordinator and enrolled outb
 Coordinator (server or hybrid), independent data and management port:
 
 ~~~bash
-./vod-core --mode server --listen 127.0.0.1:18765 --data-dir "$PWD/coordinator-test-data" --web-dir "$PWD/web/dist" --remote-tls-listen 127.0.0.1:18766 --remote-cert /absolute/test-cert.pem --remote-key /absolute/test-key.pem
+./vod-core --mode server --listen 127.0.0.1:18765 --data-dir "$PWD/coordinator-test-data" --web-dir "$PWD/web/dist" --admin-auth-required --admin-auth-store /absolute/pre-enrolled-admin-store --remote-tls-listen 127.0.0.1:18766 --remote-cert /absolute/test-cert.pem --remote-key /absolute/test-key.pem
 ~~~
 
 Use the coordinator's local Devices panel to issue a scope-specific one-use enrollment code (600 seconds). The agent runs with a different data directory and management port. The cert must be trusted and valid for the actual origin. On Linux supply a private credential key for the agent; on Windows protected storage uses DPAPI. Linux example:
 
 ~~~bash
-./vod-core --mode hybrid --listen 127.0.0.1:18767 --data-dir "$PWD/agent-test-data" --web-dir "$PWD/web/dist" --credential-key-file /absolute/private/agent-key --agent-origin https://127.0.0.1:18766 --agent-ca /absolute/test-ca.pem --agent-enroll --agent-label local-test-agent
+./vod-core --mode hybrid --listen 127.0.0.1:18767 --data-dir "$PWD/agent-test-data" --web-dir "$PWD/web/dist" --admin-auth-required --admin-auth-store /absolute/pre-enrolled-agent-admin-store --credential-key-file /absolute/private/agent-key --agent-origin https://127.0.0.1:18766 --agent-ca /absolute/test-ca.pem --agent-enroll --agent-label local-test-agent
 ~~~
 
 Supply the code through stdin and EOF (on an interactive POSIX terminal Ctrl+D after the input). Do not place the code in shell arguments, saved scripts or logs. Restart the same command without `--agent-enroll` and `--agent-label` to run the enrolled agent. Do not combine coordinator flags with agent origin. The agent needs FFmpeg and FFprobe. Only scoped media probes and explicitly authorized direct/HLS downloads can be dispatched. Assets stay on that agent, not in a unified shared media library. A bounded small-artifact protocol foundation exists in `internal/remote` (8 MiB per file, 32 MiB total reserved logical bytes, 48 KiB chunks), but the main app passes `Config.Artifacts=nil`, exposes `remote_artifact_transfer.available=false` in Health, and does not connect the protocol to the agent, UI or Core media library. Only isolated package tests opt in directly. There is no application-level remote file transfer; remote upload, remote rendering, user login and automatic failover are outside the supported contract. No headless Google OAuth.

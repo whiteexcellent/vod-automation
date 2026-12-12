@@ -4,6 +4,7 @@ param(
     [string]$NodeDir = '',
     [string]$NsisExe = '',
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.3.2',
+    [string]$OutputDirectory = '',
     [switch]$SkipWebBuild,
     [switch]$SkipInstaller
 )
@@ -20,7 +21,13 @@ $oldFlags = $env:GOFLAGS
 $oldAMD64 = $env:GOAMD64
 $oldGoEnv = $env:GOENV
 function Invoke-Checked([string]$Tool, [string[]]$Arguments) {
-    & $Tool @Arguments
+    $command = Get-Command $Tool -CommandType Application -ErrorAction Stop
+    # Windows PowerShell 5.1 treats redirected native stderr as a nonterminating
+    # PowerShell error even when the executable succeeds (e.g. license notice).
+    # Preserve the diagnostic, but use the actual native exit code as the gate.
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
+    & $command.Source @Arguments 2>&1 | ForEach-Object { $_.ToString() }
     if ($LASTEXITCODE -ne 0) { throw "Build command failed: $Tool ($LASTEXITCODE)" }
 }
 function Write-PortableZip([string]$Directory, [string]$Destination) {
@@ -85,7 +92,9 @@ try {
     }
     $webDist = Join-Path $root 'web\dist'
     if (-not (Test-Path -LiteralPath (Join-Path $webDist 'index.html') -PathType Leaf)) { throw 'web/dist/index.html missing' }
-    $dist = Join-Path $root 'dist'
+    # Use a separate directory for local candidates, preserving any released
+    # or prior validation artifacts. Existing outputs are still never replaced.
+    $dist = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $root 'dist' }
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
     $label = "vod-automation-studio-$Version-windows-amd64"
     $bundle = Join-Path $dist $label
