@@ -1,5 +1,8 @@
 # V1 execution ledger — independent release review
 
+**12 Aralık 2026** · [Güncel çalışma kaydı ve test kanıtları](V1-2026-12-12.md) · 93 işin sıralı dökümü için `node scripts/check-v1.mjs --all` çalıştırın. Önceki tarihli durum sayıları o günkü adaylara aittir.
+
+
 **2026-12-11 continuation checkpoint 3:** [latest isolated candidate, scoped results and blockers](VALIDATION-2026-12-11-CONTINUATION-3.md), [prior checkpoint](VALIDATION-2026-12-11-CONTINUATION-2.md), [initial reconciliation](VALIDATION-2026-12-11-CONTINUATION.md). Same HEAD. Independent 648-file source manifest 5EB41815B734DF961CD8BC49C2B62CBCE5CCD293ED969E774BE53952CDD52B47; broad Go exit1 (23 packages pass, Core timeout and media fail, 4 no tests; 1908 pass/40 skip test events). New cover browser 12/12 supported checks PASS; historical FAIL retained, video-frame pixel/provider still open. Node 164 pass + one missing-dependency file fail, isolated dependency correction affected 3/3 pass. Latest measured API/media 15/15 PASS, 62 paths/76 operations/85 schemas, SHA256 43C235E7FFF7D71B709347E9D7DE01FC27BBA8104605C47E205794640D50E98D. Source budgets/restore/mock deliveries scoped PASS; post-copy packet timing, waiting-source, remote recovery, offline CLI, backup runtime source not fully tested. New 664-file snapshot copy rejected changed docs, no final candidate; worker ownership transition blocked wake. 5M/2h/4h/local TLS one-run evidence preserved. 93-ID classifications and 0/32 gates unchanged. Earlier rows/worker labels are historical unless updated.
 
 Snapshot: 2026-12-11 (TR), `develop/v1`, HEAD `057479eff7e7ea28b4b296a8aaceec6dc5a7a5e5`, moving dirty shared tree. W2 ledger refresh by worker-16; only this ledger is owned/written. W12 frozen binaries and final recovery fixture are distinct from post-freeze W2 worker reports and moving source observations. No new suite, production action, install or provider call. Prior report [P1 FULL](VALIDATION-2026-12-11-P1-FULL.md), [acceptance](V1-ACCEPTANCE.md), [scope](V1-SCOPE.md), [roadmap](ROADMAP.md), [handoff](HANDOFF.md), [test matrix](TEST-MATRIX.md). Re-freeze exact source before integration acceptance.
@@ -38,12 +41,14 @@ Snapshot: 2026-12-11 (TR), `develop/v1`, HEAD `057479eff7e7ea28b4b296a8aaceec6dc
 
 ## 93-ID ledger
 
+Current codes are M (TODO), P (in progress), I (implemented subset), V (verified task), B (blocked), D (deferred). Task verification does not close any product gate automatically.
+
 Columns: canonical ID (stage), requirement, review state, next owner, current evidence, remaining closure and acceptance mapping. Source stage 0 = V1-3; stage 23 = V1-26. The ledger uses the canonical IDs and stage titles from ROADMAP and V1-SCOPE.
 
 | ID (stage) | Requirement | State | Next owner | Evidence / existing behavior | Remaining work / acceptance proof | A gates |
 | --- | --- | --- | --- | --- | --- | --- |
-| V1-3.1 (0) | Kaynak kod yönetimi | P | Git/packaging | HEAD 057479e; dirty tree; prior commits/packages documented in HANDOFF | Classify all tracked/untracked source and ignored artifacts; review logical changes, immutable hashes; no commit without authority | A03 A32 |
-| V1-3.2 (0) | Merkezi görev takip sistemi | I | Ledger/QA | ROADMAP, scope, acceptance, test matrix, handoff; this ledger | Keep per-ID status, source SHA and commands synchronized after integrations; review 93/24/32 coverage | A28 A29 A32 |
+| V1-3.1 (0) | Kaynak kod yönetimi | I | Git/packaging | 0bfcc7a + 9833e46 pushed, full local source and git bundle verified, three 0.3.0 artifacts verified | Verify next separately versioned packages, retain previous artifacts | A03 A32 |
+| V1-3.2 (0) | Merkezi görev takip sistemi | V | Ledger/QA | 7aab034 PASS scripts/check-v1.mjs, 93 unique IDs in order, 24 stages, 32 acceptance links and source exclusions | Rerun the validator after each change to task status. See V1-2026-12-12.md | A28 A29 A32 |
 | V1-4.1 (1) | Görev türleri | P | Jobs + domain owners | cmd/vod-core/main.go handlers; jobs/store, dependencies | Complete missing durable kinds (authorized discovery, backup, retention/cleanup, chat/thumbnail/transfer), validate inputs/permissions; do not rename existing kinds | A01 A02 A10 A25 |
 | V1-4.2 (1) | Kalıcı görev yaşam döngüsü | P | Jobs | jobs/runner.go, retry.go, channel_queue.go, dependencies.go, lifecycle_fault_test.go | Explicit active pause vs global pause, batch cancel, per-job timeout/UI, wait rather than terminalize resource/deadline, lease/restart fault injection; keep serial until proven | A01 A02 A04 |
 | V1-4.3 (1) | Çifte işlem yapılmasının önlenmesi | P | Jobs + provider/remote | jobs/transfer_identity.go, workflow, render_commit, YouTube reconciliation fixtures | 100 duplicate lifecycle events; lease loss and uncertain external effects across restarts; exact identities across aliases/devices; no fresh upload | A01 A02 A18 A24 |

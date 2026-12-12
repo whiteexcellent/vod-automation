@@ -1,5 +1,8 @@
 # V1 kabul kaydı
 
+**12 Aralık 2026** · [Güncel çalışma kaydı ve test kanıtları](V1-2026-12-12.md) · 93 işin sıralı dökümü için `node scripts/check-v1.mjs --all` çalıştırın. Önceki tarihli durum sayıları o günkü adaylara aittir.
+
+
 **11 Aralık 2026 devam oturumu 3:** [güncel izole aday ve kanıt](VALIDATION-2026-12-11-CONTINUATION-3.md) · [önceki teslimatlar](VALIDATION-2026-12-11-CONTINUATION-2.md) · [ilk kayıt](VALIDATION-2026-12-11-CONTINUATION.md). 648 kaynak dosyalık ara aday manifest SHA256 5EB41815B734DF961CD8BC49C2B62CBCE5CCD293ED969E774BE53952CDD52B47; geniş Go exit1 (23 paket PASS, 2 FAIL, 4 test dosyasız; 1908 PASS/40 SKIP test olayları). Core 120s paket timeout, medya concat DTS/VFR/trim üç vaka açık. A03/A05/A31: tek 5M SQLite ve 4h sentetik PASS korunur; 4h son MP4 SHA256 yok, 650 bellek sorgu hatası, temsilî 1080p60 ve fiziksel kabul açık. A11: tek küçük gerçek AMF 90 kare/60 FPS ve native direct/HLS 240 kare/60 FPS PASS, renk/HDR/iç zamanlama/uzun VOD açık. A16/A27: **yeni izole kapak browser exit0, 12/12 desteklenen kontrol**, önceki FAIL korunur; video kare piksel kimliği ve gerçek provider thumbnail kabulü açık. A24: önceki loopback iki süreç PASS fiziksel iki-host değildir, tekrarlanmadı. A28: bağımsız yeni API/media kontratı 15/15 PASS, 62 path/76 operation/85 schema, SHA256 43C235E7FFF7D71B709347E9D7DE01FC27BBA8104605C47E205794640D50E98D, önce/sonra sabit; eski 69 rota ve farklı hash tarihsel. A23/A26/A29/A30/A32: CI/installer/SBOM ve yeni offline CLI alt kapsamları tam ürün kabulü değildir. Sonraki kaynak kopyası byte değişimi nedeniyle reddedildi, final QA yok. **0/32 full gates closed; HOLD.**
 
 Her madde ilgili uçtan uca deneme ve tarihli kanıtla kapatılır. Yerel deneyler [test matrisinde](TEST-MATRIX.md) izlenir.

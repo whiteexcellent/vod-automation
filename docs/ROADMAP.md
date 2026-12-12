@@ -1,5 +1,8 @@
 # V1 geliştirme panosu
 
+**12 Aralık 2026** · [Güncel çalışma kaydı ve test kanıtları](V1-2026-12-12.md) · 93 işin sıralı dökümü için `node scripts/check-v1.mjs --all` çalıştırın. Önceki tarihli durum sayıları o günkü adaylara aittir.
+
+
 11 Aralık 2026 devam oturumu: [güncel izole aday ve gerçek test kanıtı](VALIDATION-2026-12-11-CONTINUATION-3.md) · [önceki alt teslimatlar](VALIDATION-2026-12-11-CONTINUATION-2.md) · [uzlaştırma](VALIDATION-2026-12-11-CONTINUATION.md). Tek küçük native AMF ve direct/HLS 60 FPS A/V, yeni izole kapak tarayıcı 12/12 desteklenen kontrol, mock sağlayıcı zinciri, kaynak revizyonu ve güvenli bütçe geri yükleme alt kanıtları mevcut. Önceki kapak FAIL tarihsel olarak korunur; 5M, 2h/4h ve remote iki-process tek çalıştırımlı kanıtlar tekrarlanmadı. Yeni 648 dosyalık ara adayın geniş Go regresyonu exit1: 23 paket PASS, 2 FAIL (Core paket timeout ve üç medya vakası), 4 test dosyasız paket. Yeni API/media kontratı 15/15 PASS, 76 işlem. Sonraki hareketli kaynak kopyası değişen belge nedeniyle reddedildi; yeni uygulama paketleri henüz birleşik QA değildir. 93 görev: 79 IN_PROGRESS, 8 IMPLEMENTED (sınırlı alt kapsam), 6 BLOCKED; 32/32 kabul kapısı açık, VERIFIED yok, release HOLD. Durumlar yürütme defterindeki M/P/I/B sınıflarıyla eşlenir; tam ürün yüzdesi değildir.
 
 10 Aralık 2026 P1 multitrack adayı: V2 overlap, keyframe (x/y/rotation/opacity/gain), fade, track/clip drag, render preview, proxy reuse/kota, chat zaman eşleme/filtre, kapak katmanları, HLS profili ve restore yerel alt kapsamları ilerledi. [Kanıt](VALIDATION-2026-12-10-P1-MULTITRACK.md) · [Model](MULTITRACK.md). Animated scale/split, çok saatlik timeline/proxy, gerçek GC ve grafik emote, native Linux/hibrit ve sağlayıcı kabulü açık. Alt testler üst ürün bölümünün tamamını VERIFIED yapmaz.
@@ -16,8 +19,8 @@ Yerel 0.3.1 kaynakları eaa0047 ile korundu. İlgili kaynaklar `repo, docs`. Ba�
 
 | İş | Kapsam | Durum |
 | --- | --- | --- |
-| V1-3.1 | Kaynak kod yönetimi | IN_PROGRESS |
-| V1-3.2 | Merkezi görev takip sistemi | IMPLEMENTED |
+| V1-3.1 | Kaynak kod yönetimi | IMPLEMENTED |
+| V1-3.2 | Merkezi görev takip sistemi | VERIFIED |
 
 ## V1-4 · Görev motoru ve otomasyon altyapısının tamamlanması
 
