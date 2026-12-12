@@ -28,6 +28,16 @@ import (
 
 const adminTestOrigin = "http://127.0.0.1:18765"
 
+func TestAdminGrantUsesUTCForStudio(t *testing.T) {
+	expiry := time.Date(2026, 12, 12, 1, 2, 3, 123000000, time.FixedZone("local", 3*60*60))
+	w := httptest.NewRecorder()
+	writeAdminGrant(w, adminauth.Grant{ExpiresAt: expiry, IdleExpiresAt: expiry.Add(-time.Minute)})
+	var body map[string]string
+	if json.Unmarshal(w.Body.Bytes(), &body) != nil || body["expires_at"] != "2026-12-11T22:02:03.123Z" || body["idle_expires_at"] != "2026-12-11T22:01:03.123Z" {
+		t.Fatal("session deadlines must be UTC instants across date boundaries")
+	}
+}
+
 const adminStudioTestWorker = "assets/admin-media-worker-0123456789abcdef.js"
 
 func adminStudioTestFS() fstest.MapFS {

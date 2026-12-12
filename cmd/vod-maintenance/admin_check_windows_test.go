@@ -53,7 +53,11 @@ func TestAdminCheckPrivateWindowsInstallation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Close()
+	defer func() {
+		if lock != nil {
+			_ = lock.Close()
+		}
+	}()
 	db := filepath.Join(data, "studio.sqlite")
 	s, err := jobs.Open(t.Context(), db)
 	if err != nil {
@@ -82,6 +86,7 @@ func TestAdminCheckPrivateWindowsInstallation(t *testing.T) {
 	if err = lock.Close(); err != nil {
 		t.Fatal(err)
 	}
+	lock = nil
 	check(id, true)
 	check(strings.Repeat("b", 32), false)
 	if err = os.WriteFile(db+"-wal", nil, 0600); err != nil {

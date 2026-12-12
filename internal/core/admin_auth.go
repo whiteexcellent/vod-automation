@@ -332,12 +332,18 @@ func (g *AdminGate) sessionEndpoint(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	// Reveal only in this no-store successful response; never serialize the
 	// redacted Grant by accident or log either raw token.
+	writeAdminGrant(w, grant)
+}
+
+// Studio validates canonical UTC timestamps. Convert only the response,
+// preserving the manager's monotonic deadlines for server-side checks.
+func writeAdminGrant(w http.ResponseWriter, grant adminauth.Grant) {
 	_ = json.NewEncoder(w).Encode(struct {
 		Session       string    `json:"session"`
 		CSRF          string    `json:"csrf"`
 		ExpiresAt     time.Time `json:"expires_at"`
 		IdleExpiresAt time.Time `json:"idle_expires_at"`
-	}{grant.Session.Reveal(), grant.CSRF.Reveal(), grant.ExpiresAt, grant.IdleExpiresAt})
+	}{grant.Session.Reveal(), grant.CSRF.Reveal(), grant.ExpiresAt.UTC(), grant.IdleExpiresAt.UTC()})
 }
 
 type adminLeaseWriter struct {
