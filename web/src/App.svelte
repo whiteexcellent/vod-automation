@@ -1007,6 +1007,7 @@
   const jobLabel = (kind: string) => ({
     verify_media: t('Verify file integrity','Dosya bütünlüğünü doğrula'),
     cleanup: t('Clean download checkpoints','Geçici indirme dosyalarını temizle'),
+    import_chat: t('Import chat archive','Sohbet arşivini içe aktar'),
     media_probe: t('Analyze media', 'Medya analizi'), media_export: t('Export video', 'Video çıktısı'),
     media_waveform:t('Analyze original audio waveform','Orijinal ses dalga biçimi analizi'),
     media_verify_import: t('Verify imported video', 'İçe alınan videoyu doğrula'),
@@ -1520,6 +1521,10 @@
             <div class="job-progress"><progress value={job.progress} max="100"></progress><span>{job.progress}%</span>{#if cancelEligible(job)}<button class="secondary" disabled={!jobsCurrent||!can('job_queue') || canceling.includes(job.id)} onclick={() => cancelJob(job)}>{t('Cancel', 'İptal')}</button>{/if}{#if resumeEligible(job)}<button class="secondary" disabled={!jobsCurrent||!can(job.kind) || canceling.includes(job.id)} onclick={() => resumeJob(job)}>{job.state === 'needs_review' ? (job.kind === 'youtube_upload' ? t('Resume checkpoint', 'Kontrol noktasından sürdür') : job.kind.startsWith('youtube_') ? t('Read-only reconciliation', 'Salt okunur uzlaştırma') : t('Verify / resume safely', 'Doğrula / güvenle sürdür')) : t('Resume', 'Sürdür')}</button>{/if}</div>
             {#if downloaded && job.kind!=='media_verify_import' && job.state==='succeeded' && downloaded.asset.id===job.id && can('cleanup')}
               <button class="secondary" disabled={!liveJobScope||!jobsCurrent||submitting} onclick={()=>cleanupDownload(downloaded.asset)}>{t('Clean download checkpoints','Geçici indirme dosyalarını temizle')}</button>
+            {/if}
+            {#if job.kind==='import_chat' && job.result}
+              {@const counts=job.result as {inserted:number,duplicates:number,failed_line?:number}}
+              <small>{t('Inserted','Eklenen')} · {counts.inserted} / {t('Duplicates','Tekrar')} · {counts.duplicates}{#if counts.failed_line} · {t('Stopped at line','Durduğu satır')} {counts.failed_line}{/if}</small>
             {/if}
             {#if job.kind==='cleanup' && job.state==='succeeded' && job.result}
               {@const cleaned=(job.result as {cleaned?:boolean}).cleaned}

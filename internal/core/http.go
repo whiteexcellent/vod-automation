@@ -131,6 +131,7 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("GET /api/v1/chat/messages", s.chatMessages)
 		mux.HandleFunc("GET /api/v1/chat/coverage", s.chatCoverage)
 		mux.HandleFunc("POST /api/v1/chat/import", s.chatImport)
+		mux.HandleFunc("POST /api/v1/chat/import/queue/{nonce}", s.queueChatImport)
 		mux.HandleFunc("GET /api/v1/chat/export", s.chatExport)
 	}
 	s.registerRemote(mux)
@@ -385,6 +386,10 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Unknown/disabled jobs must never silently enter a queue.
+	if request.Kind == jobs.ChatImportKind {
+		s.failure(w, jobs.ErrInvalid)
+		return
+	}
 	if s.ValidateJob == nil || !s.Capabilities[request.Kind].Available {
 		jsonResponse(w, http.StatusUnprocessableEntity, map[string]string{"error": "Job type is not available in this installation"})
 		return

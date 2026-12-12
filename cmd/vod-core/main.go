@@ -496,6 +496,8 @@ func run() error {
 	validators[core.VerifyMediaKind] = mj.ValidateVerification
 	caps[core.VerifyMediaKind] = core.Capability{Available: true}
 	handlers[core.CleanupKind] = mj.Cleanup
+	handlers[jobs.ChatImportKind] = mj.ImportChat
+	caps[jobs.ChatImportKind] = core.Capability{Available: chatStore != nil, Reason: "Explicit JSONL staging up to 2 MiB and 2000 messages."}
 	validators[core.CleanupKind] = mj.ValidateCleanup
 	caps[core.CleanupKind] = core.Capability{Available: true, Reason: "Only completed download checkpoints with matching registered media."}
 	if *disableMedia {

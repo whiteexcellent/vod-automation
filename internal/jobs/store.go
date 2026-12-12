@@ -355,6 +355,13 @@ func canonicalObject(raw json.RawMessage) (string, error) {
 }
 
 func (s *Store) Create(ctx context.Context, r Request) (Job, bool, error) {
+	if r.Kind == ChatImportKind || strings.HasPrefix(r.Key, chatImportPrefix) {
+		return Job{}, false, ErrInvalid
+	}
+	return s.createWithChat(ctx, r, "", nil)
+}
+
+func (s *Store) createWithChat(ctx context.Context, r Request, dataID string, archive []byte) (Job, bool, error) {
 	if len(r.Kind) == 0 || len(r.Kind) > 80 || len(r.Key) == 0 || len(r.Key) > 200 {
 		return Job{}, false, ErrInvalid
 	}
@@ -418,6 +425,11 @@ func (s *Store) Create(ctx context.Context, r Request) (Job, bool, error) {
 	}
 	if j.Kind != r.Kind || string(j.Payload) != payload || j.ChannelID != r.ChannelID || !sameDependencies(j.DependsOn, prerequisites) {
 		return Job{}, false, ErrConflict
+	}
+	if archive != nil {
+		if err = stageChat(ctx, tx, j.ID, dataID, archive, n == 1); err != nil {
+			return Job{}, false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Job{}, false, err
@@ -959,6 +971,11 @@ func (s *Store) finishWithRecoveryExpected(ctx context.Context, id, token, expec
 	if err = failDependentJobs(ctx, tx, id); err != nil {
 		return "", err
 	}
+	if j.Kind == ChatImportKind && final != Queued {
+		if err = clearChat(ctx, tx, id); err != nil {
+			return "", err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return "", err
 	}
@@ -1012,6 +1029,11 @@ func (s *Store) Cancel(ctx context.Context, id string) (Job, error) {
 	if err = failDependentJobs(ctx, tx, id); err != nil {
 		return Job{}, err
 	}
+	if j.Kind == ChatImportKind && j.State == Canceled {
+		if err = clearChat(ctx, tx, id); err != nil {
+			return Job{}, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return Job{}, err
 	}
@@ -1021,13 +1043,27 @@ func (s *Store) Cancel(ctx context.Context, id string) (Job, error) {
 // Expired operations are ambiguous, especially an interrupted external upload.
 // Do not automatically retry. Require a separate reconciliation workflow.
 func (s *Store) RecoverExpired(ctx context.Context) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE jobs SET state='needs_review',lease_token='',lease_until_ms=0,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE jobs SET state='needs_review',lease_token='',lease_until_ms=0,
         error='Worker lease expired; reconcile external or partial effects before retrying.',updated_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)
         WHERE state='running' AND lease_until_ms<=CAST(unixepoch('subsec')*1000 AS INTEGER)`)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if n > 0 {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM settings WHERE key GLOB 'chat-import:*' AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id=substr(settings.key,13) AND kind='import_chat' AND state IN ('queued','running'))`); err != nil {
+			return 0, err
+		}
+	}
+	return n, tx.Commit()
 }
 
 // Requeue preserves identity and payload; only the integration may authorize

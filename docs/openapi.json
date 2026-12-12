@@ -1561,6 +1561,25 @@
         }
       }
     },
+    "/chat/import/queue/{nonce}": {
+      "post": {
+        "summary":"Queue a bounded local JSONL import",
+        "description":"Requires import_chat and chat_import. Supply the same nonce with identical bytes to replay an uncertain request. A different body conflicts. Maximum 2 MiB and 2000 messages. Pending input is temporarily stored in the local jobs database. Earlier accepted messages remain after interruption. No file paths are accepted.",
+        "parameters":[
+          {"name":"nonce","in":"path","required":true,"schema":{"type":"string","pattern":"^[a-f0-9]{32}$"}},
+          {"name":"X-VOD-Data-ID","in":"header","required":true,"schema":{"type":"string","pattern":"^[a-f0-9]{32}$"}},
+          {"name":"X-VOD-Instance-ID","in":"header","required":true,"schema":{"type":"string","minLength":1,"maxLength":128}}
+        ],
+        "requestBody":{"required":true,"content":{"application/x-ndjson":{"schema":{"type":"string","format":"binary"}}}},
+        "responses":{
+          "201":{"description":"Created import job with input digest and byte count"},
+          "200":{"description":"Existing job for this nonce and digest"},
+          "400":{"description":"Invalid archive or nonce"},
+          "409":{"description":"Stale identity, staging capacity reached or different content for the same nonce"},
+          "422":{"description":"Import unavailable"}
+        }
+      }
+    },
     "/chat/import": {
       "post": {
         "summary": "Import permitted JSONL; partial commits are idempotent",

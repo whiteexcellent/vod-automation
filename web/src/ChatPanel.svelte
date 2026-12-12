@@ -66,6 +66,7 @@
   let streamsBusy = $state(false)
   let importBusy = $state(false)
   let importInput: HTMLInputElement | undefined = $state()
+  let queuedInput: HTMLInputElement | undefined = $state()
   let importer: AbortController | undefined
   let archiveLife = new AbortController(),exporter:AbortController|undefined
   let exporting=$state(false)
@@ -181,12 +182,16 @@
     end = localInput(new Date(stream.ended_at || stream.last_observed))
     note = t('The range is based on stored observations; completeness and exact synchronization are not guaranteed.', 'Aralık kayıtlı gözlemlere dayanır; eksiksizlik ve kesin senkronizasyon garanti edilmez.')
   }
-  async function importChat(e: Event) {
+  async function importChat(e: Event,queued=false) {
     const input = e.currentTarget as HTMLInputElement
     const file = input.files?.[0]
     input.value = ''
     const selected=scope()
     if (!selected||!file || importBusy || busy || exporting || submitting || !can('chat_import')) return
+    if(queued&&(!can('import_chat')||file.size>2*1024*1024)){
+      error=t('Queue a file up to 2 MiB or use direct import.','En fazla 2 MiB dosya seçin veya doğrudan içe aktarın.')
+      return
+    }
     if (file.size < 1 || file.size > 128 * 1024 * 1024 || !/\.(jsonl|ndjson)$/i.test(file.name)) {
       error = t('Choose a JSONL/NDJSON file up to 128 MiB.', 'En fazla 128 MiB boyutunda JSONL/NDJSON dosyası seçin.'); return
     }
@@ -194,6 +199,18 @@
     error = ''; note = ''; importBusy = true
     clearArchive()
     try {
+      if(queued){
+        const nonce=crypto.randomUUID().replaceAll('-','')
+        const response=await adminFetch('/api/v1/chat/import/queue/'+nonce,{method:'POST',headers:{...headers(selected),'Content-Type':'application/x-ndjson'},body:file,signal:AbortSignal.any([controller.signal,selected.signal])})
+        const job=await response.json().catch(()=>null)
+        if(!current(selected))return
+        if(!response.ok||job?.kind!=='import_chat'||typeof job.id!=='string'||!/^[0-9a-f]{32}$/.test(job.id)){
+          error=t('Queue request not confirmed. Check the queue, file format and 2,000 message limit.','Kuyruk isteği doğrulanamadı. Kuyruğu, dosya biçimini ve 2.000 mesaj sınırını kontrol edin.')
+          return
+        }
+        note=t('Chat import queued. Check the result in Queue.','Sohbet içe aktarma işi sıraya alındı. Sonucu Kuyruk ekranında kontrol edin.')+' · '+job.id.slice(0,8)
+        return
+      }
       const response = await adminFetch('/api/v1/chat/import', {method:'POST',headers:{...headers(selected),'Content-Type':'application/x-ndjson'},body:file,signal:AbortSignal.any([controller.signal,selected.signal])})
       const body = await response.json().catch(() => null)
       if (!current(selected)) return
@@ -210,6 +227,10 @@
       }
     } catch (err) {
       if(!current(selected))return
+      if(queued){
+        error=t('The request was interrupted. Check Queue before submitting again.','İstek kesildi. Yeniden göndermeden önce kuyruğu kontrol edin.')
+        return
+      }
       error = controller.signal.aborted ?
         t('Import canceled. Earlier accepted lines may remain stored.', 'İçe aktarım iptal edildi. Önce kabul edilen satırlar kayıtlı kalmış olabilir.') :
         t('Import interrupted. Earlier accepted lines may remain stored.', 'İçe aktarım kesildi. Önce kabul edilen satırlar kayıtlı kalmış olabilir.')
@@ -239,6 +260,14 @@
   <div><div class="eyebrow">{t('Observed data', 'Gözlemlenen veriler')}</div><h1>{t('Chat archive', 'Sohbet arşivi')}</h1><p>{t('Browse stored observations, inspect coverage and import or export JSONL. Historical Kick chat retrieval is not available.', 'Kayıtlı gözlemleri inceleyin, kapsamı görün, JSONL içe veya dışa aktarın. Geçmiş Kick sohbetini API üzerinden çekmek kullanılamıyor.')}</p></div>
   <div class="heading-actions">
     <input class="hidden" bind:this={importInput} type="file" accept=".jsonl,.ndjson" onchange={importChat} />
+    {#if can('import_chat')&&can('chat_import')}
+      <details data-testid="queued-import">
+        <summary>{t('Background import','Arka planda içe aktar')}</summary>
+        <p class="hint">{t('Up to 2 MiB and 2,000 messages. The file is temporarily stored in the local job database. Canceling leaves already imported messages in the archive.','En fazla 2 MiB ve 2.000 mesaj. Dosya yerel iş veritabanında geçici olarak saklanır. İptal edilirse daha önce alınmış mesajlar arşivde kalır.')}</p>
+        <input class="hidden" type="file" bind:this={queuedInput} accept=".jsonl,.ndjson" onchange={e=>importChat(e,true)}/>
+        <button class="secondary" disabled={importBusy||busy||exporting||submitting} onclick={()=>queuedInput?.click()}>{t('Choose JSONL for Queue','Kuyruk için JSONL seç')}</button>
+      </details>
+    {/if}
     <button class="secondary" disabled={!can('chat_import') || importBusy || busy || exporting || submitting} onclick={() => importInput?.click()}>{importBusy ? t('Importing…', 'İçe aktarılıyor…') : t('Import JSONL', 'JSONL içe aktar')}</button>
     {#if importBusy}<button class="secondary" onclick={() => importer?.abort()}>{t('Cancel', 'İptal')}</button>{/if}
   </div>

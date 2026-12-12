@@ -356,6 +356,40 @@ type ImportResult struct {
 }
 
 func (s *Store) ImportJSONL(ctx context.Context, r io.Reader) (ImportResult, error) {
+	return readJSONL(ctx, r, s.Append)
+}
+
+// ValidateQueuedJSONL performs no writes. Bound the number of transactions
+// as well as the raw byte size of a queued archive.
+func ValidateQueuedJSONL(ctx context.Context, r io.Reader) error {
+	n := 0
+	_, err := readJSONL(ctx, r, func(_ context.Context, m Message) (bool, error) {
+		n++
+		if n > 2000 {
+			return false, ErrInvalid
+		}
+		_, _, e := validate(&m)
+		return false, e
+	})
+	if err != nil || n == 0 {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func (s *Store) ImportQueuedJSONL(ctx context.Context, r io.Reader, guard func() error) (ImportResult, error) {
+	if guard == nil {
+		return ImportResult{}, ErrInvalid
+	}
+	return readJSONL(ctx, r, func(ctx context.Context, m Message) (bool, error) {
+		if err := guard(); err != nil {
+			return false, err
+		}
+		return s.Append(ctx, m)
+	})
+}
+
+func readJSONL(ctx context.Context, r io.Reader, appendMessage func(context.Context, Message) (bool, error)) (ImportResult, error) {
 	var out ImportResult
 	scan := bufio.NewScanner(r)
 	scan.Buffer(make([]byte, 4096), maxJSONLLineBytes)
@@ -379,7 +413,7 @@ func (s *Store) ImportJSONL(ctx context.Context, r io.Reader) (ImportResult, err
 		}
 		m.Source = "imported"
 		m.EventID = ""
-		new, err := s.Append(ctx, m)
+		new, err := appendMessage(ctx, m)
 		if err != nil {
 			return failure(physicalLine, err)
 		}

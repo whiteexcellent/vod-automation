@@ -10,6 +10,12 @@ Bu akış 0.3.2-dev kaynak kodu içindir. [Kurulumu](SETUP.md) tamamladıktan so
 4. Kuyruktaki filtreler yüklenmiş satırlara uygulanır. Bir işi bulamazsanız daha fazla kayıt yükleyin. Filtre değiştiğinde seçim sıfırlanır. En fazla 50 sıradaki işi seçip iptal edebilirsiniz. Seçimden sonra bir iş çalışmaya başlarsa listeyi yenileyin. Bağımlı işler etkilenebilir. İnceleme isteyen bir yüklemeyi yeni bir işle tekrarlamayın.
 5. Kapak başlığına `{channel} · {source}`, alt başlığa `{date}` yazın. Tekrar kullanmak için önce şablonu dışa aktarın. **Başlık ve alt başlığı doldur** bölümünde değerleri girin ve sonucu ön izleyin. Doldurma kayıtlı kanaldan otomatik veri çekmez. Sohbet arşivini indirirseniz kullanıcı adları ve içerik dosyada kalır.
 
+### Arka planda sohbet içe aktarma
+
+Sohbet arşivinde **Arka planda içe aktar** bölümünü açın. JSONL başına 2 MiB ve 2.000 mesaj sınırı var. Bekleyen dosyaların toplamı en fazla 16 MiB ve 16 dosya olabilir. Daha büyük girdiler için doğrudan içe aktarmayı kullanın. Dosya metni geçici olarak yerel iş veritabanına yazılır. İş listesi yalnızca özet, boyut, veri kimliği ve sonuç sayılarını gösterir. İş sonuçlandığında geçici kayıt kaldırılır. Bu işlem diskteki tüm izlerin güvenli silinmesini garanti etmez.
+
+İş sürerken iptal ederseniz alınmış mesajlar kalabilir. Beklerken uygulama kapanırsa iş veritabanında kalır. Çalışırken kesilen ve işlem süresi dolan iş incelemeye ayrılır. Önce arşivi kontrol edin. Aynı mesajı değişmeden gönderirseniz tekrar olarak sayılır. Aynı kimliğe sahip farklı içerik için önce kaynağı kontrol edin.
+
 ## First local run
 
 Use an authorized short clip after [setup](SETUP.md). This development exercise needs no online account.
@@ -19,6 +25,10 @@ Use an authorized short clip after [setup](SETUP.md). This development exercise 
 3. Add a clip. Test Ctrl+Z and Ctrl+Shift+Z outside the input fields. Save, reopen and export a short MP4. Check the output duration, sound and frame rate.
 4. Queue filters cover loaded rows. Load more records as needed. Changing filters clears selections. Cancel up to 50 queued jobs together. Refresh if one started before confirmation. Dependent jobs may stop. Investigate uncertain uploads before taking further action.
 5. Enter `{channel} · {source}` and `{date}` in the cover headings. Export the template before using **Fill placeholders**. Provide values explicitly, render and review. Keep any exported chat file private.
+
+### Background chat import
+
+Choose **Background import** in the archive for JSONL files up to 2 MiB and 2,000 messages. Pending input is stored temporarily in the local job database, up to 16 files and 16 MiB total. Job listings omit the message text. Terminal cleanup removes the staging row without guaranteeing physical erasure. Use direct import for larger archives. Check the archive after interruption before resubmitting. Previously accepted messages remain and exact duplicates are counted.
 
 ## İşletim · Operations
 

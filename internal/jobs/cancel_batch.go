@@ -52,6 +52,11 @@ func (s *Store) CancelQueued(ctx context.Context, dataID string, selection []Que
 	// If both parent and child were selected, both should be canceled. Propagate
 	// failure to remaining dependents only after consuming all selected rows.
 	for _, v := range selection {
+		if v.Kind == ChatImportKind {
+			if err = clearChat(ctx, tx, v.ID); err != nil {
+				return nil, err
+			}
+		}
 		if err = failDependentJobs(ctx, tx, v.ID); err != nil {
 			return nil, err
 		}
