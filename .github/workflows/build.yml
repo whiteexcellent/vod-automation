@@ -101,7 +101,8 @@ jobs:
           if-no-files-found: error
 
   linux:
-    runs-on: ubuntu-24.04
+    # Ubuntu 24.04's FFmpeg 6.1 rejects -/filter_complex and shifts the AAC seam.
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
       GOTOOLCHAIN: local
@@ -124,11 +125,6 @@ jobs:
           go mod verify
           go test -mod=readonly -count=1 ./...
           go vet -mod=readonly ./...
-      - name: Race detector (Linux concurrency and durable state)
-        env:
-          CGO_ENABLED: '1'
-          CC: gcc
-        run: go test -mod=readonly -race -count=1 -p 1 -timeout 5m ./internal/jobs ./internal/download ./internal/chat ./internal/kick ./internal/oauth ./internal/youtube ./internal/core ./internal/remote
       - name: Provision Linux media test tools
         run: |
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
@@ -143,6 +139,11 @@ jobs:
           ffmpeg -version
           ffprobe -version
           go test -mod=readonly -count=1 -timeout 5m ./internal/composition ./internal/chatrender ./internal/core ./internal/media
+      - name: Race detector (Linux concurrency and durable state)
+        env:
+          CGO_ENABLED: '1'
+          CC: gcc
+        run: go test -mod=readonly -race -count=1 -p 1 -timeout 5m ./internal/jobs ./internal/download ./internal/chat ./internal/kick ./internal/oauth ./internal/youtube ./internal/core ./internal/remote
       - name: Verify distribution boundary and deterministic archive
         run: node --test --test-concurrency=1 --test-timeout=120000 packaging/linux-delivery.test.mjs packaging/bundle.test.mjs packaging/release-evidence.test.mjs packaging/ci-distribution-contract.test.mjs packaging/sbom.test.mjs
       - name: Freeze independent Linux source before packaging
