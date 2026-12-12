@@ -1,5 +1,7 @@
 # Kurulum / Setup
 
+[İlk yerel deneme ve sorun giderme · First local run and troubleshooting](LOCAL-WALKTHROUGH.md)
+
 **Durum / Status: 0.3.2-dev — local development only.** Existing binaries are historical development artifacts. Real Kick/Google access, external-media download, production service activation, installation acceptance and public distribution remain **HOLD** until separately authorized and validated. This guide documents available setup interfaces; following the guide is not itself a test result.
 
 - [Türkçe hızlı başlangıç](#türkçe-hızlı-başlangıç)
