@@ -9,7 +9,7 @@
     COVER_WIDTH, COVER_HEIGHT, COVER_LIMIT, COVER_TEMPLATE_LIMIT, MAX_FRAME_SECONDS,
     appendCoverLayer, moveCoverLayer, coverLayers, coverLayerAssetIds, drawCoverText, drawCoverLayers, MAX_COVER_LAYERS,
     canMoveCoverLayer, duplicateCoverLayer, nudgeCoverLayer, validCoverLayer, captureCoverEditor,
-    startCoverHistory, recordCoverHistory, undoCoverHistory, redoCoverHistory
+    startCoverHistory, recordCoverHistory, undoCoverHistory, redoCoverHistory, fillCoverHeadings
   } from './cover-template'
   import type { CoverTemplate, CoverLayer, CoverAssetIdentity, CoverEditorHistory } from './cover-template'
   import { COVER_PERSISTENCE, CoverAPIError, coverAPI, coverDraftMatches, coverDraftMatchesEditor, coverManifest, coverMediaURL, importLegacyCover,
@@ -30,6 +30,18 @@
   let history = $state.raw<CoverEditorHistory>(startCoverHistory(captureCoverEditor(blankCoverTemplate(), [])))
   let panel: HTMLElement | undefined = $state()
   let safeArea = $state(false)
+  let channelText=$state(''), sourceText=$state(''), dateText=$state('')
+  function fillHeadings(){
+    if(busy)return
+    const next=fillCoverHeadings(settings,{channel:channelText,source:sourceText,date:dateText})
+    if(!next){
+      error=t('Check the placeholders, values and title lengths. No text was changed.','Değişkenleri, değerleri ve başlık uzunluklarını kontrol edin. Metin değişmedi.')
+      return
+    }
+    settings=next
+    error=''
+    changed()
+  }
   const editorSnapshot = $derived.by(() => {
     try { return captureCoverEditor(settings, layerLocks) } catch { return null }
   })
@@ -663,6 +675,14 @@
         <button class="secondary full" disabled={busy || !editorSnapshot || !currentKey} onclick={() => exportTemplate(true)}>{t('Export portable template', 'Taşınabilir şablonu dışa aktar')}</button>
         <p class="hint">{t('Legacy JSON stores local IDs only. A portable template also records media hashes, sizes and layer locks, and matches the same content on another computer. Neither format embeds media. Load or import the original files before opening a portable template.', 'Eski JSON yalnızca yerel kimlikleri saklar. Taşınabilir şablon ayrıca medya hash değerlerini, boyutları ve katman kilitlerini kaydeder; başka bilgisayarda aynı içeriği eşler. İki biçim de medya dosyalarını içermez. Taşınabilir şablonu açmadan önce orijinal dosyaları yükleyin veya içe aktarın.')}</p>
       </fieldset>
+      <details data-testid="cover-fields">
+        <summary>{t('Fill title and subtitle','Başlık ve alt başlığı doldur')}</summary>
+        <p class="hint">{t('Use {channel}, {source} or {date} in the headings. Export the template before filling to reuse the placeholders.','Başlıklarda {channel}, {source} veya {date} kullanın. Değişkenleri tekrar kullanmak için doldurmadan önce şablonu dışa aktarın.')}</p>
+        <label class="field">{t('Channel label','Kanal etiketi')}<input maxlength="140" bind:value={channelText} disabled={busy}/></label>
+        <label class="field">{t('Source title','Kaynak başlığı')}<input maxlength="140" bind:value={sourceText} disabled={busy}/></label>
+        <label class="field">{t('Stream date','Yayın tarihi')}<input type="date" bind:value={dateText} disabled={busy}/></label>
+        <button class="secondary" type="button" disabled={busy} onclick={fillHeadings}>{t('Fill placeholders','Değişkenleri doldur')}</button>
+      </details>
       <button class="secondary" disabled={busy} onclick={render}>{t('Render cover', 'Kapağı oluştur')}</button>
       {#if error}<p class="hint error-text" role="alert">{error}</p>{/if}
       {#if notice}<p class="hint" role="status">{notice}</p>{/if}

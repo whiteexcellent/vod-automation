@@ -318,6 +318,25 @@ export function parseCoverTemplate(text: string): CoverTemplate {
   return raw
 }
 
+// Resolve a snapshot only on an explicit edit. Do not bind template text to
+// the wall clock, a live account or later changes in the media catalog.
+export function fillCoverHeadings(template:CoverTemplate, values:{channel:string;source:string;date:string}):CoverTemplate|null {
+  if(!validCoverTemplate(template))return null
+  let changed=false, invalid=false
+  const fill=(text:string)=>text.replace(/\{(channel|source|date)\}/g,(_,key:'channel'|'source'|'date')=>{
+    const value=values[key].trim()
+    if(!value||!line(value,140)||/[{}]/.test(value))invalid=true
+    if(key==='date'){
+      const stamp=Date.parse(value+'T00:00:00Z')
+      if(!/^\d{4}-\d{2}-\d{2}$/.test(value)||!Number.isFinite(stamp)||new Date(stamp).toISOString().slice(0,10)!==value)invalid=true
+    }
+    changed=true
+    return value
+  })
+  const next={...template,title:{...template.title,text:fill(template.title.text)},subtitle:{...template.subtitle,text:fill(template.subtitle.text)}}
+  return changed&&!invalid&&validCoverTemplate(next)?next:null
+}
+
 export function serializeCoverTemplate(template: CoverTemplate): string {
   if (!validCoverTemplate(template)) throw new Error('Invalid cover template values')
   return JSON.stringify(template, null, 2)
