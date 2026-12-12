@@ -758,7 +758,18 @@
   let batch = $state<QueueSelection[]>([])
   let batchBusy = $state(false)
   const selectionScope=$derived(section==='queue'&&jobsCurrent?JSON.stringify([jobScopeKey(liveJobScope),adminView.generation]):'')
-  $effect(()=>{ selectionScope; batch=[] })
+  const queueStates:JobState[]=['queued','running','waiting_space','needs_review','failed','canceled','succeeded']
+  const queueKinds=$derived([...new Set(jobs.map(j=>j.kind))].sort())
+  let queueState=$state<JobState|''>('')
+  let queueKind=$state('')
+  let queuePrefix=$state('')
+  const queueRows=$derived(jobs.filter(j=>(!queueState||j.state===queueState)&&(!queueKind||j.kind===queueKind)&&j.id.startsWith(queuePrefix.trim().toLowerCase())))
+  function clearQueueFilters(){
+    queueState='';queueKind='';queuePrefix=''
+  }
+  $effect(()=>{ selectionScope; clearQueueFilters() })
+  // Never leave an invisible cancellation selected after a filter change.
+  $effect(()=>{ selectionScope;queueState;queueKind;queuePrefix;batch=[] })
   const batchStale=$derived(batch.some(v=>!jobs.some(j=>j.id===v.id&&j.kind===v.kind&&j.state==='queued'&&!j.cancel_requested&&j.attempts===v.attempts&&j.updated_at===v.updated_at)))
   function selectQueued(job:Job,checked:boolean){
     if(batchBusy||!selectionScope)return
@@ -1471,7 +1482,20 @@
         </div>
       {/if}
       {#if demo}<div class="empty">{t('No real tasks are shown in demo.', 'Demoda gerçek işler gösterilmez.')}</div>{:else}
-        {#each jobs as job (job.id)}
+        <div class="button-group wrap" data-testid="queue-filters">
+          <label class="field">{t('Status','Durum')}<select bind:value={queueState} disabled={batchBusy}>
+            <option value="">{t('All states','Tüm durumlar')}</option>
+            {#each queueStates as state}<option value={state}>{statusLabel(state)}</option>{/each}
+          </select></label>
+          <label class="field">{t('Task type','İş türü')}<select bind:value={queueKind} disabled={batchBusy}>
+            <option value="">{t('All types','Tüm türler')}</option>
+            {#each queueKinds as kind}<option value={kind}>{jobLabel(kind)}</option>{/each}
+          </select></label>
+          <label class="field">{t('Task ID prefix','İş kimliği başlangıcı')}<input maxlength="32" autocomplete="off" spellcheck="false" bind:value={queuePrefix} disabled={batchBusy} /></label>
+          <button class="quiet" disabled={batchBusy} onclick={clearQueueFilters}>{t('Clear filters','Filtreleri temizle')}</button>
+          <small aria-live="polite">{t('Matching loaded jobs','Yüklenen işlerde eşleşen')} · {queueRows.length} / {jobs.length}</small>
+        </div>
+        {#each queueRows as job (job.id)}
           {@const retry=queueRetryEvidence(job)}
           {@const media = job.kind === 'media_probe' ? asMedia(job.result) : null}
           {@const output = ['media_export','chat_overlay','composition_export','multitrack_export','multitrack_preview','multitrack_full_export'].includes(job.kind) && (!(mediaExportAttemptKind(job.kind)||job.kind==='multitrack_full_export')||job.state==='succeeded') ? asExport(job.result) : null}
@@ -1529,7 +1553,7 @@
               {#if overlayStats?.chat}<p class="hint warning-text">{t('Chat coverage unverified', 'Sohbet kapsamı doğrulanmadı')} · {t('Rendered', 'İşlenen')} {overlayStats.chat.rendered ?? '—'} / {t('Observed', 'Gözlemlenen')} {overlayStats.chat.seen ?? '—'} · {t('Skipped', 'Atlanan')} {overlayStats.chat.skipped ?? '—'} · {t('Replaced', 'Değiştirilen')} {overlayStats.chat.replaced ?? '—'} · {t('Truncated', 'Kısaltılan')} {overlayStats.chat.text_truncated ?? '—'}</p>{/if}
             {/if}
           </article>
-        {:else}<div class="empty">{t('The queue is empty.', 'Kuyruk boş.')}</div>{/each}
+        {:else}<div class="empty">{jobs.length?t('No matching jobs in the loaded records.','Yüklenen kayıtlarda eşleşen iş yok.'):t('The queue is empty.', 'Kuyruk boş.')}</div>{/each}
         {#if jobCursor}<button class="quiet load-more" disabled={!!pageBusy || !online} onclick={() => loadMore('jobs')}>{t('Load more jobs', 'Daha fazla iş yükle')}</button>{/if}
       {/if}
     </section>

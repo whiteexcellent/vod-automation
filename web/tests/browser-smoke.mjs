@@ -154,6 +154,13 @@ try {
   await click('Verify SHA-256')
   await ui(`document.body.innerText.includes('Verified SHA-256 · ${asset.sha256}')`, 'verified media receipt')
   console.log('PASS queued media integrity check displays the registered SHA-256')
+  await input('Task ID prefix',deferredChecks[0].id.toUpperCase())
+  await ui("document.body.innerText.includes('Matching loaded jobs · 1 / 3')",'queue ID filter')
+  await evaluate("document.querySelector('input[aria-label^=\"Select queued task\"]').click()")
+  await ui("document.body.innerText.includes('Cancel selected (1/50)')",'filtered selection')
+  await click('Clear filters')
+  await ui("!document.body.innerText.includes('Cancel selected') && document.querySelectorAll('input[aria-label^=\"Select queued task\"]').length===2",'clear hidden selection')
+  console.log('PASS clearing a queue filter drops selections before a new batch')
   for (const j of deferredChecks) {
     const selector = `document.querySelector('input[aria-label="Select queued task ${j.id.slice(0,8)}"]')`
     await ui(`${selector}?.disabled===false`, 'select scheduled verification')
