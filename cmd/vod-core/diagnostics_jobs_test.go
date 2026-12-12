@@ -53,7 +53,7 @@ func TestDiagnosticJobOperationAndOutcomeMappings(t *testing.T) {
 
 func TestWrapDiagnosticsHandlerRecordsBoundedLifecycleAndPanic(t *testing.T) {
 	ctx := context.Background()
-	d := openDiagnosticsRuntime(ctx, t.TempDir())
+	d := openDiagnosticsRuntime(ctx, privateDiagnosticsDir(t))
 	if !d.Trusted() {
 		t.Fatal("synthetic diagnostics runtime was not trusted")
 	}
@@ -100,7 +100,7 @@ func TestWrapDiagnosticsHandlerRecordsBoundedLifecycleAndPanic(t *testing.T) {
 }
 
 func TestDiagnosticsRuntimeCloseSerializesWithWritersAndReportHandler(t *testing.T) {
-	d := openDiagnosticsRuntime(context.Background(), t.TempDir())
+	d := openDiagnosticsRuntime(context.Background(), privateDiagnosticsDir(t))
 	if !d.Trusted() {
 		t.Fatal("synthetic diagnostics runtime was not trusted")
 	}

@@ -202,7 +202,7 @@ func TestAdminStartupPreflightRefusesBeforeCreatingCoreState(t *testing.T) {
 
 func TestDiagnosticsRuntimeUsesDedicatedHistoryAndClosesDatabase(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
+	dir := privateDiagnosticsDir(t)
 	runtime := openDiagnosticsRuntime(ctx, dir)
 	if !runtime.Trusted() || runtime.Health == nil || runtime.Log == nil || runtime.History == nil {
 		t.Fatal("private diagnostics history was not initialized")
@@ -237,7 +237,7 @@ func TestDiagnosticsRuntimeUsesDedicatedHistoryAndClosesDatabase(t *testing.T) {
 
 func TestDiagnosticsRuntimeFailsSoftWhenDedicatedPathIsUntrusted(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
+	dir := privateDiagnosticsDir(t)
 	if err := os.Mkdir(filepath.Join(dir, "diagnostics.sqlite"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +253,7 @@ func TestDiagnosticsRuntimeFailsSoftWhenDedicatedPathIsUntrusted(t *testing.T) {
 
 func TestDiagnosticsRuntimeFailsSoftWhenHistoryRestoreFails(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
+	dir := privateDiagnosticsDir(t)
 	path := filepath.Join(dir, "diagnostics.sqlite")
 	db, err := sql.Open("sqlite", filepath.ToSlash(path))
 	if err != nil {
@@ -288,7 +288,7 @@ func TestDiagnosticsRuntimeFailsSoftWhenHistoryRestoreFails(t *testing.T) {
 }
 
 func TestDiagnosticsPublisherUsesOnlyVerifiedLocalObservations(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateDiagnosticsDir(t)
 	store, err := jobs.Open(context.Background(), filepath.Join(dir, "studio.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -327,7 +327,7 @@ func TestDiagnosticsPublisherUsesOnlyVerifiedLocalObservations(t *testing.T) {
 
 func TestBoundSupportReportHandlerReadsLiveStoreIdentity(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
+	dir := privateDiagnosticsDir(t)
 	storePath := filepath.Join(dir, "studio.sqlite")
 	store, err := jobs.Open(ctx, storePath)
 	if err != nil {
@@ -493,4 +493,15 @@ func TestAdminStudioSnapshotDiskPin(t *testing.T) {
 	if snap, err := prepareAdminStudioSnapshot(dir, pin); err == nil || snap != nil {
 		t.Fatal("changed bundle accepted at next startup")
 	}
+}
+
+// Go creates the numbered child of T.TempDir with 0777 minus umask.
+// Model the owner-only data directory even when the runner uses 0022.
+func privateDiagnosticsDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

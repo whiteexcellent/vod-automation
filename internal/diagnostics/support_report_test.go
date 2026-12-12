@@ -344,7 +344,7 @@ func TestSupportReportBoundsAndArchiveGuards(t *testing.T) {
 
 func TestSupportReportLocalExportPrivacyAndCollision(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
+	dir := privateDiagnosticsDir(t)
 	e := supportTestExporter(t, dir)
 	plant := []byte(supportTestSecret + " https://private.invalid/chat?token=secret PRIVATE CHAT TEXT C:/Users/PRIVATE/chat.txt PRIVATE ACCOUNT raw provider response")
 	priorName := "private-account-label.txt"
@@ -401,7 +401,7 @@ type supportTestContext struct {
 func (c supportTestContext) Err() error { return c.check() }
 
 func TestSupportReportCancellationAndNoReplace(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateDiagnosticsDir(t)
 	e := supportTestExporter(t, dir)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -462,7 +462,7 @@ func TestSupportReportDirectoryLimitsAndSymlinks(t *testing.T) {
 	ctx := context.Background()
 	r := supportTestRequest()
 	t.Run("file-count", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := privateDiagnosticsDir(t)
 		e := supportTestExporter(t, dir)
 		for i := 0; i < MaxDirectoryFiles-1; i++ {
 			supportTestWrite(t, filepath.Join(dir, fmt.Sprintf("old-%d", i)), nil)
@@ -472,7 +472,7 @@ func TestSupportReportDirectoryLimitsAndSymlinks(t *testing.T) {
 		}
 	})
 	t.Run("byte-count", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := privateDiagnosticsDir(t)
 		e := supportTestExporter(t, dir)
 		name := filepath.Join(dir, "unrelated-large-file")
 		supportTestWrite(t, name, nil)
@@ -484,7 +484,7 @@ func TestSupportReportDirectoryLimitsAndSymlinks(t *testing.T) {
 		}
 	})
 	t.Run("traversal", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := privateDiagnosticsDir(t)
 		for _, name := range []string{"relative", dir + string(filepath.Separator) + "..", dir + string(filepath.Separator) + ".legacy-local"} {
 			if e, err := OpenExporter(name); err != ErrInvalid || e != nil {
 				t.Fatal("invalid directory accepted")
@@ -506,7 +506,7 @@ func TestSupportReportDirectoryLimitsAndSymlinks(t *testing.T) {
 	})
 	for _, kind := range []string{"final", "stage"} {
 		t.Run("symlink-"+kind, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := privateDiagnosticsDir(t)
 			e := supportTestExporter(t, dir)
 			target := filepath.Join(t.TempDir(), "private-file")
 			prior := []byte(supportTestSecret)
@@ -524,4 +524,15 @@ func TestSupportReportDirectoryLimitsAndSymlinks(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Go creates the numbered child of T.TempDir with 0777 minus umask.
+// Model the owner-only data directory even when the runner uses 0022.
+func privateDiagnosticsDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

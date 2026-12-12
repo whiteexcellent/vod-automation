@@ -63,7 +63,7 @@ func target(id [16]byte) string  { return "support-" + hex.EncodeToString(id[:])
 func partial(id [16]byte) string { return ".support-" + hex.EncodeToString(id[:]) + ".partial" }
 
 func TestExportExplicitSelectionAndReopen(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateDiagnosticsDir(t)
 	e := mustExporter(t, dir)
 	l := mustLog(t, Config{})
 	c, err := NewCorrelation()
@@ -130,7 +130,7 @@ func TestExportExplicitSelectionAndReopen(t *testing.T) {
 }
 
 func TestExportCollisionPreservesFiles(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateDiagnosticsDir(t)
 	e := mustExporter(t, dir)
 	l := mustLog(t, Config{})
 	record(t, l, Archive, Completed, Correlation{})
@@ -165,7 +165,7 @@ type checkpointContext struct {
 func (c checkpointContext) Err() error { return c.check() }
 
 func TestPartialCancellationAndPublicationRace(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateDiagnosticsDir(t)
 	e := mustExporter(t, dir)
 	l := mustLog(t, Config{})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -224,7 +224,7 @@ func TestPartialCancellationAndPublicationRace(t *testing.T) {
 }
 
 func TestAmbiguousCleanupPreservesReplacement(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateDiagnosticsDir(t)
 	e := mustExporter(t, dir)
 	n := partial(nonce(6))
 	put(t, filepath.Join(dir, n), []byte("owned"))
@@ -248,7 +248,7 @@ func TestDiskQuotaAndUnknownEntries(t *testing.T) {
 	l := mustLog(t, Config{})
 	record(t, l, Archive, Started, Correlation{})
 	t.Run("count", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := privateDiagnosticsDir(t)
 		e := mustExporter(t, dir)
 		for i := 0; i < MaxDirectoryFiles-1; i++ {
 			put(t, filepath.Join(dir, fmt.Sprintf("unknown-%02d", i)), nil)
@@ -261,7 +261,7 @@ func TestDiskQuotaAndUnknownEntries(t *testing.T) {
 		}
 	})
 	t.Run("bytes", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := privateDiagnosticsDir(t)
 		e := mustExporter(t, dir)
 		p := filepath.Join(dir, "unknown-large")
 		put(t, p, nil)
@@ -277,7 +277,7 @@ func TestDiskQuotaAndUnknownEntries(t *testing.T) {
 		}
 	})
 	t.Run("directory", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := privateDiagnosticsDir(t)
 		e := mustExporter(t, dir)
 		p := filepath.Join(dir, "unknown-folder")
 		if err := os.Mkdir(p, 0700); err != nil {
@@ -294,7 +294,7 @@ func TestDiskQuotaAndUnknownEntries(t *testing.T) {
 }
 
 func TestPathAndErrorsNeverExposeInputs(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateDiagnosticsDir(t)
 	for _, p := range []string{
 		"", "relative-secret", dir + string(os.PathSeparator) + "bad\x00private", dir + string(os.PathSeparator) + "bad\nprivate",
 		dir + string(os.PathSeparator) + "bad\u202eprivate", dir + string(os.PathSeparator) + string([]byte{0xff}), dir + string(os.PathSeparator) + strings.Repeat("x", 4097),
@@ -318,7 +318,7 @@ func TestPathAndErrorsNeverExposeInputs(t *testing.T) {
 }
 
 func TestSymlinkAncestorRefused(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateDiagnosticsDir(t)
 	dest := filepath.Join(dir, "real")
 	if err := os.MkdirAll(filepath.Join(dest, "child"), 0700); err != nil {
 		t.Fatal(err)
