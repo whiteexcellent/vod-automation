@@ -1171,6 +1171,16 @@
       persistRecovery()
       if (dirty || numericDraft && !demo || saveStatus === 'saving' || saveStatus === 'error' && projectId || projectBusy || importing) { e.preventDefault(); e.returnValue = '' }
     }
+    function historyKey(e:KeyboardEvent){
+      if(section!=='studio'||authHidden||projectBusy||e.defaultPrevented||e.isComposing||e.repeat||e.altKey||!(e.ctrlKey||e.metaKey))return
+      if(e.target instanceof Element && e.target.closest('input,textarea,select,[contenteditable],dialog,[role="dialog"]'))return
+      const key=e.key.toLowerCase()
+      const action=key==='z'?(e.shiftKey?'redo':'undo'):key==='y'&&!e.shiftKey?'redo':null
+      if(!action||!(action==='undo'?activeHistory.past:activeHistory.future).length)return
+      e.preventDefault()
+      changeHistory(action)
+    }
+    window.addEventListener('keydown',historyKey)
     window.addEventListener('beforeunload', beforeUnload)
     return () => {
       alive = false; events?.close(); unsubscribe(); disposeMedia(); clearInterval(poll)
@@ -1178,6 +1188,7 @@
       if (refreshTimer) clearTimeout(refreshTimer)
       if (saveTimer) clearTimeout(saveTimer)
       importController?.abort()
+      window.removeEventListener('keydown',historyKey)
       window.removeEventListener('beforeunload', beforeUnload)
     }
   })

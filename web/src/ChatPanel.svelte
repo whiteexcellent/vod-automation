@@ -268,6 +268,9 @@
     </div>
   {/if}
   {#if scopeKey && archiveScope===scopeKey && filter}
+    {#if can('chat_export')}
+      <p class="hint warning-text">{t('JSONL contains usernames, message text, IDs and timestamps. Review the filter and keep the downloaded file private.','JSONL dosyasında kullanıcı adları, mesajlar, kimlikler ve zaman bilgileri bulunur. Filtreyi kontrol edin ve dosyayı gizli tutun.')}</p>
+    {/if}
     <div class="panel-head"><div><strong>{filter.channel}</strong><small>{formatTime(filter.start)} → {formatTime(filter.end)} · {t('Page', 'Sayfa')} {pageNumber}</small></div>
       {#if can('chat_export')}<button class="secondary" disabled={exporting||busy||importBusy} onclick={downloadChat}>{exporting?t('Exporting…','Dışa aktarılıyor…'):t('Download JSONL','JSONL indir')}</button>{#if exporting}<button class="secondary" onclick={()=>exporter?.abort()}>{t('Cancel export','Dışa aktarımı iptal et')}</button>{/if}{/if}
     </div>
