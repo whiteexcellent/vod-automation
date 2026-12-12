@@ -129,6 +129,12 @@ jobs:
           CGO_ENABLED: '1'
           CC: gcc
         run: go test -mod=readonly -race -count=1 -p 1 -timeout 5m ./internal/jobs ./internal/download ./internal/chat ./internal/kick ./internal/oauth ./internal/youtube ./internal/core ./internal/remote
+      - name: Provision Linux media test tools
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
       - name: Real FFmpeg multitrack and chat regression
         env:
           VOD_COMPOSITION_FFMPEG_TEST: '1'
