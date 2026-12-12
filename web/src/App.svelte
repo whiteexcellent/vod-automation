@@ -796,15 +796,18 @@
     finally { canceling = canceling.filter(id => id !== job.id); scheduleRefresh() }
   }
   const pendingKeys = new Map<string, string>()
-  async function submit(kind: 'media_probe' | 'media_export' | 'media_proxy' | 'media_download' | 'media_hls_download' | 'chat_overlay' | 'youtube_upload' | 'youtube_metadata' | 'youtube_thumbnail' | 'composition_export' | 'youtube_playlist_add', payload: unknown) {
+  async function submit(kind: 'verify_media' | 'media_probe' | 'media_export' | 'media_proxy' | 'media_download' | 'media_hls_download' | 'chat_overlay' | 'youtube_upload' | 'youtube_metadata' | 'youtube_thumbnail' | 'composition_export' | 'youtube_playlist_add', payload: unknown) {
     if (submitting || !can(kind)) return
     if (!nextTimeValid) { tell(t('Complete or clear the earliest start time.', 'Başlangıç saatini tamamlayın veya temizleyin.'), true); return }
     submitting = true
-    const key = JSON.stringify({ kind, payload })
+    const scope = kind==='verify_media'?liveJobScope:undefined
+    if(kind==='verify_media'&&!scope){submitting=false;return}
+    const key = JSON.stringify({ kind, payload, scope })
     const idem = pendingKeys.get(key) || newID()
     pendingKeys.set(key, idem)
     try {
-      const job = await api.createJob(kind, idem, payload, { priority: nextPriority, not_before: scheduledInstant(nextTime) })
+      const job = await api.createJob(kind, idem, payload, { priority: nextPriority, not_before: scheduledInstant(nextTime) },scope?.dataId,scope?.instanceId)
+      if(scope&&!sameJobScope(scope))return
       nextPriority = 0
       nextTime = ''
       pendingKeys.delete(key)
@@ -945,6 +948,7 @@
     finally { canceling=canceling.filter(id=>id!==job.id); scheduleRefresh() }
   }
   const jobLabel = (kind: string) => ({
+    verify_media: t('Verify file integrity','Dosya bütünlüğünü doğrula'),
     media_probe: t('Analyze media', 'Medya analizi'), media_export: t('Export video', 'Video çıktısı'),
     media_waveform:t('Analyze original audio waveform','Orijinal ses dalga biçimi analizi'),
     media_verify_import: t('Verify imported video', 'İçe alınan videoyu doğrula'),
@@ -1297,6 +1301,7 @@
         {#if demo && selectedAsset}<label class="field demo-playhead">{t('Sample playhead', 'Örnek oynatma noktası')}<input type="range" min="0" max={durationFor(selectedAsset.id)} step="100" value={playhead} oninput={e => playhead = e.currentTarget.valueAsNumber} /></label>{/if}
         <div class="preview-controls"><div><strong class="timecode">{secondsLabel(playhead)}</strong><small>{selectedAsset ? secondsLabel(durationFor(selectedAsset.id)) : '00:00:00'}</small></div><div class="button-group">
           <button class="secondary" disabled={!selectedAsset || fileKind(selectedAsset.name) !== 'video' || !can('media_probe') || submitting} title={!can('media_probe') ? reason('media_probe') : ''} onclick={() => selectedAsset && submit('media_probe', { asset_id: selectedAsset.id })}>{t('Analyze', 'Analiz et')}</button>
+          <button class="secondary" disabled={!selectedAsset || !liveJobScope || !can('verify_media') || submitting} onclick={() => selectedAsset && submit('verify_media', { asset_id:selectedAsset.id, sha256:selectedAsset.sha256, bytes:selectedAsset.bytes })}>{t('Verify SHA-256','SHA-256 doğrula')}</button>
           <button class="secondary" disabled={!selectedAsset || fileKind(selectedAsset.name) !== 'video' || doc.segments.length >= MAX_CLIPS || projectBusy} onclick={() => selectedAsset && addToTimeline(selectedAsset)}>{t('Add clip', 'Klip ekle')}</button>
         </div></div>
         {#if selectedAsset&&!demo&&fileKind(selectedAsset.name)==='video'}
@@ -1405,6 +1410,9 @@
           {@const overlayStats = ['chat_overlay','multitrack_export','multitrack_preview'].includes(job.kind) ? (job.result as {chat?: {rendered?: number; seen?: number; skipped?: number; replaced?: number; text_truncated?: number}; coverage_complete?: boolean} | null) : null}
           <article class="job-row"><div class="job-main"><div><strong>{jobLabel(job.kind)}</strong><small>{job.id.slice(0,8)} · {dateLabel(job.created_at)}</small></div><span class="status-pill" data-state={job.state}>{job.cancel_requested && job.state === 'running' ? t('Cancel requested', 'İptal istendi') : statusLabel(job.state)}</span></div>
             <div class="job-progress"><progress value={job.progress} max="100"></progress><span>{job.progress}%</span>{#if cancelEligible(job)}<button class="secondary" disabled={!jobsCurrent||!can('job_queue') || canceling.includes(job.id)} onclick={() => cancelJob(job)}>{t('Cancel', 'İptal')}</button>{/if}{#if resumeEligible(job)}<button class="secondary" disabled={!jobsCurrent||!can(job.kind) || canceling.includes(job.id)} onclick={() => resumeJob(job)}>{job.state === 'needs_review' ? (job.kind === 'youtube_upload' ? t('Resume checkpoint', 'Kontrol noktasından sürdür') : job.kind.startsWith('youtube_') ? t('Read-only reconciliation', 'Salt okunur uzlaştırma') : t('Verify / resume safely', 'Doğrula / güvenle sürdür')) : t('Resume', 'Sürdür')}</button>{/if}</div>
+            {#if job.kind==='verify_media' && job.state==='succeeded' && job.result}
+              <small style="overflow-wrap:anywhere">{t('Verified SHA-256','Doğrulanan SHA-256')} · {(job.result as {sha256:string}).sha256}</small>
+            {/if}
             {#if job.state === 'queued'}
               {#if editingSchedule === job.id}
                 <JobScheduleFields {lang} bind:priority={editPriority} bind:localTime={editTime} bind:valid={editTimeValid} disabled={canceling.includes(job.id)} />

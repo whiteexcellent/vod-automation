@@ -491,6 +491,10 @@ func run() error {
 			caps[k] = core.Capability{Reason: "Protected account storage is not available on this platform."}
 		}
 	}
+	// Hashing a registered asset needs no external decoder.
+	handlers[core.VerifyMediaKind] = mj.VerifyMedia
+	validators[core.VerifyMediaKind] = mj.ValidateVerification
+	caps[core.VerifyMediaKind] = core.Capability{Available: true}
 	if *disableMedia {
 		// Preserve queued work during setup. Do not claim tasks or advance a
 		// provider workflow merely because one of its tools is unavailable.

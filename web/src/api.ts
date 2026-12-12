@@ -274,8 +274,8 @@ export const api = {
   createProject: (name: string, document: unknown, expectedDataId?:string) => request<Project>('/projects', 'POST', { name, document },expectedDataId),
   saveProject: (id: string, name: string, document: unknown, revision: number, expectedDataId?:string) =>
     request<Project>(`/projects/${idPath(id)}`, 'PUT', { name, document, revision },expectedDataId),
-  createJob: (kind: string, key: string, payload: unknown, schedule?: JobSchedule,expectedDataId?:string) =>
-    request<Job>('/jobs', 'POST', { kind, idempotency_key: key, payload, ...schedule },expectedDataId),
+  createJob: (kind: string, key: string, payload: unknown, schedule?: JobSchedule,expectedDataId?:string,expectedInstanceId?:string) =>
+    request<Job>('/jobs', 'POST', { kind, idempotency_key: key, payload, ...schedule },expectedDataId,15_000,expectedInstanceId),
   setJobSchedule: (id: string, schedule: JobSchedule, expected: JobSchedule,scope?:WorkflowScope) => request<Job>(`/jobs/${idPath(id)}/schedule`, 'PUT', { ...schedule, expected },scope?.dataId,15_000,scope?.instanceId),
   cancelJob: (id: string,scope:WorkflowScope) => scopedJobMutation<Job>(`/jobs/${idPath(id)}/cancel`,scope),
   resumeJob: (id: string,scope:WorkflowScope,timeout=15_000) => scopedJobMutation<Job>(`/jobs/${idPath(id)}/resume`,scope,timeout),

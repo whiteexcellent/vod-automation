@@ -359,6 +359,10 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		s.failure(w, jobs.ErrInvalid)
 		return
 	}
+	if request.Kind == VerifyMediaKind && (!waveformRequestScope(r) || r.Header.Get("X-VOD-Instance-ID") != s.InstanceID) {
+		s.failure(w, jobs.ErrConflict)
+		return
+	}
 	// Reserve a fresh nonce per explicit waveform analysis, rather than
 	// caching by source/range across decoder versions. A retry of the
 	// *same* uncertain HTTP submission retains its exact nonce and payload.
