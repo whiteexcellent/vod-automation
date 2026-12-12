@@ -26,7 +26,7 @@ const browser = spawn(exe, [
   '--remote-debugging-pipe', '--user-data-dir=' + join(work, 'browser'), 'about:blank'
 ], {windowsHide:true, stdio:['ignore','ignore','ignore','pipe','pipe']})
 const pending = new Map()
-let seq = 0, buffer = '', sessionId, exceptions = 0
+let seq = 0, buffer = '', sessionId, exceptions = 0, healthResponses = 0
 browser.stdio[4].setEncoding('utf8')
 browser.stdio[4].on('data', chunk => {
   buffer += chunk
@@ -35,6 +35,7 @@ browser.stdio[4].on('data', chunk => {
   for (const msg of messages) {
     const data = JSON.parse(msg)
     if (data.method === 'Runtime.exceptionThrown') exceptions++
+    if (data.method === 'Network.responseReceived' && data.params.response.url===origin+'/api/v1/health' && data.params.response.status===200) healthResponses++
     const cb = pending.get(data.id)
     if (cb) {pending.delete(data.id); cb(data)}
   }
@@ -56,8 +57,8 @@ async function evaluate(expression) {
   if (r.exceptionDetails) throw Error('Page evaluation failed')
   return r.result.value
 }
-async function waitFor(fn,label) {
-  const end = Date.now()+12000
+async function waitFor(fn,label,timeout=12000) {
+  const end = Date.now()+timeout
   while (Date.now()<end) {
     const result = await fn()
     if (result) return result
@@ -82,6 +83,7 @@ try {
   await send('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:downloads})
   ;({sessionId} = await send('Target.attachToTarget',{targetId,flatten:true}))
   await send('Runtime.enable')
+  await send('Network.enable')
   await send('Page.navigate',{url:origin})
   await wait("!!document.querySelector('input[type=password]')",'locked workspace')
   assert(!await evaluate('!!'+panel))
@@ -91,6 +93,10 @@ try {
   await click('Setup guide')
   const text = await preview()
   assert(JSON.parse(text) && !text.includes(credential))
+  const seen=healthResponses
+  await waitFor(()=>healthResponses>seen,'same-session health refresh',32000)
+  await delay(500)
+  assert(await evaluate(panel+"?.querySelector('pre')?.textContent")===text,'same-session refresh discarded the reviewed report')
   await click('Save reviewed JSON')
   const saved = await waitFor(()=>readFile(join(downloads,'support-report.json')).catch(()=>null),'download')
   assert(saved.equals(Buffer.from(text)),'download and preview differ')

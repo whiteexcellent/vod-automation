@@ -121,6 +121,8 @@
   const jobScopeKey=(scope:WorkflowScope|undefined)=>scope?JSON.stringify([scope.dataId,scope.instanceId]):''
   const jobsCurrent=$derived(!!liveJobScope&&jobListScope===jobScopeKey(liveJobScope))
   const sameJobScope=(scope:WorkflowScope)=>alive&&jobScopeKey(liveJobScope)===jobScopeKey(scope)
+  // Polling replaces the health object even when the operator, data and
+  // process are unchanged. Keep the consent-bound transport stable in that case.
   const diagnosticsLocalScope=$derived.by<WorkflowScope|undefined>(()=>{
     if(section!=='first-run'||adminView.mode!=='authenticated'||!online||!adminReady||demo||health?.status!=='ok')return undefined
     const scope={dataId:health.data_id??'',instanceId:health.instance_id??''}
@@ -130,9 +132,10 @@
   const diagnosticsOperatorScope=$derived(diagnosticsLocalScope?JSON.stringify([diagnosticsLocalScope.dataId,diagnosticsLocalScope.instanceId,adminView.generation]):'')
   const supportReportAvailable=$derived(!!diagnosticsLocalScope&&diagnosticsHealthState==='available'&&supportReportCapability)
   const supportReportTransport=$derived.by<SupportReportTransport|undefined>(()=>{
-    const scope=diagnosticsLocalScope
-    if(!scope||!supportReportAvailable)return undefined
-    const boundScope={...scope},generation=adminView.generation
+    const identity=diagnosticsOperatorScope
+    if(!identity||!supportReportAvailable)return undefined
+    const [dataId,instanceId,generation]=JSON.parse(identity) as [string,string,number]
+    const boundScope={dataId,instanceId}
     return (selection,signal,format)=>api.supportReport(selection,boundScope,generation,signal,format??'json')
   })
 
