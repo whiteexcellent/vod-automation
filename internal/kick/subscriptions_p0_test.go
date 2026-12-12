@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -241,13 +242,13 @@ func TestP0KickSubscriptionAuthAndAmbiguousEffects(t *testing.T) {
 		{"connection dropped", "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			writes := 0
+			var writeCount atomic.Int32
 			c := subscriptionFixtureClient(t, "", func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet {
 					fmt.Fprint(w, `{"data":[]}`)
 					return
 				}
-				writes++
+				writeCount.Add(1)
 				if tc.status == 0 {
 					hijacked, _, err := w.(http.Hijacker).Hijack()
 					if err != nil {
@@ -262,7 +263,7 @@ func TestP0KickSubscriptionAuthAndAmbiguousEffects(t *testing.T) {
 				fmt.Fprint(w, tc.body)
 			})
 			receipt, err := c.CreateSubscription(context.Background(), subscriptionFixtureBinding(), func(context.Context, SubscriptionAction) error { return nil })
-			if !errors.Is(err, ErrSubscriptionOutcomeUnknown) || receipt.SubscriptionID != "" || writes != 1 || strings.Contains(err.Error(), "secret-fixture") {
+			if writes := writeCount.Load(); !errors.Is(err, ErrSubscriptionOutcomeUnknown) || receipt.SubscriptionID != "" || writes != 1 || strings.Contains(err.Error(), "secret-fixture") {
 				t.Fatalf("unsafe ambiguous result %+v %v writes=%d", receipt, err, writes)
 			}
 			if tc.status >= 400 {
@@ -272,7 +273,7 @@ func TestP0KickSubscriptionAuthAndAmbiguousEffects(t *testing.T) {
 				}
 			}
 			p, err := c.PlanSubscription(context.Background(), subscriptionFixtureBinding())
-			if err != nil || p.State != SubscriptionMissing || writes != 1 {
+			if writes := writeCount.Load(); err != nil || p.State != SubscriptionMissing || writes != 1 {
 				t.Fatalf("read-only recovery %+v %v writes=%d", p, err, writes)
 			}
 		})
